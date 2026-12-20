@@ -1094,3 +1094,44 @@ def test_xpath_lite_queries_and_errors() -> Void
     t.fail("query test parse failed: #{e}")
   end
 end
+
+def test_writer_xml_char_ns_checks_and_empty_text_pretty() -> Void
+  # 1. Invalid XML 1.0 control chars rejected in text, attr, and cdata
+  w1 = xml.writer_compact()
+  _ = w1.start_elem("a")
+  c1: Array[U8] = [1.to_u8]
+  c2: Array[U8] = [2.to_u8]
+  c3: Array[U8] = [3.to_u8]
+  t.assert(result.is_err(w1.text(c1.as_slice.to_string)), "writer.text rejects control char 0x01")
+  t.assert(result.is_err(w1.attr("k", c2.as_slice.to_string)), "writer.attr rejects control char 0x02")
+  t.assert(result.is_err(w1.cdata(c3.as_slice.to_string)), "writer.cdata rejects control char 0x03")
+
+  # 2. Namespace attribute validation in writer.attr
+  w2 = xml.writer_compact()
+  _ = w2.start_elem("r")
+  t.assert(result.is_err(w2.attr("xmlns:", "urn:x")), "writer.attr rejects empty xmlns: prefix")
+  t.assert(result.is_err(w2.attr("xmlns:xml", "urn:wrong")), "writer.attr rejects wrong xml URI")
+  t.assert(result.is_err(w2.attr("xmlns:xmlns", "urn:x")), "writer.attr rejects xmlns prefix redeclaration")
+  t.assert(result.is_err(w2.attr("xmlns", "http://www.w3.org/XML/1998/namespace")), "writer.attr rejects reserved xml URI as default ns")
+
+  # 3. Duplicate namespace prefix declaration on the same element is rejected
+  w3 = xml.writer_compact()
+  _ = w3.start_elem_ns("p", "root", "urn:1")
+  _ = w3.start_elem("child")
+  t.assert(result.is_ok(w3.attr("xmlns:p", "urn:2")), "writer.attr allows shadowing ancestor prefix")
+  t.assert(result.is_err(w3.attr("xmlns:p", "urn:3")), "writer.attr rejects duplicate xmlns:p on same element")
+
+  # 4. Empty text("") does not collapse pretty-printing
+  wp = xml.writer_pretty(2)
+  _ = wp.start_elem("root")
+  t.assert(result.is_ok(wp.text("")), "writer.text empty ok")
+  _ = wp.start_elem("child")
+  _ = wp.end_elem()
+  _ = wp.end_elem()
+  match wp.finish()
+  when .ok(out)
+    t.assert(str.contains(out, "<root>\n  <child/>"), "empty text preserves pretty indentation")
+  when .err(e)
+    t.fail("writer pretty finish err: #{e}")
+  end
+end

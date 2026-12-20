@@ -928,3 +928,130 @@ def test_transforms_alpha_blend_convolution_and_bmp() -> Void
 
   t.assert(result.is_err(lib.decode_bmp("short".slice(0, 5))), "reject truncated BMP")
 end
+
+def make_bitfields_bmp(dib_sz: U32, comp: U32, px_off: U32, r_mask: U32, g_mask: U32, b_mask: U32, a_mask: U32, has_a_mask: Bool, pixel_le: U32) -> Array[U8]
+  out = Array[U8].new()
+  hdr = StaticArray[U8, 14].zero()
+  hdr[0] = 'B'
+  hdr[1] = 'M'
+  total = px_off + 4
+  binary.put_u32_le(hdr.as_slice, 2, total)
+  binary.put_u32_le(hdr.as_slice, 10, px_off)
+  i: Usize = 0
+  while i < 14
+    out.push(hdr[i])
+    i += 1
+  end
+
+  dib = StaticArray[U8, 40].zero()
+  binary.put_u32_le(dib.as_slice, 0, dib_sz)
+  binary.put_u32_le(dib.as_slice, 4, 1)
+  binary.put_u32_le(dib.as_slice, 8, 1)
+  binary.put_u16_le(dib.as_slice, 12, 1)
+  binary.put_u16_le(dib.as_slice, 14, 32)
+  binary.put_u32_le(dib.as_slice, 16, comp)
+  binary.put_u32_le(dib.as_slice, 20, 4)
+  i = 0
+  while i < 40
+    out.push(dib[i])
+    i += 1
+  end
+
+  m_buf = StaticArray[U8, 16].zero()
+  binary.put_u32_le(m_buf.as_slice, 0, r_mask)
+  binary.put_u32_le(m_buf.as_slice, 4, g_mask)
+  binary.put_u32_le(m_buf.as_slice, 8, b_mask)
+  binary.put_u32_le(m_buf.as_slice, 12, a_mask)
+  m_len: Usize = 12
+  if has_a_mask
+    m_len = 16
+  end
+  i = 0
+  while i < m_len
+    out.push(m_buf[i])
+    i += 1
+  end
+  while out.len < px_off.to_usize
+    out.push(0)
+  end
+  p_buf = StaticArray[U8, 4].zero()
+  binary.put_u32_le(p_buf.as_slice, 0, pixel_le)
+  i = 0
+  while i < 4
+    out.push(p_buf[i])
+    i += 1
+  end
+  out
+end
+
+def test_bmp_bitfields_and_qoi_stream_validation() -> Void
+  # 1. BI_ALPHABITFIELDS (comp=6) RGBA order: R=0xFF000000 G=0x00FF0000 B=0x0000FF00 A=0x000000FF
+  rgba_bmp = make_bitfields_bmp(40, 6, 70, 0xFF000000, 0x00FF0000, 0x0000FF00, 0x000000FF, true, 0x11223344)
+  match lib.decode_bmp(rgba_bmp.as_slice)
+  when .ok(im)
+    px = im.get_pixel(0, 0)
+    t.assert(px != nil and px == image.rgba(0x11, 0x22, 0x33, 0x44), "BI_ALPHABITFIELDS RGBA masks decoded accurately")
+  when .err(e)
+    t.fail("BI_ALPHABITFIELDS RGBA err: #{e}")
+  end
+
+  # 2. BI_BITFIELDS (comp=3, dib_sz=40, 12-byte RGB masks) defaults alpha to 255
+  xrgb_bmp = make_bitfields_bmp(40, 3, 66, 0x000000FF, 0x0000FF00, 0x00FF0000, 0, false, 0x00AA55CC)
+  match lib.decode_bmp(xrgb_bmp.as_slice)
+  when .ok(im)
+    px = im.get_pixel(0, 0)
+    t.assert(px != nil and px == image.rgba(0xCC, 0x55, 0xAA, 255), "BI_BITFIELDS ABGR masks with alpha=255 default")
+  when .err(e)
+    t.fail("BI_BITFIELDS XRGB err: #{e}")
+  end
+
+  # 3. BI_BITFIELDS (comp=3, dib_sz=56, 16-byte RGBA masks) honors alpha mask
+  v3_bmp = make_bitfields_bmp(56, 3, 70, 0x0000FF00, 0x00FF0000, 0xFF000000, 0x000000FF, true, 0x33221199)
+  match lib.decode_bmp(v3_bmp.as_slice)
+  when .ok(im)
+    px = im.get_pixel(0, 0)
+    t.assert(px != nil and px == image.rgba(0x11, 0x22, 0x33, 0x99), "BITMAPV3 BI_BITFIELDS RGBA masks")
+  when .err(e)
+    t.fail("BITMAPV3 BI_BITFIELDS err: #{e}")
+  end
+
+  # 4. Truncated/zero/overlapping/non-contiguous BI_BITFIELDS masks rejected
+  trunc_bmp = make_bitfields_bmp(40, 3, 54, 0x00FF0000, 0x0000FF00, 0x000000FF, 0, false, 0x11223344)
+  t.assert(result.is_err(lib.decode_bmp(trunc_bmp.as_slice)), "reject truncated BI_BITFIELDS header")
+  zero_bmp = make_bitfields_bmp(40, 3, 66, 0, 0x0000FF00, 0x000000FF, 0, false, 0x11223344)
+  t.assert(result.is_err(lib.decode_bmp(zero_bmp.as_slice)), "reject zero BI_BITFIELDS mask")
+  overlap_bmp = make_bitfields_bmp(40, 3, 66, 0x00FFFF00, 0x0000FF00, 0x000000FF, 0, false, 0x11223344)
+  t.assert(result.is_err(lib.decode_bmp(overlap_bmp.as_slice)), "reject overlapping BI_BITFIELDS masks")
+  hole_bmp = make_bitfields_bmp(40, 3, 66, 0x00AA0000, 0x0000FF00, 0x000000FF, 0, false, 0x11223344)
+  t.assert(result.is_err(lib.decode_bmp(hole_bmp.as_slice)), "reject non-contiguous BI_BITFIELDS mask")
+
+  # 5. QOI: reject over-running QOI_OP_RUN and unconsumed bytes before end marker
+  q_over = Array[U8].new()
+  q_over.push('q'); q_over.push('o'); q_over.push('i'); q_over.push('f')
+  q_over.push(0); q_over.push(0); q_over.push(0); q_over.push(2)
+  q_over.push(0); q_over.push(0); q_over.push(0); q_over.push(1)
+  q_over.push(4); q_over.push(0)
+  q_over.push(0xC4) # run of 5 pixels for a 2-pixel image
+  zi: Usize = 0
+  while zi < 7
+    q_over.push(0)
+    zi += 1
+  end
+  q_over.push(1)
+  t.assert(result.is_err(lib.decode_qoi(q_over.as_slice)), "reject QOI run exceeding pixel count")
+
+  q_pad = Array[U8].new()
+  q_pad.push('q'); q_pad.push('o'); q_pad.push('i'); q_pad.push('f')
+  q_pad.push(0); q_pad.push(0); q_pad.push(0); q_pad.push(1)
+  q_pad.push(0); q_pad.push(0); q_pad.push(0); q_pad.push(1)
+  q_pad.push(4); q_pad.push(0)
+  q_pad.push(0xC0) # valid 1-pixel run
+  q_pad.push(0xC0) # extra unexpected byte before end marker
+  zi = 0
+  while zi < 7
+    q_pad.push(0)
+    zi += 1
+  end
+  q_pad.push(1)
+  t.assert(result.is_err(lib.decode_qoi(q_pad.as_slice)), "reject QOI trailing bytes before end marker")
+end

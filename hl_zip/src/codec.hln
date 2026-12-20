@@ -562,7 +562,7 @@ def decompress_bytes(src: Slice[U8], threads: I32 = 4) -> Result[DecodedBuffer, 
   raw_cursor: Usize = 0
   bi: Usize = 0
   while bi < meta.num_blocks
-    if ip + hlz_blk_hdr > src.len
+    if hlz_blk_hdr > src.len - ip
       return Result[DecodedBuffer, String].err("truncated block header #{bi}")
     end
     rl = cd_get_u32_le(src.ptr, ip).to_usize
@@ -570,10 +570,10 @@ def decompress_bytes(src: Slice[U8], threads: I32 = 4) -> Result[DecodedBuffer, 
     mf = src[ip + 8]
     crc = cd_get_u32_le(src.ptr, ip + 9)
     ip += hlz_blk_hdr
-    if ip + cl > src.len
+    if cl > src.len - ip
       return Result[DecodedBuffer, String].err("truncated block payload #{bi}")
     end
-    if raw_cursor + rl > orig_total
+    if rl > orig_total - raw_cursor
       return Result[DecodedBuffer, String].err("block #{bi} exceeds declared uncompressed size")
     end
     slots.push(BlockDecSlot.new(ip, cl, raw_cursor, rl, mf, crc))

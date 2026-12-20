@@ -50,7 +50,7 @@ end
 @[nogc]
 def color_lerp(a: Color, b: Color, t: F32) -> Color
   clamped = t
-  if clamped < 0.0.to_f32
+  if !(clamped >= 0.0.to_f32)
     clamped = 0.0.to_f32
   elsif clamped > 1.0.to_f32
     clamped = 1.0.to_f32

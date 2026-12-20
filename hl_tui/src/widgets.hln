@@ -161,25 +161,39 @@ priv def wrap_paragraph_lines(text: String, max_w: I32, wrap: Bool) -> Array[Str
     while wi < words.len
       w = words[wi]
       w_runes = uni.runes(w)
-      w_cols = w_runes.len
+      w_cols: Usize = 0
+      ri: Usize = 0
+      while ri < w_runes.len
+        w_cols += cell.char_display_width(cell.sanitize_cell_cp(w_runes[ri])).to_usize
+        ri += 1
+      end
       if cur_cols == 0
         if w_cols <= mw
           cur.write_str(w)
           cur_cols = w_cols
         else
-          # Hard-break oversized word into chunks of mw runes.
+          # Hard-break oversized word by display columns.
           pos: Usize = 0
-          while pos < w_cols
-            end_pos = pos + mw
-            if end_pos > w_cols
-              end_pos = w_cols
+          while pos < w_runes.len
+            end_pos = pos
+            chunk_cols: Usize = 0
+            while end_pos < w_runes.len
+              cw = cell.char_display_width(cell.sanitize_cell_cp(w_runes[end_pos])).to_usize
+              if end_pos > pos and chunk_cols + cw > mw
+                break
+              end
+              chunk_cols += cw
+              end_pos += 1
+              if chunk_cols >= mw
+                break
+              end
             end
             chunk = uni.from_runes(w_runes.as_slice.slice(pos, end_pos))
-            if end_pos < w_cols
+            if end_pos < w_runes.len
               lines.push(chunk)
             else
               cur.write_str(chunk)
-              cur_cols = end_pos - pos
+              cur_cols = chunk_cols
             end
             pos = end_pos
           end
@@ -197,17 +211,26 @@ priv def wrap_paragraph_lines(text: String, max_w: I32, wrap: Bool) -> Array[Str
           cur_cols = w_cols
         else
           pos: Usize = 0
-          while pos < w_cols
-            end_pos = pos + mw
-            if end_pos > w_cols
-              end_pos = w_cols
+          while pos < w_runes.len
+            end_pos = pos
+            chunk_cols: Usize = 0
+            while end_pos < w_runes.len
+              cw = cell.char_display_width(cell.sanitize_cell_cp(w_runes[end_pos])).to_usize
+              if end_pos > pos and chunk_cols + cw > mw
+                break
+              end
+              chunk_cols += cw
+              end_pos += 1
+              if chunk_cols >= mw
+                break
+              end
             end
             chunk = uni.from_runes(w_runes.as_slice.slice(pos, end_pos))
-            if end_pos < w_cols
+            if end_pos < w_runes.len
               lines.push(chunk)
             else
               cur.write_str(chunk)
-              cur_cols = end_pos - pos
+              cur_cols = chunk_cols
             end
             pos = end_pos
           end
@@ -483,6 +506,9 @@ class TextInputState
         return false
       end
       if ev.alt
+        return false
+      end
+      if ev.ch < 0x20 or ev.ch == 0x7F
         return false
       end
       # Insert ev.ch at @cursor

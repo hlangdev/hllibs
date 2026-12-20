@@ -166,12 +166,17 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
   has_p0 = false
   has_p1 = false
   param_idx: I32 = 0
+  has_private = false
   i: Usize = 2
+  if i < data.len and (data[i] == '?' or data[i] == '>' or data[i] == '<' or data[i] == '=')
+    has_private = true
+    i += 1
+  end
   while i < data.len
     b = data[i]
     if b >= '0' and b <= '9'
       d = (b - '0').to_i32
-      if param_idx == 0
+      if !has_private and param_idx == 0
         if p0 < 65535
           p0 = p0 * 10 + d
           if p0 > 65535
@@ -179,7 +184,7 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
           end
         end
         has_p0 = true
-      elsif param_idx == 1
+      elsif !has_private and param_idx == 1
         if p1 < 65535
           p1 = p1 * 10 + d
           if p1 > 65535
@@ -192,8 +197,14 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
     elsif b == ';'
       param_idx += 1
       i += 1
+    elsif b >= 0x20 and b <= 0x2F
+      has_private = true
+      i += 1
     elsif b >= 0x40 and b <= 0x7E
       consumed = i + 1
+      if has_private
+        return ParseKeyResult { event: key_none(), consumed: consumed, ok: false }
+      end
       mod_val: I32 = 0
       if has_p1
         mod_val = p1
@@ -221,6 +232,9 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
       elsif b == 'Q'
         return ParseKeyResult { event: key_code(KeyCode.f2, ct, al, sh), consumed: consumed, ok: true }
       elsif b == 'R'
+        if has_p0 and has_p1 and p0 != 1
+          return ParseKeyResult { event: key_none(), consumed: consumed, ok: false }
+        end
         return ParseKeyResult { event: key_code(KeyCode.f3, ct, al, sh), consumed: consumed, ok: true }
       elsif b == 'S'
         return ParseKeyResult { event: key_code(KeyCode.f4, ct, al, sh), consumed: consumed, ok: true }
@@ -532,7 +546,36 @@ priv def parse_bracketed_paste(bytes: Slice[U8]) -> ParseTermEventResult
 end
 
 priv def is_incomplete_term_seq(rem: Slice[U8]) -> Bool
-  if rem.len < 2 or rem[0] != 0x1B or rem[1] != '['
+  if rem.len == 0
+    return false
+  end
+  b0 = rem[0]
+  if b0 >= 0xC2 and b0 <= 0xF4
+    need: Usize = 2
+    if b0 >= 0xE0 and b0 <= 0xEF
+      need = 3
+    elsif b0 >= 0xF0
+      need = 4
+    end
+    if rem.len < need
+      k: Usize = 1
+      while k < rem.len
+        if (rem[k] & 0xC0) != 0x80
+          return false
+        end
+        k += 1
+      end
+      return true
+    end
+    return false
+  end
+  if rem.len < 2 or b0 != 0x1B
+    return false
+  end
+  if rem[1] == 'O'
+    return rem.len == 2
+  end
+  if rem[1] != '['
     return false
   end
   if rem.len == 2
@@ -1051,6 +1094,9 @@ class Terminal
   def pop_pending_key() -> KeyEvent?
     while @pending_off < @pending_in.len
       rem = @pending_in.as_slice.slice(@pending_off, @pending_in.len)
+      if is_incomplete_term_seq(rem)
+        return nil
+      end
       res = parse_key_sequence(rem)
       step = res.consumed
       if step == 0
@@ -1080,6 +1126,16 @@ class Terminal
     end
     if isatty(@stdin_fd) == 0
       return nil
+    end
+    if @pending_off > 0
+      comp = Array[U8].new()
+      ci = @pending_off
+      while ci < @pending_in.len
+        comp.push(@pending_in[ci])
+        ci += 1
+      end
+      @pending_in = comp
+      @pending_off = 0
     end
     buf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
     n = read(@stdin_fd, &buf[0], 32)
@@ -1129,6 +1185,16 @@ class Terminal
     end
     if isatty(@stdin_fd) == 0
       return nil
+    end
+    if @pending_off > 0
+      comp = Array[U8].new()
+      ci = @pending_off
+      while ci < @pending_in.len
+        comp.push(@pending_in[ci])
+        ci += 1
+      end
+      @pending_in = comp
+      @pending_off = 0
     end
     buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
     n = read(@stdin_fd, &buf[0], 256)

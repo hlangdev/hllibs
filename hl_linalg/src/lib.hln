@@ -704,13 +704,6 @@ struct Quat
   end
 
   @[nogc]
-  def rotate_vec3(v: Vec3) -> Vec3
-    qv = Vec3.new(@x, @y, @z)
-    t = qv.cross(v) * 2.0.to_f32
-    v + t * @w + qv.cross(t)
-  end
-
-  @[nogc]
   def to_euler_xyz() -> Vec3
     q = self.normalize()
     x = q.x.to_f64

@@ -413,11 +413,152 @@ def arg_display_name(d: ArgDef) -> String
   end
 end
 
+priv def sanitize_shell_ident(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+    if ok
+      out.push(c)
+    else
+      out.push('_')
+    end
+    i += 1
+  end
+  if out.len == 0
+    return "app"
+  end
+  out.as_slice.to_string
+end
+
+priv def escape_bash_dquote(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\\' or c == '"' or c == '$' or c == '`'
+      out.push('\\')
+      out.push(c)
+    elsif c == '\n' or c == '\r'
+      out.push(' ')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def escape_zsh_word(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\n' or c == '\r' or c == ' ' or c == '\t'
+      out.push('_')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def escape_zsh_squote(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\''
+      out.push('\'')
+      out.push('\\')
+      out.push('\'')
+      out.push('\'')
+    elsif c == '\n' or c == '\r'
+      out.push(' ')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def escape_zsh_help(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\''
+      out.push('\'')
+      out.push('\\')
+      out.push('\'')
+      out.push('\'')
+    elsif c == '\\' or c == '[' or c == ']' or c == ':'
+      out.push('\\')
+      out.push(c)
+    elsif c == '\n' or c == '\r'
+      out.push(' ')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def fish_quote_token(s: String) -> String
+  safe = s.len > 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.' or c == '/' or c == ':'
+    if !ok
+      safe = false
+      break
+    end
+    i += 1
+  end
+  if safe
+    return s
+  end
+  "'#{escape_fish_squote(s)}'"
+end
+
+priv def escape_fish_squote(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\\' or c == '\''
+      out.push('\\')
+      out.push(c)
+    elsif c == '\n' or c == '\r'
+      out.push(' ')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
 def has_long_def(defs: Array[ArgDef], long_name: String) -> Bool
   i: Usize = 0
   while i < defs.len
     if defs[i].long_name == long_name
       return true
+    end
+    al = defs[i].aliases
+    if al != nil
+      ai: Usize = 0
+      while ai < al.len
+        if al[ai] == long_name
+          return true
+        end
+        ai += 1
+      end
     end
     i += 1
   end
@@ -643,7 +784,7 @@ def render_help(
   end
   out = out + "\n"
 
-  has_pos = has_positional_defs(defs)
+  has_pos = has_visible_positional_defs(defs)
   if has_pos
     out = out + "\nArguments:\n"
     i = 0
@@ -2043,6 +2184,34 @@ def parse_scope_inner(
             values.set(d.name, rarr[0])
             present.set(d.name, true)
           end
+        else
+          ev = d.env_var
+          if ev != nil
+            ev_val = env.get(ev)
+            if ev_val != nil and ev_val.len > 0
+              set_opt_fallback_val(values, multi_values, d, ev_val)
+              env_present.set(d.name, true)
+            end
+          end
+          if !values.has(d.name)
+            cfg_val = lookup_config_default(config_defaults, scope_prefix, d)
+            if cfg_val != nil
+              set_opt_fallback_val(values, multi_values, d, cfg_val)
+              config_present.set(d.name, true)
+            end
+          end
+          if !values.has(d.name)
+            dv = d.default_val
+            if dv != nil
+              set_opt_fallback_val(values, multi_values, d, dv)
+            end
+          end
+          if d.has_delimiter
+            mv = multi_values.get(d.name)
+            if mv != nil and mv.len > 0
+              values.set(d.name, mv[0])
+            end
+          end
         end
       elsif pos_idx < pos.len
         raw_p = pos[pos_idx]
@@ -3241,24 +3410,28 @@ class CliApp
     end
 
     if sh == "bash"
+      fn_name = sanitize_shell_ident(@name)
       wstr = ""
       wi: Usize = 0
       while wi < words.len
         if wi > 0
           wstr = wstr + " "
         end
-        wstr = wstr + words[wi]
+        wstr = wstr + escape_bash_dquote(words[wi])
         wi += 1
       end
-      script = "_#{@name}_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"#{wstr}\" -- \"$cur\") )\n}\ncomplete -F _#{@name}_completions #{@name}\n"
+      qname = fish_quote_token(@name)
+      script = "_#{fn_name}_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"#{wstr}\" -- \"$cur\") )\n}\ncomplete -F _#{fn_name}_completions #{qname}\n"
       return Result[String, String].ok(script)
     elsif sh == "zsh"
-      out = "#compdef #{@name}\n_arguments \\\n"
+      out = "#compdef #{escape_zsh_word(@name)}\n_arguments \\\n"
       ai: Usize = 0
       while ai < @args.len
         d = @args[ai]
         if !d.hidden and d.long_name.len > 0
-          out = out + "  '--#{d.long_name}[#{d.help}]' \\\n"
+          ln = escape_zsh_squote(d.long_name)
+          hp = escape_zsh_help(d.help)
+          out = out + "  '--#{ln}[#{hp}]' \\\n"
         end
         ai += 1
       end
@@ -3266,19 +3439,20 @@ class CliApp
       return Result[String, String].ok(out)
     else
       out = ""
+      qname = fish_quote_token(@name)
       ai: Usize = 0
       while ai < @args.len
         d = @args[ai]
         if !d.hidden
-          line = "complete -c #{@name}"
+          line = "complete -c #{qname}"
           if d.short_name.len > 0
-            line = line + " -s #{d.short_name}"
+            line = line + " -s #{fish_quote_token(d.short_name)}"
           end
           if d.long_name.len > 0
-            line = line + " -l #{d.long_name}"
+            line = line + " -l #{fish_quote_token(d.long_name)}"
           end
           if d.help.len > 0
-            line = line + " -d '#{d.help}'"
+            line = line + " -d '#{escape_fish_squote(d.help)}'"
           end
           out = out + line + "\n"
         end
@@ -3287,7 +3461,7 @@ class CliApp
       si = 0
       while si < @subcommands.len
         sc = @subcommands[si]
-        out = out + "complete -c #{@name} -n '__fish_use_subcommand' -a '#{sc.name}' -d '#{sc.help}'\n"
+        out = out + "complete -c #{qname} -n '__fish_use_subcommand' -a '#{escape_fish_squote(sc.name)}' -d '#{escape_fish_squote(sc.help)}'\n"
         si += 1
       end
       return Result[String, String].ok(out)

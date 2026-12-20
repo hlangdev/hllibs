@@ -8,6 +8,7 @@ import "std/binary" as binary
 import "std/result" as result
 import "hmac" as hmac
 
+@[nogc]
 def hkdf_sha512_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 64]
   if salt.len == 0
     zeros = StaticArray[U8, 64].zero()
@@ -74,7 +75,10 @@ def pbkdf2_hmac_sha256(
   if dk_len == 0
     return Result[Array[U8], String].err("pbkdf2: dk_len must be >= 1")
   end
-  n_blocks = (dk_len + 31) / 32
+  if dk_len.to_u64 > 0xFFFFFFFF.to_u64 * 32.to_u64
+    return Result[Array[U8], String].err("pbkdf2: derived key too long")
+  end
+  n_blocks = ((dk_len - 1) / 32) + 1
   out = Array[U8].new()
   blk_idx: U32 = 1
   while blk_idx.to_usize <= n_blocks
@@ -121,7 +125,10 @@ def pbkdf2_hmac_sha512(
   if dk_len == 0
     return Result[Array[U8], String].err("pbkdf2: dk_len must be >= 1")
   end
-  n_blocks = (dk_len + 63) / 64
+  if dk_len.to_u64 > 0xFFFFFFFF.to_u64 * 64.to_u64
+    return Result[Array[U8], String].err("pbkdf2: derived key too long")
+  end
+  n_blocks = ((dk_len - 1) / 64) + 1
   out = Array[U8].new()
   blk_idx: U32 = 1
   while blk_idx.to_usize <= n_blocks

@@ -1901,3 +1901,53 @@ def test_live_gpu_gemm_quant_and_interop() -> Void
     end
   end
 end
+
+def test_encoder_and_copy_bounds_validation() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+
+  b_src_opt = dev.create_storage_buffer(16, true)
+  b_dst_opt = dev.create_storage_buffer(16, true)
+  p_opt = dev.create_pipeline_from_builder(kernel_vec_add_f32_builder(64))
+  if b_src_opt == nil or b_dst_opt == nil or p_opt == nil
+    t.assert(false, "bounds test resources created")
+    return
+  end
+  b_src = b_src_opt
+  b_dst = b_dst_opt
+  p = p_opt
+  defer b_src.destroy()
+  defer b_dst.destroy()
+  defer p.destroy()
+
+  # Sync copy_buffer bounds
+  t.assert(!dev.copy_buffer(b_src, b_dst, 0), "sync copy_buffer rejects zero bytes")
+  t.assert(!dev.copy_buffer(b_src, b_dst, 32), "sync copy_buffer rejects oversized copy")
+
+  # Encoder copy_buffer, dispatch_indirect, and dispatch_ranges guards
+  enc_opt = dev.begin_compute()
+  t.assert(enc_opt != nil, "begin_compute ok")
+  if enc_opt != nil
+    enc = enc_opt
+    pk = PushPacker.new()
+    _ = pk.push_u32(4)
+
+    t.assert(!enc.copy_buffer(b_src, b_dst, 0, 0, 0), "encoder copy_buffer rejects zero bytes")
+    t.assert(!enc.copy_buffer(b_src, b_dst, 8, 12, 0), "encoder copy_buffer rejects src overflow")
+    t.assert(!enc.copy_buffer(b_src, b_dst, 8, 0, 12), "encoder copy_buffer rejects dst overflow")
+
+    zero_binds: Array[BufferBinding] = [b_src.binding(0, 0), b_src.binding_full(), b_dst.binding_full()]
+    t.assert(!enc.dispatch_ranges(p, zero_binds.as_slice, pk.as_slice(), 1), "dispatch_ranges rejects zero-size binding")
+
+    bufs: Array[GpuBuffer] = [b_src, b_src, b_dst]
+    t.assert(!enc.dispatch_indirect(p, bufs.as_slice, pk.as_slice(), b_src, 2), "dispatch_indirect rejects unaligned offset")
+    t.assert(!enc.dispatch_indirect(p, bufs.as_slice, pk.as_slice(), b_src, 8), "dispatch_indirect rejects truncated command")
+
+    t.assert(enc.copy_buffer(b_src, b_dst, 16, 0, 0), "valid encoder copy_buffer succeeds")
+    t.assert(enc.submit(), "bounds test encoder submit succeeds")
+  end
+end

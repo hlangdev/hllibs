@@ -1149,3 +1149,56 @@ def test_charts_inf_wide_cell_split_seqs_layout_ratio_and_tiny_widgets() -> Void
   vp_tiny.draw(b0, r0, st, st)
   t.assert(true, "1x1 and 0x0 widget draws and saturating scroll_down succeeded cleanly")
 end
+
+def test_cpr_private_csi_split_ss3_utf8_wrap_width_and_text_input_ctrl() -> Void
+  # 1. CPR response \x1b[10;20R is ignored rather than decoded as F3
+  cpr = tui.parse_key_sequence(make_esc("[10;20R").slice(0, make_esc("[10;20R").len))
+  t.assert(!cpr.ok, "CPR response rejected as key event")
+  t.assert_eq_i64(cpr.consumed.to_i64, 8, "CPR sequence fully consumed")
+
+  # 2. Private CSI sequence \x1b[?25h is consumed without emitting literal characters
+  priv_seq = make_esc("[?25h")
+  p_res = tui.parse_key_sequence(priv_seq.slice(0, priv_seq.len))
+  t.assert(!p_res.ok, "private CSI sequence ignored")
+  t.assert_eq_i64(p_res.consumed.to_i64, priv_seq.len.to_i64, "private CSI sequence fully consumed")
+
+  # 3. Terminal buffers split SS3 and split UTF-8 across push_input_bytes calls
+  trm = tui.Terminal.new(10, 4)
+  ss3_a = make_esc("O")
+  trm.push_input_bytes(ss3_a.slice(0, ss3_a.len))
+  t.assert(trm.pop_pending_event() == nil, "split SS3 waits for final byte")
+  trm.push_input_bytes("P".slice(0, 1))
+  ev_f1 = trm.pop_pending_event()
+  t.assert(ev_f1 != nil, "split SS3 resolves once final byte arrives")
+  if ev_f1 != nil
+    match ev_f1
+    when .key(ke)
+      t.assert(ke.code == tui.KeyCode.f1, "split SS3 O+P decoded as F1")
+    else
+      t.fail("expected F1 key event for split SS3")
+    end
+  end
+
+  u_part1: Array[U8] = [0xE2.to_u8, 0x82.to_u8]
+  u_part2: Array[U8] = [0xAC.to_u8]
+  trm.push_input_bytes(u_part1.as_slice)
+  t.assert(trm.pop_pending_key() == nil, "pop_pending_key waits on incomplete UTF-8")
+  trm.push_input_bytes(u_part2.as_slice)
+  ev_euro = trm.pop_pending_key()
+  t.assert(ev_euro != nil and ev_euro.ch == 0x20AC, "split UTF-8 decodes euro sign cleanly")
+
+  # 4. draw_paragraph wraps wide CJK text by display columns (not codepoint count)
+  buf = tui.Buffer.new(6, 3)
+  st = tui.style_default()
+  n_lines = tui.draw_paragraph(buf, tui.rect_new(0, 0, 6, 3), "日本語テスト", st, true)
+  t.assert_eq_i64(n_lines.to_i64, 2, "6 wide CJK glyphs wrap onto 2 lines in width 6")
+  t.assert_eq_i64(buf.get_cell(0, 0).ch.to_i64, 0x65E5, "row 0 col 0 is first CJK glyph")
+  t.assert_eq_i64(buf.get_cell(0, 1).ch.to_i64, 0x30C6, "row 1 col 0 is 4th CJK glyph")
+
+  # 5. TextInputState ignores raw control chars (e.g. newline/escape) when ctrl==false
+  inp = tui.TextInputState.new("ab")
+  t.assert(!inp.handle_key(tui.key_char(0x0A)), "TextInputState rejects raw LF")
+  t.assert(!inp.handle_key(tui.key_char(0x1B)), "TextInputState rejects raw ESC")
+  t.assert(!inp.handle_key(tui.key_char(0x7F)), "TextInputState rejects raw DEL")
+  t.assert_eq_str(inp.text, "ab", "TextInputState text unchanged after rejected control chars")
+end

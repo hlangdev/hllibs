@@ -5,6 +5,7 @@
 
 import "std/test" as t
 import "std/result" as result
+import "std/str" as str
 import "std/net" as net
 import "std/thread" as thread
 import "lib" as ws
@@ -925,4 +926,128 @@ def test_ping_roundtrip_buffers_interleaved_and_close_handshake_cleanup() -> Voi
   when .err(e)
     t.fail("tcp_listen interleave err: #{e}")
   end
+end
+
+def test_rfc6455_padding_crlf_headers_url_and_64k_handshake() -> Void
+  # 1. base64_decode rejects non-zero unused padding bits
+  t.assert(result.is_ok(ws.base64_decode("YQ==")), "canonical base64 YQ== accepted")
+  t.assert(result.is_err(ws.base64_decode("YR==")), "non-zero padding bits in == rejected")
+  t.assert(result.is_ok(ws.base64_decode("YWI=")), "canonical base64 YWI= accepted")
+  t.assert(result.is_err(ws.base64_decode("YWJ=")), "non-zero padding bits in = rejected")
+
+  # 2. format_upgrade_response strips CR/LF/NUL; checked variant rejects them
+  k = "dGhlIHNhbXBsZSBub25jZQ=="
+  acc = ws.compute_accept_key(k)
+  san = ws.format_upgrade_response(acc + "\r\nX-Inject: 1", "chat\r\nBad: 1", "ext\nEvil: 2")
+  t.assert(!str.contains(san, "\r\nX-Inject:"), "format_upgrade_response strips CRLF from accept_key")
+  t.assert(!str.contains(san, "\r\nBad:"), "format_upgrade_response strips CRLF from protocol")
+  t.assert(!str.contains(san, "\nEvil:"), "format_upgrade_response strips LF from extensions")
+  t.assert(result.is_err(ws.format_upgrade_response_checked(acc + "\r\nX: 1")), "checked rejects CRLF in accept_key")
+  t.assert(result.is_err(ws.format_upgrade_response_checked(acc, "a\nb")), "checked rejects LF in protocol")
+  t.assert(result.is_err(ws.format_upgrade_response_checked(acc, "", "a\r\nb")), "checked rejects CRLF in extensions")
+
+  # 3. Duplicate HTTP headers are folded with ", " per RFC 9110 §5.3
+  dup_req = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: cbor\r\nSec-WebSocket-Protocol: json\r\n\r\n"
+  match ws.parse_upgrade_request(dup_req)
+  when .ok(req)
+    t.assert_eq_str(req.headers.get("connection") ?? "", "keep-alive, Upgrade", "duplicate Connection folded")
+    t.assert_eq_str(req.protocol, "cbor, json", "duplicate Sec-WebSocket-Protocol folded")
+  when .err(e)
+    t.fail("duplicate request headers err: #{e}")
+  end
+
+  dup_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+  t.assert(result.is_ok(ws.parse_upgrade_response(dup_resp, k)), "duplicate response Connection headers folded")
+
+  # 4. parse_ws_url rejects fragments, control chars, and embedded whitespace
+  t.assert(result.is_err(ws.parse_ws_url("ws://127.0.0.1:80/ws#frag")), "URL fragment rejected")
+  t.assert(result.is_err(ws.parse_ws_url("ws://127.0.0.1:80/ws path")), "URL embedded space rejected")
+  t.assert(result.is_err(ws.parse_ws_url("ws://127.0.0.1:80/ws\r\nX: 1")), "URL CRLF rejected")
+
+  # 5. read_http_header_block_fn accepts <= 64 KiB header even if trailing frame bytes push read to 64 KiB
+  prefix = "GET /ws HTTP/1.1\r\nX-Pad: "
+  suffix = "\r\n\r\nFRAME!"
+  head_target: Usize = 65530
+  pad_len: Usize = head_target - prefix.len - 4
+  big_buf = Array[U8].new()
+  pi: Usize = 0
+  while pi < prefix.len
+    big_buf.push(prefix[pi])
+    pi += 1
+  end
+  pi = 0
+  while pi < pad_len
+    big_buf.push('A')
+    pi += 1
+  end
+  pi = 0
+  while pi < suffix.len
+    big_buf.push(suffix[pi])
+    pi += 1
+  end
+  off = [0.to_usize]
+  extra = Array[U8].new()
+  hr = ws.read_http_header_block_fn(fn(dst: Slice[U8]) -> Result[Usize, String] do
+    pos = off[0]
+    if pos >= big_buf.len
+      return Result[Usize, String].ok(0)
+    end
+    n = big_buf.len - pos
+    if n > dst.len
+      n = dst.len
+    end
+    ki: Usize = 0
+    while ki < n
+      dst[ki] = big_buf[pos + ki]
+      ki += 1
+    end
+    off[0] = pos + n
+    Result[Usize, String].ok(n)
+  end, extra)
+  match hr
+  when .ok(hdr_txt)
+    t.assert_eq(hdr_txt.len.to_i64, head_target.to_i64, "65530-byte header accepted with trailing frame bytes reaching 64 KiB")
+    t.assert_eq_str(extra.as_slice.to_string, "FRAME!", "trailing frame bytes preserved in out_extra")
+  when .err(e)
+    t.fail("64 KiB header block err: #{e}")
+  end
+
+  # Header strictly over 64 KiB is rejected
+  over_pad: Usize = 65537 - prefix.len - 4
+  over_buf = Array[U8].new()
+  pi = 0
+  while pi < prefix.len
+    over_buf.push(prefix[pi])
+    pi += 1
+  end
+  pi = 0
+  while pi < over_pad
+    over_buf.push('B')
+    pi += 1
+  end
+  pi = 0
+  while pi < 4
+    over_buf.push(suffix[pi])
+    pi += 1
+  end
+  off2 = [0.to_usize]
+  extra2 = Array[U8].new()
+  hr2 = ws.read_http_header_block_fn(fn(dst: Slice[U8]) -> Result[Usize, String] do
+    pos = off2[0]
+    if pos >= over_buf.len
+      return Result[Usize, String].ok(0)
+    end
+    n = over_buf.len - pos
+    if n > dst.len
+      n = dst.len
+    end
+    ki: Usize = 0
+    while ki < n
+      dst[ki] = over_buf[pos + ki]
+      ki += 1
+    end
+    off2[0] = pos + n
+    Result[Usize, String].ok(n)
+  end, extra2)
+  t.assert(result.is_err(hr2), "65537-byte header rejected")
 end

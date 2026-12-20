@@ -52,6 +52,11 @@ struct Vec2d
   end
 
   @[nogc]
+  def perp_dot(o: Vec2d) -> F64
+    @x * o.y - @y * o.x
+  end
+
+  @[nogc]
   def length_sq() -> F64
     @x * @x + @y * @y
   end
@@ -170,6 +175,25 @@ struct Vec3d
   @[nogc]
   def lerp(o: Vec3d, t: F64) -> Vec3d
     Vec3d.new(@x + (o.x - @x) * t, @y + (o.y - @y) * t, @z + (o.z - @z) * t)
+  end
+
+  @[nogc]
+  def reflect(n: Vec3d) -> Vec3d
+    self - n * (2.0 * self.dot(n))
+  end
+
+  @[nogc]
+  def project(onto: Vec3d) -> Vec3d
+    denom = onto.length_sq()
+    if denom <= 0.000000000000000000000000000000000000000000000000000000000001
+      return Vec3d.new(0.0, 0.0, 0.0)
+    end
+    onto * (self.dot(onto) / denom)
+  end
+
+  @[nogc]
+  def reject(from: Vec3d) -> Vec3d
+    self - self.project(from)
   end
 
   @[nogc]
@@ -305,6 +329,15 @@ struct Mat4d
   end
 
   @[nogc]
+  def transform_dir(v: Vec3d) -> Vec3d
+    Vec3d.new(
+      @m[0] * v.x + @m[4] * v.y + @m[8] * v.z,
+      @m[1] * v.x + @m[5] * v.y + @m[9] * v.z,
+      @m[2] * v.x + @m[6] * v.y + @m[10] * v.z
+    )
+  end
+
+  @[nogc]
   def transpose() -> Mat4d
     out = Mat4d.zero()
     c: Usize = 0
@@ -413,6 +446,18 @@ def mat4d_scale(v: Vec3d) -> Mat4d
 end
 
 @[nogc]
+def mat4d_rotate_x(rad: F64) -> Mat4d
+  c = math.cos_f64(rad)
+  s = math.sin_f64(rad)
+  r = mat4d_identity()
+  r.m[5] = c
+  r.m[6] = s
+  r.m[9] = 0.0 - s
+  r.m[10] = c
+  r
+end
+
+@[nogc]
 def mat4d_rotate_y(rad: F64) -> Mat4d
   c = math.cos_f64(rad)
   s = math.sin_f64(rad)
@@ -425,6 +470,18 @@ def mat4d_rotate_y(rad: F64) -> Mat4d
 end
 
 @[nogc]
+def mat4d_rotate_z(rad: F64) -> Mat4d
+  c = math.cos_f64(rad)
+  s = math.sin_f64(rad)
+  r = mat4d_identity()
+  r.m[0] = c
+  r.m[1] = s
+  r.m[4] = 0.0 - s
+  r.m[5] = c
+  r
+end
+
+@[nogc]
 def mat4d_perspective(fovy_rad: F64, aspect: F64, znear: F64, zfar: F64) -> Mat4d
   f = 1.0 / math.tan_f64(fovy_rad * 0.5)
   r = Mat4d.zero()
@@ -433,6 +490,33 @@ def mat4d_perspective(fovy_rad: F64, aspect: F64, znear: F64, zfar: F64) -> Mat4
   r.m[10] = (zfar + znear) / (znear - zfar)
   r.m[11] = -1.0
   r.m[14] = (2.0 * zfar * znear) / (znear - zfar)
+  r
+end
+
+@[nogc]
+def mat4d_perspective_vk(fovy_rad: F64, aspect: F64, znear: F64, zfar: F64) -> Mat4d
+  f = 1.0 / math.tan_f64(fovy_rad * 0.5)
+  r = Mat4d.zero()
+  r.m[0] = f / aspect
+  r.m[5] = 0.0 - f
+  r.m[10] = zfar / (znear - zfar)
+  r.m[11] = -1.0
+  r.m[14] = (zfar * znear) / (znear - zfar)
+  r
+end
+
+@[nogc]
+def mat4d_ortho(left: F64, right: F64, bottom: F64, top: F64, znear: F64, zfar: F64) -> Mat4d
+  rl = right - left
+  tb = top - bottom
+  fn_d = zfar - znear
+  r = mat4d_identity()
+  r.m[0] = 2.0 / rl
+  r.m[5] = 2.0 / tb
+  r.m[10] = (0.0 - 2.0) / fn_d
+  r.m[12] = (0.0 - (right + left)) / rl
+  r.m[13] = (0.0 - (top + bottom)) / tb
+  r.m[14] = (0.0 - (zfar + znear)) / fn_d
   r
 end
 
@@ -505,6 +589,13 @@ struct Quatd
   end
 
   @[nogc]
+  def rotate_vec3(v: Vec3d) -> Vec3d
+    qv = Vec3d.new(@x, @y, @z)
+    t = qv.cross(v) * 2.0
+    v + t * @w + qv.cross(t)
+  end
+
+  @[nogc]
   def slerp(o: Quatd, t: F64) -> Quatd
     a = self.normalize()
     b = o.normalize()
@@ -520,6 +611,9 @@ struct Quatd
         a.z + (b.z - a.z) * t,
         a.w + (b.w - a.w) * t
       ).normalize()
+    end
+    if d > 1.0
+      d = 1.0
     end
     theta0 = math.acos_f64(d)
     sin0 = math.sin_f64(theta0)

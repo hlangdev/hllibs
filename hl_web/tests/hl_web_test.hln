@@ -1476,3 +1476,94 @@ def test_chunked_smuggling_limits_trailers_rate_limiter_bounds() -> Void
   t.assert(rl_bound.buckets.len() <= 4096, "RateLimiter bounds bucket map size under unique-key flood")
   rl_bound.destroy()
 end
+
+def test_cookie_rfc6265_gzip_ranges_and_app_serve_conn_http10() -> Void
+  # RFC 6265 token characters enforced on cookie names
+  r = web.text("ok")
+  _ = r.set_cookie("bad,name", "v")
+  _ = r.set_cookie("bad\"name", "v")
+  _ = r.set_cookie("bad/name", "v")
+  _ = r.set_cookie("bad:name", "v")
+  _ = r.set_cookie("bad name", "v")
+  t.assert_eq(r.headers_all("Set-Cookie").len.to_i64, 0, "non-token cookie names rejected")
+
+  _ = r.set_cookie("sess_id.1-a~!", "ok", "/", false, false, "Lax", -1)
+  t.assert_eq(r.headers_all("Set-Cookie").len.to_i64, 1, "RFC 6265 token cookie name accepted")
+
+  # gzip_middleware skips 206 Partial Content and 416 Range Not Satisfiable
+  big = str.repeat("compressible-range-data-", 60)
+  app = web.App.new()
+  app.use(web.gzip_middleware(web.GzipConfig { min_bytes: 64 }))
+  app.get("/partial", fn(ctx: web.Context) -> web.WebResponse do
+    rp = web.response(206, "text/plain", big)
+    rp.set_header("Content-Range", "bytes 0-#{big.len - 1}/#{big.len * 2}")
+  end)
+  app.get("/unsat", fn(ctx: web.Context) -> web.WebResponse do
+    ru = web.response(416, "text/plain", big)
+    ru.set_header("Content-Range", "bytes */10")
+  end)
+  app.get("/ping", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("pong")
+  end)
+
+  rq206 = web.make_request("GET", "/partial")
+  rq206.set_header("Accept-Encoding", "gzip")
+  rs206 = app.handle_request(rq206)
+  t.assert_eq(rs206.status.to_i64, 206, "206 status preserved")
+  t.assert(rs206.header("Content-Encoding") == nil, "206 skipped by gzip")
+  t.assert_eq_str(rs206.body, big, "206 body unmodified")
+
+  rq416 = web.make_request("GET", "/unsat")
+  rq416.set_header("Accept-Encoding", "gzip")
+  rs416 = app.handle_request(rq416)
+  t.assert_eq(rs416.status.to_i64, 416, "416 status preserved")
+  t.assert(rs416.header("Content-Encoding") == nil, "416 skipped by gzip")
+
+  # App.serve_conn honors HTTP/1.0 keep-alive semantics
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for App.serve_conn HTTP/1.0 test")
+  match ln_r
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      match ln.accept()
+      when .ok(c1)
+        _ = app.serve_conn(c1, 4)
+        c1.close()
+      when .err(_)
+      end
+      match ln.accept()
+      when .ok(c2)
+        _ = app.serve_conn(c2, 4)
+        c2.close()
+      when .err(_)
+      end
+    end)
+
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(c1)
+      defer c1.close()
+      _ = c1.write_str("GET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+      raw1 = read_all_from_stream(c1)
+      t.assert(str.contains(raw1, "Connection: close\r\n"), "App.serve_conn closes HTTP/1.0 without keep-alive")
+    when .err(e)
+      t.fail("c1 connect: #{e}")
+    end
+
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(c2)
+      defer c2.close()
+      _ = c2.write_str("GET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\nGET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+      raw2 = read_all_from_stream(c2)
+      t.assert(str.contains(raw2, "Connection: keep-alive\r\n\r\npong"), "App.serve_conn keeps HTTP/1.0 alive with Connection: keep-alive")
+      t.assert(str.contains(raw2, "Connection: close\r\n\r\npong"), "App.serve_conn closes HTTP/1.0 follow-up without keep-alive")
+    when .err(e)
+      t.fail("c2 connect: #{e}")
+    end
+
+    _ = srv.join()
+  end
+end

@@ -66,19 +66,10 @@ end
 
 @[nogc]
 def fast_sqrt_f32(v: F32) -> F32
-  if v <= 0.0.to_f32
+  if !(v > 0.0.to_f32)
     return 0.0.to_f32
   end
-  x = v
-  if x < 1.0.to_f32
-    x = 1.0.to_f32
-  end
-  i: I32 = 0
-  while i < 8
-    x = 0.5.to_f32 * (x + v / x)
-    i += 1
-  end
-  x
+  v.sqrt()
 end
 
 struct Canvas
@@ -708,12 +699,13 @@ def canvas_fill_shadow(c: Ptr[Canvas], r: Rect, radius: I32, blur: I32, offset_y
   if pad < 2
     pad = 2
   end
-  box = Rect.new(r.x - pad, r.y + offset_y - pad / 2, r.w + pad * 2, r.h + pad * 2)
+  rad_i = clamp_rounded_radius(r, radius)
+  box = Rect.new(r.x - pad, r.y + offset_y - pad, r.w + pad * 2, r.h + pad * 2)
   vis = rect_intersect(box, canvas_clip(c))
   if vis.w <= 0 or vis.h <= 0
     return
   end
-  canvas_fill_shadow_rows(c.pixels, c.stride, r, vis, radius, pad, offset_y, col, vis.y, vis.y + vis.h)
+  canvas_fill_shadow_rows(c.pixels, c.stride, r, vis, rad_i, pad, offset_y, col, vis.y, vis.y + vis.h)
 end
 
 def canvas_fill_shadow_parallel(
@@ -732,7 +724,8 @@ def canvas_fill_shadow_parallel(
   if pad < 2
     pad = 2
   end
-  box = Rect.new(r.x - pad, r.y + offset_y - pad / 2, r.w + pad * 2, r.h + pad * 2)
+  rad_i = clamp_rounded_radius(r, radius)
+  box = Rect.new(r.x - pad, r.y + offset_y - pad, r.w + pad * 2, r.h + pad * 2)
   vis = rect_intersect(box, canvas_clip(c))
   if vis.w <= 0 or vis.h <= 0
     return
@@ -740,7 +733,7 @@ def canvas_fill_shadow_parallel(
   pixels = c.pixels
   stride = c.stride
   canvas_dispatch_rows(vis.y, vis.y + vis.h, vis.w, threads, fn(ys: I32, ye: I32) -> Void do
-      canvas_fill_shadow_rows(pixels, stride, r, vis, radius, pad, offset_y, col, ys, ye)
+      canvas_fill_shadow_rows(pixels, stride, r, vis, rad_i, pad, offset_y, col, ys, ye)
     end)
 end
 

@@ -111,10 +111,10 @@ class ServerHandle
     wh = @wake_host
     wp = @wake_port
     hook = @wake_close_fn
+    @wake_mtx.unlock()
     if hook != nil
       hook()
     end
-    @wake_mtx.unlock()
     if wp > 0 and wh.len > 0
       wc = net.tcp_connect_timeout(wh, wp, 100)
       match wc

@@ -173,41 +173,67 @@ def hmac_sha256(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 32]
   st.finish()
 end
 
+struct HmacSha512State
+  inner: sha512.Sha512State
+  opad: StaticArray[U8, 128]
+
+  @[nogc]
+  mut def init_key(key: Slice[U8]) -> Void
+    k0 = StaticArray[U8, 128].zero()
+    if key.len > 128
+      kh = sha512.hash_bytes(key)
+      i: Usize = 0
+      while i < 64
+        k0[i] = kh[i]
+        i += 1
+      end
+    else
+      i: Usize = 0
+      while i < key.len
+        k0[i] = key[i]
+        i += 1
+      end
+    end
+
+    ipad = StaticArray[U8, 128].zero()
+    @opad = StaticArray[U8, 128].zero()
+    j: Usize = 0
+    while j < 128
+      ipad[j] = k0[j] ^ 0x36
+      @opad[j] = k0[j] ^ 0x5c
+      j += 1
+    end
+
+    @inner = sha512.new_state()
+    @inner.update(ipad.as_slice)
+  end
+
+  @[nogc]
+  mut def update(data: Slice[U8]) -> Void
+    @inner.update(data)
+  end
+
+  @[nogc]
+  mut def finish() -> StaticArray[U8, 64]
+    inner_sum = @inner.finish()
+    outer = sha512.new_state()
+    outer.update(@opad.as_slice)
+    outer.update(inner_sum.as_slice)
+    outer.finish()
+  end
+end
+
+@[nogc]
+def hmac_sha512_init(key: Slice[U8]) -> HmacSha512State
+  st = HmacSha512State.zero()
+  st.init_key(key)
+  st
+end
+
 @[nogc]
 def hmac_sha512(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 64]
-  k0 = StaticArray[U8, 128].zero()
-  if key.len > 128
-    kh = sha512.hash_bytes(key)
-    i: Usize = 0
-    while i < 64
-      k0[i] = kh[i]
-      i += 1
-    end
-  else
-    i: Usize = 0
-    while i < key.len
-      k0[i] = key[i]
-      i += 1
-    end
-  end
-
-  ipad = StaticArray[U8, 128].zero()
-  opad = StaticArray[U8, 128].zero()
-  j: Usize = 0
-  while j < 128
-    ipad[j] = k0[j] ^ 0x36
-    opad[j] = k0[j] ^ 0x5c
-    j += 1
-  end
-
-  st = sha512.new_state()
-  st.update(ipad.as_slice)
+  st = hmac_sha512_init(key)
   st.update(data)
-  inner = st.finish()
-
-  st.reset()
-  st.update(opad.as_slice)
-  st.update(inner.as_slice)
   st.finish()
 end
 

@@ -169,15 +169,20 @@ def hlev_backend_poll_update(lp: Ptr[HlevLoop], poll: Ptr[HlevPoll], events: I32
   end
   kq = lp.backend_fd.to_i32
   ud = poll.as_ptr[Void]()
+  added_read = false
   if (events & types.hlev_readable) != 0
     if bsd_kq_set_filter(kq, poll.fd, evfilt_read, ev_add | ev_enable, ud) < 0
       return types.hlev_err_io
     end
+    added_read = true
   elsif !is_add
     _ = bsd_kq_set_filter(kq, poll.fd, evfilt_read, ev_delete, nil)
   end
   if (events & types.hlev_writable) != 0
     if bsd_kq_set_filter(kq, poll.fd, evfilt_write, ev_add | ev_enable, ud) < 0
+      if is_add and added_read
+        _ = bsd_kq_set_filter(kq, poll.fd, evfilt_read, ev_delete, nil)
+      end
       return types.hlev_err_io
     end
   elsif !is_add

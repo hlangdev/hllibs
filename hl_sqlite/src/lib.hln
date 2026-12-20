@@ -396,6 +396,10 @@ struct SqlContext
   end
 
   def result_text(val: String) -> Void
+    if val.len > 2147483647
+      self.result_error_cstr("SQLite result text exceeds 32-bit length limit")
+      return
+    end
     ptr = "".cstr
     if val.len > 0
       ptr = val.cstr
@@ -416,6 +420,10 @@ struct SqlContext
   end
 
   def result_error(msg: String) -> Void
+    if msg.len > 2147483647
+      self.result_error_cstr("SQLite error message exceeds 32-bit length limit")
+      return
+    end
     ptr = "".cstr
     if msg.len > 0
       ptr = msg.cstr
@@ -562,6 +570,9 @@ class SqliteStmt
     if h == nil
       return Result[Bool, String].err("statement is finalized")
     end
+    if val.len > 2147483647
+      return Result[Bool, String].err("SQLite bind text exceeds 32-bit length limit")
+    end
     f = bitcast[@[nogc] Fn(Ptr[Void], I32, Ptr[U8], I32, Ptr[Void]?) -> I32](g_sqlite_api.fn_bind_text)
     ptr = "".cstr
     if val.len > 0
@@ -578,6 +589,9 @@ class SqliteStmt
     h = @handle
     if h == nil
       return Result[Bool, String].err("statement is finalized")
+    end
+    if data.len > 2147483647
+      return Result[Bool, String].err("SQLite bind blob exceeds 32-bit length limit")
     end
     f = bitcast[@[nogc] Fn(Ptr[Void], I32, Ptr[U8], I32, Ptr[Void]?) -> I32](g_sqlite_api.fn_bind_blob)
     # Keep pointer non-NULL even for zero-length blobs so SQLite binds X'' instead of NULL.
@@ -753,6 +767,13 @@ class SqliteStmt
       return nil
     end
     self.col_text(col)
+  end
+
+  def col_blob_opt(col: I32) -> Array[U8]?
+    if self.col_is_null(col)
+      return nil
+    end
+    self.col_blob(col)
   end
 
   def col_decltype(col: I32) -> String
@@ -1009,6 +1030,9 @@ class SqliteDb
     h = @handle
     if h == nil
       return Result[SqliteStmt, String].err("SQLite database is closed")
+    end
+    if sql.len > 2147483647
+      return Result[SqliteStmt, String].err("SQLite SQL statement exceeds 32-bit length limit")
     end
     fprep = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, Ptr[Ptr[Void]?], Ptr[Ptr[U8]?]?) -> I32](g_sqlite_api.fn_prepare_v2)
     stmt_ptr: Ptr[Void]? = nil

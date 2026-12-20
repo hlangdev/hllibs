@@ -487,3 +487,53 @@ def test_vk3d_hlgpu_shared_device_interop() -> Void
     t.assert(d3 < 0.001.to_f32, "zero-copy VB[3] == 45.0")
   end
 end
+
+def test_sqrt_shadow_bounds_lerp_nan_and_r3d_sin() -> Void
+  # 1. Exact IEEE sqrt across wide magnitude range
+  s_big = fast_sqrt_f32(1000000.0.to_f32)
+  t.assert((s_big - 1000.0.to_f32).fabs() < 0.01.to_f32, "fast_sqrt_f32(1e6) == 1000")
+  s_mid = fast_sqrt_f32(10000.0.to_f32)
+  t.assert((s_mid - 100.0.to_f32).fabs() < 0.001.to_f32, "fast_sqrt_f32(1e4) == 100")
+  s_tiny = fast_sqrt_f32(0.00000001.to_f32)
+  t.assert((s_tiny - 0.0001.to_f32).fabs() < 0.00001.to_f32, "fast_sqrt_f32(1e-8) == 1e-4")
+  t.assert(fast_sqrt_f32(0.0.to_f32) == 0.0.to_f32, "fast_sqrt_f32(0) == 0")
+  t.assert(fast_sqrt_f32(-4.0.to_f32) == 0.0.to_f32, "fast_sqrt_f32(-4) == 0")
+  nan_f = 0.0.to_f32 / 0.0.to_f32
+  t.assert(fast_sqrt_f32(nan_f) == 0.0.to_f32, "fast_sqrt_f32(NaN) == 0")
+
+  # 2. color_lerp clamps NaN safely to endpoint a
+  ca = rgb(40, 80, 120)
+  cb = rgb(200, 160, 20)
+  cl = color_lerp(ca, cb, nan_f)
+  t.assert_eq(cl.r, 40.to_u8, "color_lerp NaN r == a.r")
+  t.assert_eq(cl.g, 80.to_u8, "color_lerp NaN g == a.g")
+  t.assert_eq(cl.b, 120.to_u8, "color_lerp NaN b == a.b")
+
+  # 3. Centered drop shadow (offset_y=0) must feather symmetrically above and below rect
+  w: I32 = 80
+  h: I32 = 80
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc shadow fb")
+  defer t_free(raw)
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_clear(&c, rgb(255, 255, 255))
+  card = Rect.new(20, 20, 40, 40)
+  canvas_fill_shadow(&c, card, 99, 12, 0, rgba(0, 0, 0, 200))
+  # 9px above top edge (y=11) vs 9px below bottom edge (y=68): both must darken identically
+  top_s = argb_to_color(canvas_get_pixel(&c, 40, 11))
+  bot_s = argb_to_color(canvas_get_pixel(&c, 40, 68))
+  t.assert(top_s.r < 255, "shadow top feather not clipped at -pad/2")
+  t.assert_eq(top_s.r, bot_s.r, "centered shadow top and bottom match symmetrically")
+
+  # Negative radius also clamps safely and still renders shadow pixels
+  canvas_clear(&c, rgb(255, 255, 255))
+  canvas_fill_shadow(&c, card, -10, 8, 0, rgba(0, 0, 0, 180))
+  neg_top = argb_to_color(canvas_get_pixel(&c, 40, 14))
+  t.assert(neg_top.r < 255, "negative radius shadow clamped and visible")
+
+  # 4. r3d_sin terminates cleanly on NaN and large angles
+  t.assert(r3d_sin(nan_f) == 0.0.to_f32, "r3d_sin(NaN) == 0")
+  s_huge = r3d_sin(10000.0.to_f32)
+  t.assert(s_huge >= -1.01.to_f32 and s_huge <= 1.01.to_f32, "r3d_sin(10000) finite in [-1, 1]")
+  t.assert(r3d_sin(2000000000.0.to_f32) == 0.0.to_f32, "r3d_sin(2e9) guarded")
+end

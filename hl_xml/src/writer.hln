@@ -272,6 +272,22 @@ priv def writer_has_pi_close(s: String) -> Bool
   false
 end
 
+priv def writer_is_xml_char(cp: U32) -> Bool
+  cp == 0x09 or cp == 0x0A or cp == 0x0D or (cp >= 0x20 and cp <= 0xD7FF) or (cp >= 0xE000 and cp <= 0xFFFD) or (cp >= 0x10000 and cp <= 0x10FFFF)
+end
+
+priv def writer_validate_xml_chars(s: String) -> Bool
+  pos: Usize = 0
+  while pos < s.len
+    st = writer_decode_utf8_at(s, pos)
+    if !st.valid or !writer_is_xml_char(st.cp)
+      return false
+    end
+    pos += st.len
+  end
+  true
+end
+
 priv def writer_encode_text_into(out: Array[U8], s: String) -> Void
   i: Usize = 0
   while i < s.len
@@ -512,6 +528,28 @@ class XmlWriter
     if !writer_is_valid_name(name, true)
       return Result[Bool, String].err("xml writer: invalid attribute name '#{name}'")
     end
+    if !writer_validate_xml_chars(val)
+      return Result[Bool, String].err("xml writer: attribute '#{name}' contains invalid XML character")
+    end
+    if name == "xmlns:"
+      return Result[Bool, String].err("xml writer: empty namespace prefix in 'xmlns:'")
+    end
+    if name == "xmlns"
+      if val == writer_xml_ns_uri or val == writer_xmlns_ns_uri
+        return Result[Bool, String].err("xml writer: cannot bind default namespace to reserved URI '#{val}'")
+      end
+    elsif name.len > 6 and name.slice(0, 6).to_string == "xmlns:"
+      pfx = name.slice(6, name.len).to_string
+      if pfx == "xmlns"
+        return Result[Bool, String].err("xml writer: prefix 'xmlns' cannot be declared")
+      end
+      if pfx == "xml" and val != writer_xml_ns_uri
+        return Result[Bool, String].err("xml writer: prefix 'xml' must bind to '#{writer_xml_ns_uri}'")
+      end
+      if pfx != "xml" and (val == writer_xml_ns_uri or val == writer_xmlns_ns_uri)
+        return Result[Bool, String].err("xml writer: reserved namespace URI cannot be bound to prefix '#{pfx}'")
+      end
+    end
     i: Usize = 0
     while i < @open_attrs.len
       if @open_attrs[i] == name
@@ -540,16 +578,24 @@ class XmlWriter
     if @stack.len == 0
       return Result[Bool, String].err("xml writer: cannot write text outside root element")
     end
+    if !writer_validate_xml_chars(s)
+      return Result[Bool, String].err("xml writer: text contains invalid XML character")
+    end
     self.close_start_tag()
-    @stack[@stack.len - 1].has_inline = true
-    writer_encode_text_into(@out, s)
-    @wrote_any = true
+    if s.len > 0
+      @stack[@stack.len - 1].has_inline = true
+      writer_encode_text_into(@out, s)
+      @wrote_any = true
+    end
     Result[Bool, String].ok(true)
   end
 
   def cdata(s: String) -> Result[Bool, String]
     if @stack.len == 0
       return Result[Bool, String].err("xml writer: cannot write CDATA outside root element")
+    end
+    if !writer_validate_xml_chars(s)
+      return Result[Bool, String].err("xml writer: CDATA contains invalid XML character")
     end
     self.close_start_tag()
     @stack[@stack.len - 1].has_inline = true

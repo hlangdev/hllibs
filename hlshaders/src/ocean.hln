@@ -130,7 +130,7 @@ def ocean_build_indexed_grid(
   out_vert_count: Ptr[U32],
   out_index_count: Ptr[U32]
 ) -> Void
-  if segs == 0
+  if segs == 0 or segs > 65534
     out_vert_count.* = 0
     out_index_count.* = 0
     return

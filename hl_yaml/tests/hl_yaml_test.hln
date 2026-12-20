@@ -1095,3 +1095,48 @@ def test_alias_isolation_depth_limit_and_merge_key_quoting() -> Void
     t.fail("flow roundtrip for literal '<<' key failed: #{e}\nout:\n#{s_flow}")
   end
 end
+
+def test_float_leading_zeros_unicode_escapes_folding_doc_marker_and_flow_colon() -> Void
+  # 1. Leading fractional zeros do not exhaust precision cap
+  match yaml.parse("small: 0.000000000000000000001\nscaled: 0.000000000000000000005e25\n")
+  when .ok(doc)
+    sm = yaml.map_get_f64(doc, "small") ?? 0.0
+    sc = yaml.map_get_f64(doc, "scaled") ?? 0.0
+    sm_scaled = sm * 1000000000000.0 * 1000000000.0
+    t.assert(sm_scaled > 0.9 and sm_scaled < 1.1, "0.000...1 parsed accurately as 1e-21")
+    t.assert(sc > 49999.0 and sc < 50001.0, "0.000...5e25 parsed accurately as 50000.0")
+  when .err(e)
+    t.fail("leading zero float parse err: #{e}")
+  end
+
+  # 2. Invalid Unicode surrogate and > U+10FFFF escapes rejected
+  t.assert(result.is_err(yaml.parse("a: \"\\uD800\"")), "surrogate \\uD800 rejected")
+  t.assert(result.is_err(yaml.parse("a: \"\\U00110000\"")), "out-of-range \\U00110000 rejected")
+
+  # 3. Escaped trailing whitespace preserved across double-quoted line fold
+  match yaml.parse("a: \"x\\ \ny\"\nb: \"x\\t\ny\"\n")
+  when .ok(fd)
+    t.assert_eq_str(yaml.map_get_str(fd, "a") ?? "", "x  y", "escaped space preserved on fold")
+    t.assert_eq_str(yaml.map_get_str(fd, "b") ?? "", "x\t y", "escaped tab preserved on fold")
+  when .err(e)
+    t.fail("folded escape parse err: #{e}")
+  end
+
+  # 4. Root-level block scalar stops at ... / --- document markers
+  match yaml.parse_all("--- |\nhello\n...\n---\nsecond: 1\n")
+  when .ok(docs)
+    t.assert_eq(docs.len.to_i64, 2, "parse_all splits root block scalar at ... and ---")
+    t.assert_eq_str(yaml.as_str(docs[0]) ?? "", "hello\n", "first doc block scalar value")
+    t.assert_eq(yaml.map_get_i64(docs[1], "second") ?? 0, 1, "second doc parsed cleanly")
+  when .err(e)
+    t.fail("parse_all block scalar doc marker err: #{e}")
+  end
+
+  # 5. Flow mapping plain key followed by colon + newline
+  match yaml.parse("{\n  a:\n    1\n}\n")
+  when .ok(fm)
+    t.assert_eq(yaml.map_get_i64(fm, "a") ?? 0, 1, "flow mapping key followed by colon-newline")
+  when .err(e)
+    t.fail("flow mapping colon-newline err: #{e}")
+  end
+end

@@ -275,3 +275,28 @@ def test_hlgpu_ocean_and_cloth_compute() -> Void
     t.assert(pout[6] > 0.0.to_f32, "free cloth vertex pushed by wind")
   end
 end
+
+def test_ocean_overflow_guard_and_cloth_sphere_center() -> Void
+  # Oversized segment count rejected cleanly without U32 wraparound
+  ov_v: U32 = 99
+  ov_i: U32 = 99
+  dummy_f: StaticArray[F32, 9] = StaticArray[F32, 9].zero()
+  dummy_u: StaticArray[U32, 6] = StaticArray[U32, 6].zero()
+  ocean_build_indexed_grid(70000, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.5.to_f32, 1.0.to_f32, &dummy_f[0], 1, &dummy_u[0], 6, &ov_v, &ov_i)
+  t.assert_eq(ov_v, 0.to_u32, "ocean rejects segs > 65534 vert count")
+  t.assert_eq(ov_i, 0.to_u32, "ocean rejects segs > 65534 index count")
+
+  # Cloth vertex exactly at collision sphere center is pushed out to surface
+  sim = ClothSim.zero()
+  cloth_init(&sim)
+  idx = cloth_idx(5, 5)
+  cx = sim.px[idx]
+  cy = sim.py[idx]
+  cz = sim.pz[idx]
+  cloth_collide_sphere(&sim, cx, cy, cz, 0.5.to_f32)
+  dx = sim.px[idx] - cx
+  dy = sim.py[idx] - cy
+  dz = sim.pz[idx] - cz
+  dist = (dx * dx + dy * dy + dz * dz).sqrt()
+  t.assert((dist - 0.5.to_f32).fabs() < 0.001.to_f32, "vertex at sphere center pushed to surface")
+end

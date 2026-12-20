@@ -89,6 +89,34 @@ def encode_rgb24(im: Image) -> Result[Array[U8], String]
   encode_bmp_bpp(im, 24)
 end
 
+@[nogc]
+priv def bmp_mask_info(mask: U32, out_shift: Ptr[U32], out_max: Ptr[U32]) -> Bool
+  if mask == 0
+    return false
+  end
+  shift: U32 = 0
+  m = mask
+  while (m & 1) == 0
+    m = m >> 1
+    shift += 1
+  end
+  if (m & (m + 1)) != 0
+    return false
+  end
+  out_shift.* = shift
+  out_max.* = m
+  true
+end
+
+@[nogc]
+priv def bmp_extract_chan(px: U32, mask: U32, shift: U32, max_v: U32) -> U8
+  v = (px & mask) >> shift
+  if max_v == 255
+    return v.to_u8
+  end
+  ((v.to_u64 * 255 + (max_v.to_u64 / 2)) / max_v.to_u64).to_u8
+end
+
 def decode(data: Slice[U8]) -> Result[Image, String]
   if data.len < 54
     return Result[Image, String].err("bmp decode: input shorter than 54 bytes")
@@ -128,8 +156,55 @@ def decode(data: Slice[U8]) -> Result[Image, String]
   if bpp != 24 and bpp != 32
     return Result[Image, String].err("bmp decode: only 24-bit and 32-bit uncompressed BMP supported")
   end
-  if comp != 0 and !(bpp == 32 and comp == 3)
+  is_bitfields = bpp == 32 and (comp == 3 or comp == 6)
+  if comp != 0 and !is_bitfields
     return Result[Image, String].err("bmp decode: unsupported BMP compression")
+  end
+
+  r_mask: U32 = 0x00FF0000
+  g_mask: U32 = 0x0000FF00
+  b_mask: U32 = 0x000000FF
+  a_mask: U32 = 0xFF000000
+  r_shift: U32 = 16
+  g_shift: U32 = 8
+  b_shift: U32 = 0
+  a_shift: U32 = 24
+  r_max: U32 = 255
+  g_max: U32 = 255
+  b_max: U32 = 255
+  a_max: U32 = 255
+  use_masks = false
+
+  if is_bitfields
+    need_mask_bytes: Usize = 12
+    if comp == 6 or dib_sz >= 56
+      need_mask_bytes = 16
+    end
+    if px_off < 54 + need_mask_bytes or 54 + need_mask_bytes > data.len
+      return Result[Image, String].err("bmp decode: truncated BI_BITFIELDS color masks")
+    end
+    r_mask = binary.get_u32_le(data, 54)
+    g_mask = binary.get_u32_le(data, 58)
+    b_mask = binary.get_u32_le(data, 62)
+    if need_mask_bytes == 16
+      a_mask = binary.get_u32_le(data, 66)
+    else
+      a_mask = 0
+    end
+    if (r_mask & g_mask) != 0 or (r_mask & b_mask) != 0 or (g_mask & b_mask) != 0
+      return Result[Image, String].err("bmp decode: overlapping BI_BITFIELDS color masks")
+    end
+    if !bmp_mask_info(r_mask, &r_shift, &r_max) or \
+       !bmp_mask_info(g_mask, &g_shift, &g_max) or \
+       !bmp_mask_info(b_mask, &b_shift, &b_max)
+      return Result[Image, String].err("bmp decode: invalid BI_BITFIELDS color mask")
+    end
+    if a_mask != 0
+      if (a_mask & (r_mask | g_mask | b_mask)) != 0 or !bmp_mask_info(a_mask, &a_shift, &a_max)
+        return Result[Image, String].err("bmp decode: invalid BI_BITFIELDS alpha mask")
+      end
+    end
+    use_masks = !(r_mask == 0x00FF0000 and g_mask == 0x0000FF00 and b_mask == 0x000000FF and a_mask == 0xFF000000)
   end
 
   bytes_per_px = (bpp / 8).to_u64
@@ -154,13 +229,25 @@ def decode(data: Slice[U8]) -> Result[Image, String]
     while x < wu
       sp = row_base + x * bytes_per_px.to_usize
       dp = (y * wu + x) * 4
-      out_im.pixels[dp] = data[sp + 2]
-      out_im.pixels[dp + 1] = data[sp + 1]
-      out_im.pixels[dp + 2] = data[sp]
-      if bpp == 32
-        out_im.pixels[dp + 3] = data[sp + 3]
+      if use_masks
+        px = binary.get_u32_le(data, sp)
+        out_im.pixels[dp] = bmp_extract_chan(px, r_mask, r_shift, r_max)
+        out_im.pixels[dp + 1] = bmp_extract_chan(px, g_mask, g_shift, g_max)
+        out_im.pixels[dp + 2] = bmp_extract_chan(px, b_mask, b_shift, b_max)
+        if a_mask != 0
+          out_im.pixels[dp + 3] = bmp_extract_chan(px, a_mask, a_shift, a_max)
+        else
+          out_im.pixels[dp + 3] = 255
+        end
       else
-        out_im.pixels[dp + 3] = 255
+        out_im.pixels[dp] = data[sp + 2]
+        out_im.pixels[dp + 1] = data[sp + 1]
+        out_im.pixels[dp + 2] = data[sp]
+        if bpp == 32
+          out_im.pixels[dp + 3] = data[sp + 3]
+        else
+          out_im.pixels[dp + 3] = 255
+        end
       end
       x += 1
     end

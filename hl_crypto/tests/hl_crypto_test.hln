@@ -757,3 +757,109 @@ def test_rfc7748_x25519_vectors_and_ecdh() -> Void
     t.fail("kp1 err: #{e}")
   end
 end
+
+@[nogc]
+def nogc_hkdf512_and_hmac_streaming_smoke() -> Bool
+  salt = "s"
+  ikm = "ikm"
+  prk = crypto.hkdf_sha512_extract(salt.slice(0, 1), ikm.slice(0, 3))
+  k = "key"
+  st256 = crypto.hmac_sha256_init(k.slice(0, 3))
+  st256.update("ab".slice(0, 2))
+  st256.update("c".slice(0, 1))
+  d256 = st256.finish()
+  st512 = crypto.hmac_sha512_init(k.slice(0, 3))
+  st512.update("ab".slice(0, 2))
+  st512.update("c".slice(0, 1))
+  d512 = st512.finish()
+  o256 = crypto.hmac_sha256(k.slice(0, 3), "abc".slice(0, 3))
+  o512 = crypto.hmac_sha512(k.slice(0, 3), "abc".slice(0, 3))
+  prk[0] == prk[0] and crypto.constant_time_eq(d256.as_slice, o256.as_slice) and crypto.constant_time_eq(d512.as_slice, o512.as_slice)
+end
+
+def test_hmac512_streaming_exports_argon2_verify_and_pbkdf2_overflow() -> Void
+  # RFC 4231 Case 4 streamed across irregular chunks
+  k4 = decode_hex("0102030405060708090a0b0c0d0e0f10111213141516171819")
+  d4 = repeat_byte(0xcd, 50)
+  st = crypto.hmac_sha512_init(k4.as_slice)
+  st.update(d4.as_slice.slice(0, 7))
+  st.update(d4.as_slice.slice(7, 31))
+  st.update(d4.as_slice.slice(31, 50))
+  sum = st.finish()
+  t.assert_eq_str(
+    hex.encode(sum.as_slice),
+    "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd",
+    "streaming HMAC-SHA512 matches RFC 4231 Case 4"
+  )
+
+  # Top-level hex and @[nogc] exports
+  k2 = "Jefe"
+  d2 = "what do ya want for nothing?"
+  t.assert_eq_str(
+    crypto.hmac_sha256_hex(k2.slice(0, k2.len), d2.slice(0, d2.len)),
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    "crypto.hmac_sha256_hex"
+  )
+  t.assert_eq_str(
+    crypto.hmac_sha512_hex(k2.slice(0, k2.len), d2.slice(0, d2.len)),
+    "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    "crypto.hmac_sha512_hex"
+  )
+  t.assert_eq_str(
+    crypto.blake3_hash_hex("".slice(0, 0)),
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "crypto.blake3_hash_hex empty"
+  )
+  t.assert(nogc_hkdf512_and_hmac_streaming_smoke(), "@[nogc] hkdf_sha512_extract and streaming HMAC smoke")
+
+  # PBKDF2 rejects oversized dk_len beyond RFC 8018 32-bit block counter limit
+  pw = "password"
+  salt = "salt"
+  over256 = (0xFFFFFFFF.to_u64 * 32.to_u64 + 1.to_u64).to_usize
+  over512 = (0xFFFFFFFF.to_u64 * 64.to_u64 + 1.to_u64).to_usize
+  t.assert(result.is_err(crypto.pbkdf2_hmac_sha256(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, over256)), "pbkdf2_hmac_sha256 rejects dk_len > (2^32-1)*32")
+  t.assert(result.is_err(crypto.pbkdf2_hmac_sha512(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, over512)), "pbkdf2_hmac_sha512 rejects dk_len > (2^32-1)*64")
+
+  # Argon2id verify helpers (match + mismatch, with and without secret/AD)
+  apw = "correct-horse-battery"
+  asalt = "unique-salt-16b!"
+  asec = "pepper"
+  aad = "app-v1"
+  match crypto.argon2id_hash(apw.slice(0, apw.len), asalt.slice(0, asalt.len), 1, 64, 1, 32)
+  when .ok(tag)
+    match crypto.argon2id_verify(apw.slice(0, apw.len), asalt.slice(0, asalt.len), tag.as_slice, 1, 64, 1)
+    when .ok(ok_v)
+      t.assert(ok_v, "argon2id_verify accepts matching password")
+    when .err(e)
+      t.fail("argon2id_verify ok err: #{e}")
+    end
+    wrong_pw = "wrong-horse-battery!!"
+    match crypto.argon2id_verify(wrong_pw.slice(0, wrong_pw.len), asalt.slice(0, asalt.len), tag.as_slice, 1, 64, 1)
+    when .ok(ok_bad)
+      t.assert(!ok_bad, "argon2id_verify rejects wrong password")
+    when .err(e)
+      t.fail("argon2id_verify bad err: #{e}")
+    end
+  when .err(e)
+    t.fail("argon2id_hash setup err: #{e}")
+  end
+
+  match crypto.argon2id_hash_with_ad(apw.slice(0, apw.len), asalt.slice(0, asalt.len), asec.slice(0, asec.len), aad.slice(0, aad.len), 1, 64, 1, 32)
+  when .ok(tag_ad)
+    match crypto.argon2id_verify_with_ad(apw.slice(0, apw.len), asalt.slice(0, asalt.len), asec.slice(0, asec.len), aad.slice(0, aad.len), tag_ad.as_slice, 1, 64, 1)
+    when .ok(ok_ad)
+      t.assert(ok_ad, "argon2id_verify_with_ad accepts matching inputs")
+    when .err(e)
+      t.fail("argon2id_verify_with_ad ok err: #{e}")
+    end
+    bad_ad = "app-v2"
+    match crypto.argon2id_verify_with_ad(apw.slice(0, apw.len), asalt.slice(0, asalt.len), asec.slice(0, asec.len), bad_ad.slice(0, bad_ad.len), tag_ad.as_slice, 1, 64, 1)
+    when .ok(ok_bad_ad)
+      t.assert(!ok_bad_ad, "argon2id_verify_with_ad rejects mismatched AD")
+    when .err(e)
+      t.fail("argon2id_verify_with_ad bad err: #{e}")
+    end
+  when .err(e)
+    t.fail("argon2id_hash_with_ad setup err: #{e}")
+  end
+end

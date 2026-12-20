@@ -1070,3 +1070,55 @@ def test_false_env_flag_help_bypass_and_doc_escaping() -> Void
   t.assert(str.contains(md, "``foo`bar``"), "markdown code cell uses double-backtick fence around inner backtick")
   t.assert(str.contains(md, "`` ` ``"), "markdown code cell pads leading/trailing backtick")
 end
+
+def test_completions_escaping_alias_help_and_multi_positional_defaults() -> Void
+  # 1. Shell completions sanitize bash function name and escape quotes/special chars
+  sapp = CliApp.new("my-tool", "1.0.0", "Tool")
+  sapp.flag("force", "f", "force", "Don't prompt [unsafe]: $x")
+  sapp.add_subcommand(Subcommand.new("sub", "Don't fail"))
+  match sapp.render_completions("bash")
+  when .ok(bs)
+    t.assert(str.contains(bs, "_my_tool_completions()"), "bash function name replaces hyphen")
+    t.assert(str.contains(bs, "complete -F _my_tool_completions my-tool"), "bash complete uses app name cleanly")
+  when .err(e)
+    t.fail("bash completion err: #{e}")
+  end
+  match sapp.render_completions("zsh")
+  when .ok(zs)
+    t.assert(str.contains(zs, "Don'\\''t prompt \\[unsafe\\]\\: $x"), "zsh escapes single quote, brackets, and colon")
+  when .err(e)
+    t.fail("zsh completion err: #{e}")
+  end
+  match sapp.render_completions("fish")
+  when .ok(fs)
+    t.assert(str.contains(fs, "-d 'Don\\'t prompt [unsafe]: $x'"), "fish escapes single quote in option help")
+    t.assert(str.contains(fs, "-d 'Don\\'t fail'"), "fish escapes single quote in subcommand help")
+  when .err(e)
+    t.fail("fish completion err: #{e}")
+  end
+
+  # 2. Aliases shadow auto --help, and all-hidden positionals omit Arguments: header
+  aapp = CliApp.new("aliasapp", "1.0.0", "Alias app")
+  aapp.add_arg(cli.opt_arg("info", "", "info", "Custom info").with_alias("help"))
+  aapp.add_arg(cli.pos_arg("internal", "Hidden positional").with_hidden(true))
+  htxt = aapp.format_help()
+  t.assert(!str.contains(htxt, "Arguments:"), "all-hidden positionals omit empty Arguments heading")
+  match aapp.parse(["--help", "custom"])
+  when .ok(m)
+    t.assert(!m.help_requested, "alias 'help' shadows auto --help")
+    t.assert_eq_str(m.get_str("info") ?? "", "custom", "alias 'help' populates info option")
+  when .err(e)
+    t.fail("alias parse err: #{e}")
+  end
+
+  # 3. Multiple positional applies default_val fallback when omitted
+  mapp = CliApp.new("mpos", "1.0.0", "Multi pos")
+  mapp.add_arg(cli.pos_arg("targets", "Targets", "a,b").with_delimiter(','))
+  match mapp.parse([])
+  when .ok(mm)
+    t.assert_eq_str(mm.get_str("targets") ?? "", "a", "multiple positional default applied")
+    t.assert_eq(mm.get_strs("targets").len.to_i64, 2, "multiple positional default split by delimiter")
+  when .err(e)
+    t.fail("mpos parse err: #{e}")
+  end
+end

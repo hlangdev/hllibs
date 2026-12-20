@@ -266,6 +266,12 @@ def base64_decode(s: String) -> Result[Array[U8], String]
         return Result[Array[U8], String].err("invalid base64 character")
       end
     end
+    if pad2 and pad3 and (v1 & 0x0F) != 0
+      return Result[Array[U8], String].err("non-zero base64 padding bits")
+    end
+    if !pad2 and pad3 and (v2 & 0x03) != 0
+      return Result[Array[U8], String].err("non-zero base64 padding bits")
+    end
     triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
     out.push(((triple >> 16) & 0xFF).to_u8)
     if !pad2
@@ -789,13 +795,43 @@ def negotiate_protocol(offered_csv: String, supported: Array[String]) -> String
   ""
 end
 
-def format_upgrade_response(accept_key: String, protocol: String = "", extensions: String = "") -> String
+def strip_crlf_or_nul(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b != 0 and b != '\r' and b != '\n'
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def format_upgrade_response_checked(accept_key: String, protocol: String = "", extensions: String = "") -> Result[String, String]
+  if has_crlf_or_nul(accept_key) or has_crlf_or_nul(protocol) or has_crlf_or_nul(extensions)
+    return Result[String, String].err("invalid control character in WebSocket upgrade response parameter")
+  end
   resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{accept_key}\r\n"
   if protocol.len > 0
     resp = resp + "Sec-WebSocket-Protocol: #{protocol}\r\n"
   end
   if extensions.len > 0
     resp = resp + "Sec-WebSocket-Extensions: #{extensions}\r\n"
+  end
+  Result[String, String].ok(resp + "\r\n")
+end
+
+def format_upgrade_response(accept_key: String, protocol: String = "", extensions: String = "") -> String
+  safe_acc = strip_crlf_or_nul(accept_key)
+  safe_proto = strip_crlf_or_nul(protocol)
+  safe_ext = strip_crlf_or_nul(extensions)
+  resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{safe_acc}\r\n"
+  if safe_proto.len > 0
+    resp = resp + "Sec-WebSocket-Protocol: #{safe_proto}\r\n"
+  end
+  if safe_ext.len > 0
+    resp = resp + "Sec-WebSocket-Extensions: #{safe_ext}\r\n"
   end
   resp + "\r\n"
 end
@@ -829,7 +865,12 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
     if cpos != nil
       name = str.to_lower(str.trim(line.slice(0, cpos).to_string))
       val = str.trim(line.slice(cpos + 1, line.len).to_string)
-      hdrs.set(name, val)
+      prev = hdrs.get(name)
+      if prev != nil
+        hdrs.set(name, prev + ", " + val)
+      else
+        hdrs.set(name, val)
+      end
     end
     i += 1
   end
@@ -899,7 +940,12 @@ def parse_upgrade_response_details(
     if cpos != nil
       name = str.to_lower(str.trim(line.slice(0, cpos).to_string))
       val = str.trim(line.slice(cpos + 1, line.len).to_string)
-      hdrs.set(name, val)
+      prev = hdrs.get(name)
+      if prev != nil
+        hdrs.set(name, prev + ", " + val)
+      else
+        hdrs.set(name, val)
+      end
     end
     i += 1
   end
@@ -1045,6 +1091,17 @@ end
 
 def parse_ws_url(raw: String) -> Result[WsUrl, String]
   s = str.trim(raw)
+  ci: Usize = 0
+  while ci < s.len
+    b = s[ci]
+    if b <= 32 or b == 127
+      return Result[WsUrl, String].err("invalid control or whitespace character in WebSocket URL")
+    end
+    if b == '#'
+      return Result[WsUrl, String].err("WebSocket URL must not contain a fragment identifier")
+    end
+    ci += 1
+  end
   low = str.to_lower(s)
   use_tls = false
   rest = ""
@@ -1413,6 +1470,9 @@ class WsConn
     end
     if hdr.payload_len > eff_limit.to_u64
       return Result[WsFrame, String].err("WebSocket frame exceeds max_frame_size")
+    end
+    if hlen.to_u64 > (0xFFFFFFFFFFFFFFFF.to_u64 - hdr.payload_len)
+      return Result[WsFrame, String].err("WebSocket frame length overflow")
     end
 
     total_need = hlen.to_usize + hdr.payload_len.to_usize
@@ -1824,16 +1884,22 @@ def read_http_header_block_fn(
   acc = Array[U8].new()
   tmp = Heap.alloc_slice[U8](2048)
   defer Heap.free_slice(tmp)
-  while acc.len < 65536
+  while true
     hdr_end = find_header_end(acc.as_slice)
     if hdr_end >= 0
       head_len = hdr_end.to_usize + 4
+      if head_len > 65536
+        return Result[String, String].err("WebSocket HTTP handshake exceeded 64 KiB")
+      end
       i = head_len
       while i < acc.len
         out_extra.push(acc[i])
         i += 1
       end
       return Result[String, String].ok(acc.as_slice.slice(0, head_len).to_string)
+    end
+    if acc.len >= 65536
+      return Result[String, String].err("WebSocket HTTP handshake exceeded 64 KiB")
     end
     n = read_cb(tmp)?
     if n == 0

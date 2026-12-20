@@ -84,6 +84,12 @@ def test_byte_slice_primitives_and_scanner() -> Void
 
   empty_sc = pn.from_slice(pn.empty_bytes())
   t.assert(empty_sc.split_next(',') == nil, "split_next on empty slice returns nil")
+
+  bsc = pn.from_slice(pn.str_slice("abc"))
+  t.assert(!bsc.eat_bytes(pn.str_slice("abcd")), "eat_bytes rejects prefix longer than remaining")
+  t.assert(bsc.eat_bytes(pn.str_slice("")), "eat_bytes accepts empty prefix")
+  t.assert(bsc.eat_bytes(pn.str_slice("abc")), "eat_bytes accepts exact remaining slice")
+  t.assert(!bsc.eat_bytes(pn.str_slice("a")), "eat_bytes rejects non-empty prefix at eof")
 end
 
 def test_numeric_parsers_and_overflow_rejection() -> Void

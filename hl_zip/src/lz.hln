@@ -107,6 +107,9 @@ def read_varint_u32(src: Ptr[U8], ip_ptr: Ptr[Usize], len: Usize) -> I64
     end
     b = src[ip].to_u64
     ip += 1
+    if iters == 4 and b > 0x0F
+      return -1
+    end
     v = v | ((b & 0x7F) << shift)
     if (b & 0x80) == 0
       ip_ptr.* = ip
@@ -1020,7 +1023,24 @@ def lz_tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usi
   if lit_raw_len > orig_len
     return -1
   end
-  if hdr_len + lit_comp_len + tag_comp_len + ext_len + oc_comp_len + ob_len > src_len
+  rem_src = src_len - hdr_len
+  if lit_comp_len > rem_src
+    return -1
+  end
+  rem_src -= lit_comp_len
+  if tag_comp_len > rem_src
+    return -1
+  end
+  rem_src -= tag_comp_len
+  if ext_len > rem_src
+    return -1
+  end
+  rem_src -= ext_len
+  if oc_comp_len > rem_src
+    return -1
+  end
+  rem_src -= oc_comp_len
+  if ob_len > rem_src
     return -1
   end
 
@@ -1077,7 +1097,7 @@ def lz_tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usi
       return -1
     end
     ext_raw_len = lz_get_u32_le(src, ip).to_usize
-    if ext_raw_len == 0 or ext_raw_len > orig_len * 2 + 1024
+    if ext_raw_len == 0 or ext_raw_len.to_u64 > orig_len.to_u64 * 2 + 1024
       return -1
     end
     ext_alloc = ext_raw_len
@@ -1204,7 +1224,7 @@ def lz_tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usi
     lit_len = lc.to_usize
     if lc == 7
       lv = read_varint_u32(extra, &ep, ext_len)
-      if lv < 0
+      if lv < 0 or lv.to_u64 > (lit_raw_len - lp).to_u64 or lv.to_u64 + 7 > (lit_raw_len - lp).to_u64
         return -1
       end
       lit_len = lv.to_usize + 7
@@ -1213,13 +1233,13 @@ def lz_tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usi
     mlen = mc.to_usize + 3
     if mc == 7
       mv = read_varint_u32(extra, &ep, ext_len)
-      if mv < 0
+      if mv < 0 or mv.to_u64 > orig_len.to_u64 or mv.to_u64 + 10 > orig_len.to_u64
         return -1
       end
       mlen = mv.to_usize + 10
     end
 
-    if lp + lit_len > lit_raw_len or op + lit_len > orig_len
+    if lit_len > lit_raw_len - lp or lit_len > orig_len - op
       return -1
     end
     if lit_len > 0
@@ -1235,7 +1255,7 @@ def lz_tans_decompress(src: Ptr[U8], src_len: Usize, dst: Ptr[U8], orig_len: Usi
       op += lit_len
     end
 
-    if off == 0 or off > op or op + mlen > orig_len
+    if off == 0 or off > op or mlen > orig_len - op
       return -1
     end
     mpos = op - off

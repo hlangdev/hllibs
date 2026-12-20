@@ -17,8 +17,20 @@ const r3d_half_pi: F32 = 1.57079632
 
 @[nogc]
 def r3d_sin(x_in: F32) -> F32
-  # Range-reduce to [-pi, pi]
+  # Guard non-finite inputs and reduce large magnitudes in O(1)
+  if !(x_in == x_in)
+    return 0.0.to_f32
+  end
+  if x_in > 1000000000.0.to_f32 or x_in < (0.0.to_f32 - 1000000000.0.to_f32)
+    return 0.0.to_f32
+  end
   x = x_in
+  if x > r3d_pi or x < (0.0.to_f32 - r3d_pi)
+    xd = x_in.to_f64
+    two_pi_d = 6.28318530717958647692
+    k = (xd / two_pi_d).to_i64
+    x = (xd - k.to_f64 * two_pi_d).to_f32
+  end
   while x > r3d_pi
     x = x - r3d_two_pi
   end

@@ -244,7 +244,7 @@ def read_file_arena(a: Arena, path: Ptr[U8], max_bytes: Usize) -> Slice[U8]?
       return nil
     end
     cap = max_bytes
-    if target_len * 2 < cap and target_len * 2 >= total + 1
+    if target_len < cap / 2 and target_len * 2 >= total + 1
       cap = target_len * 2
     end
     grown = a.alloc_slice[U8](cap)

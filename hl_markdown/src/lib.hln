@@ -1739,10 +1739,17 @@ def split_table_row(line: String) -> Array[String]
 
   while i < s.len
     c = s[i]
-    if c == '\\' and i + 1 < s.len and s[i + 1] == '|'
-      cur.push('|')
-      i += 2
-      next
+    if c == '\\' and i + 1 < s.len
+      if s[i + 1] == '|'
+        cur.push('|')
+        i += 2
+        next
+      elsif s[i + 1] == '\\'
+        cur.push('\\')
+        cur.push('\\')
+        i += 2
+        next
+      end
     end
     if c == '|'
       raw_cells.push(trim_horiz(cur.as_slice.to_string))
@@ -1866,8 +1873,8 @@ def is_html_block_start(line: String) -> Bool
       tag == "h2" or tag == "h3" or tag == "h4" or tag == "h5" or tag == "h6" or \
       tag == "header" or tag == "hr" or tag == "li" or tag == "main" or tag == "nav" or \
       tag == "ol" or tag == "p" or tag == "pre" or tag == "script" or tag == "section" or \
-      tag == "style" or tag == "table" or tag == "tbody" or tag == "td" or tag == "th" or \
-      tag == "thead" or tag == "tr" or tag == "ul"
+      tag == "style" or tag == "table" or tag == "tbody" or tag == "td" or tag == "textarea" or \
+      tag == "th" or tag == "thead" or tag == "tr" or tag == "ul"
     return p >= line.len or is_horiz_ws(line[p]) or line[p] == '>' or (line[p] == '/' and p + 1 < line.len and line[p + 1] == '>')
   end
   false
@@ -2418,7 +2425,9 @@ def parse_blocks_with_raw_first(
                 item_lines.push("")
                 i += 1
               end
-              item_has_blank = true
+              if !item_in_fence
+                item_has_blank = true
+              end
               next
             end
             # Blank line before next sibling item makes list loose
@@ -2512,13 +2521,29 @@ def parse_blocks_with_raw_first(
     # 7. HTML block
     if is_html_block_start(line)
       html_lines = Array[String].new()
-      is_comment_block = str.contains(line, "<!--")
+      h_idx = first_non_horiz_idx(line)
+      is_comment_block = h_idx + 3 < line.len and line[h_idx] == '<' and line[h_idx + 1] == '!' and line[h_idx + 2] == '-' and line[h_idx + 3] == '-'
+      raw_close_tag = ""
+      if !is_comment_block and h_idx + 1 < line.len and line[h_idx] == '<' and line[h_idx + 1] != '/'
+        tp = h_idx + 1
+        while tp < line.len and (is_ascii_alnum(line[tp]) or line[tp] == '-')
+          tp += 1
+        end
+        htag = str.to_lower(line.slice(h_idx + 1, tp).to_string)
+        if htag == "script" or htag == "style" or htag == "pre" or htag == "textarea"
+          raw_close_tag = "</" + htag + ">"
+        end
+      end
       while i < lines.len
-        if is_blank_line(lines[i]) and !is_comment_block
+        if is_blank_line(lines[i]) and !is_comment_block and raw_close_tag.len == 0
           break
         end
         html_lines.push(lines[i])
         if is_comment_block and str.contains(lines[i], "-->")
+          i += 1
+          break
+        end
+        if raw_close_tag.len > 0 and str.contains(str.to_lower(lines[i]), raw_close_tag)
           i += 1
           break
         end
@@ -2842,22 +2867,25 @@ def is_safe_url(url: String) -> Bool
   if norm.len == 0
     return true
   end
-  # Also handle &colon; obfuscation before first slash/query/fragment
-  if str.contains(norm, "&colon;")
-    return false
-  end
+  # Check scheme prefix up to first '/', '?', or '#'.
+  prefix_end = norm.len
   colon_pos: I64 = -1
   i: Usize = 0
   while i < norm.len
     c = norm[i]
     if c == '/' or c == '?' or c == '#'
+      prefix_end = i
       break
     end
     if c == ':'
       colon_pos = i.to_i64
+      prefix_end = i
       break
     end
     i += 1
+  end
+  if str.contains(norm.slice(0, prefix_end).to_string, "&colon;")
+    return false
   end
   if colon_pos < 0
     return true

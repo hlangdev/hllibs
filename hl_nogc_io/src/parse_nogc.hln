@@ -538,7 +538,7 @@ struct ByteScanner
 
   @[nogc]
   mut def eat_bytes(prefix: Slice[U8]) -> Bool
-    if @pos + prefix.len > @buf.len
+    if prefix.len > @buf.len - @pos
       return false
     end
     i: Usize = 0

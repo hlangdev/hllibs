@@ -557,3 +557,34 @@ def test_hook_destroy_adjacent_in_callback_no_uaf() -> Void
   h3.destroy()
   t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "hook adjacent destroy loop closed cleanly")
 end
+
+def test_timer_saturating_deadline_no_wrap() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  raw_t = core_timer_new(lp.raw_ptr())
+  t.assert(raw_t != nil, "raw timer allocated")
+  if raw_t == nil
+    _ = lp.close()
+    return
+  end
+
+  cs = CloseState.new(0, 0)
+  max_u64: U64 = 0xFFFFFFFFFFFFFFFF
+  rc = core_timer_start(raw_t, &close_state_cb, (&cs).as_ptr[Void](), max_u64, 0)
+  t.assert_eq_i64(rc.to_i64, types.hlev_ok.to_i64, "core_timer_start accepts max U64 timeout")
+  tp: Ptr[HlevTimer] = raw_t
+  t.assert_eq_i64(tp.due_ms.to_i64, max_u64.to_i64, "due_ms saturates at U64 max instead of wrapping")
+
+  # run_nowait must not fire the saturated timer immediately.
+  _ = lp.run_nowait()
+  t.assert_eq_i64(cs.fired.to_i64, 0, "saturated timer did not wrap and fire immediately")
+
+  _ = core_timer_stop(raw_t)
+  core_timer_free(raw_t)
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "saturated timer loop closed cleanly")
+end

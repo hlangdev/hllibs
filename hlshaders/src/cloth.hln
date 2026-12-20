@@ -254,12 +254,18 @@ def cloth_collide_sphere(s: Ptr[ClothSim], cx: F32, cy: F32, cz: F32, radius: F3
       dy = s.py[i] - cy
       dz = s.pz[i] - cz
       d2 = dx * dx + dy * dy + dz * dz
-      if d2 < r2 and d2 > 0.0000001.to_f32
-        d = d2.sqrt()
-        inv = radius / d
-        s.px[i] = cx + dx * inv
-        s.py[i] = cy + dy * inv
-        s.pz[i] = cz + dz * inv
+      if d2 < r2
+        if d2 > 0.0000001.to_f32
+          d = d2.sqrt()
+          inv = radius / d
+          s.px[i] = cx + dx * inv
+          s.py[i] = cy + dy * inv
+          s.pz[i] = cz + dz * inv
+        else
+          s.px[i] = cx
+          s.py[i] = cy + radius
+          s.pz[i] = cz
+        end
       end
     end
     i += 1

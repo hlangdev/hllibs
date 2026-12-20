@@ -736,7 +736,7 @@ class ComputeEncoder
     i: Usize = 0
     while i < bindings.len
       b = bindings[i]
-      if !b.buffer.is_valid() or b.offset > b.buffer.size_bytes() or b.size > b.buffer.size_bytes() - b.offset
+      if !b.buffer.is_valid() or b.size == 0 or b.offset > b.buffer.size_bytes() or b.size > b.buffer.size_bytes() - b.offset
         return false
       end
       buf_handles[i] = b.buffer.raw_vk_buffer()
@@ -814,6 +814,9 @@ class ComputeEncoder
     ctx_opt = @ctx
     cmd_opt = @cmd
     if !@recording or ctx_opt == nil or cmd_opt == nil or !pipe.is_valid() or !indirect_buf.is_valid()
+      return false
+    end
+    if (indirect_offset & 3) != 0 or indirect_offset > indirect_buf.size_bytes() or 12 > indirect_buf.size_bytes() - indirect_offset
       return false
     end
     if buffers.len > vk_compute.vkc_max_bindings.to_usize
@@ -933,7 +936,13 @@ class ComputeEncoder
   ) -> Bool
     ctx_opt = @ctx
     cmd_opt = @cmd
-    if !@recording or ctx_opt == nil or cmd_opt == nil or !src.is_valid() or !dst.is_valid()
+    if !@recording or ctx_opt == nil or cmd_opt == nil or !src.is_valid() or !dst.is_valid() or bytes == 0
+      return false
+    end
+    if src_offset > src.size_bytes() or bytes > src.size_bytes() - src_offset
+      return false
+    end
+    if dst_offset > dst.size_bytes() or bytes > dst.size_bytes() - dst_offset
       return false
     end
     ctx: Ptr[VkComputeCtx] = ctx_opt
@@ -1380,7 +1389,10 @@ class GpuDevice
 
   def copy_buffer(src: GpuBuffer, dst: GpuBuffer, bytes: U64) -> Bool
     ctx_opt = @ctx
-    if !@valid or ctx_opt == nil or !src.is_valid() or !dst.is_valid()
+    if !@valid or ctx_opt == nil or !src.is_valid() or !dst.is_valid() or bytes == 0
+      return false
+    end
+    if bytes > src.size_bytes() or bytes > dst.size_bytes()
       return false
     end
     ctx: Ptr[VkComputeCtx] = ctx_opt

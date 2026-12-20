@@ -402,6 +402,15 @@ def core_timer_new(lp_opt: Ptr[HlevLoop]?) -> Ptr[HlevTimer]?
 end
 
 @[nogc]
+def sat_add_u64(a: U64, b: U64) -> U64
+  max_u64: U64 = 0xFFFFFFFFFFFFFFFF
+  if b > max_u64 - a
+    return max_u64
+  end
+  a + b
+end
+
+@[nogc]
 def core_timer_start(t_opt: Ptr[HlevTimer]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void, user_data: Ptr[Void]?, timeout_ms: U64, repeat_ms: U64) -> I32
   if t_opt == nil or cb.to_usize == 0
     return types.hlev_err_inval
@@ -415,7 +424,7 @@ def core_timer_start(t_opt: Ptr[HlevTimer]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void
   t.cb = cb
   t.hdr.user_data = user_data
   t.repeat_ms = repeat_ms
-  t.due_ms = lp.time_ms + timeout_ms
+  t.due_ms = sat_add_u64(lp.time_ms, timeout_ms)
   lp.next_timer_seq += 1
   t.seq = lp.next_timer_seq
   hdr_set_active(&t.hdr, true)
@@ -774,7 +783,7 @@ def core_run_timers(lp: Ptr[HlevLoop]) -> Void
     end
     chosen: Ptr[HlevTimer] = best_opt
     if chosen.repeat_ms > 0
-      chosen.due_ms = lp.time_ms + chosen.repeat_ms
+      chosen.due_ms = sat_add_u64(lp.time_ms, chosen.repeat_ms)
       lp.next_timer_seq += 1
       chosen.seq = lp.next_timer_seq
     else

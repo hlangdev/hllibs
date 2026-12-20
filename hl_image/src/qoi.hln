@@ -133,6 +133,12 @@ def decode(data: Slice[U8]) -> Result[Image, String]
     px_i += 1
   end
 
+  if run != 0
+    return Result[Image, String].err("QOI run exceeds image pixel count")
+  end
+  if pos != end_limit
+    return Result[Image, String].err("QOI stream length does not match end marker")
+  end
   if pos + 8 > data.len
     return Result[Image, String].err("missing QOI 8-byte end marker")
   end

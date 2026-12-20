@@ -373,3 +373,52 @@ def test_codec_corruption_detection() -> Void
     end
   end
 end
+
+def test_lz_varint_and_overflow_bounds() -> Void
+  # 5th varint byte > 0x0F overflows U32 and must be rejected
+  bad_varint: Array[U8] = [0x80.to_u8, 0x80.to_u8, 0x80.to_u8, 0x80.to_u8, 0x10.to_u8]
+  ip: Usize = 0
+  v_over = lz.read_varint_u32(bad_varint.as_slice.ptr, &ip, bad_varint.len)
+  test.assert(v_over < 0, "read_varint_u32 rejects 5th byte > 0x0F")
+
+  # Valid max U32 (0xFFFFFFFF) encoded as 5 varint bytes succeeds
+  max_varint: Array[U8] = [0xFF.to_u8, 0xFF.to_u8, 0xFF.to_u8, 0xFF.to_u8, 0x0F.to_u8]
+  ip = 0
+  v_max = lz.read_varint_u32(max_varint.as_slice.ptr, &ip, max_varint.len)
+  test.assert_eq_i64(v_max, 0xFFFFFFFF.to_i64, "read_varint_u32 accepts max U32")
+
+  # Malformed lz_tans header with huge stream lengths must fail without wraparound
+  bad_hdr = Heap.alloc_slice[U8](33)
+  defer Heap.free_slice(bad_hdr)
+  i: Usize = 0
+  while i < 33
+    bad_hdr[i] = 0
+    i += 1
+  end
+  # sflags = 8 (has_off_bits), lit_comp_len = 0xFFFFFFFF, tag_comp_len = 0x10
+  bad_hdr[0] = 8.to_u8
+  bad_hdr[9] = 0xFF.to_u8
+  bad_hdr[10] = 0xFF.to_u8
+  bad_hdr[11] = 0xFF.to_u8
+  bad_hdr[12] = 0xFF.to_u8
+  bad_hdr[13] = 0x10.to_u8
+  out = Heap.alloc_slice[U8](64)
+  defer Heap.free_slice(out)
+  test.assert(lz.lz_tans_decompress(bad_hdr.ptr, 33, out.ptr, 64) != 0, "lz_tans_decompress rejects overflowing stream lengths")
+
+  # Malformed compressed extra_raw_len = 0xFFFFFFFF with sflags = 4 (ext compressed)
+  bad_ext = Heap.alloc_slice[U8](32)
+  defer Heap.free_slice(bad_ext)
+  i = 0
+  while i < 32
+    bad_ext[i] = 0
+    i += 1
+  end
+  bad_ext[0] = 4.to_u8
+  bad_ext[17] = 5.to_u8
+  bad_ext[21] = 0xFF.to_u8
+  bad_ext[22] = 0xFF.to_u8
+  bad_ext[23] = 0xFF.to_u8
+  bad_ext[24] = 0xFF.to_u8
+  test.assert(lz.lz_tans_decompress(bad_ext.ptr, 26, out.ptr, 64) != 0, "lz_tans_decompress rejects oversized ext_raw_len")
+end

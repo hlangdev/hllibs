@@ -1,11 +1,38 @@
 # Changelog
 
-## [Unreleased]
+## 0.5.1
+
+### Added
+- `hl_crypto`: Added `@[nogc]` streaming `HmacSha512State` / `hmac_sha512_init` (reused in `hmac_sha512`), marked `hkdf_sha512_extract` `@[nogc]`, and re-exported HMAC, BLAKE3 hex, and Argon2id verify helpers from `src/lib.hln`.
+- `hl_linalg`: Added `@[nogc]` `f64.hln` parity helpers (`Vec2d.perp_dot`, `Vec3d.reflect`/`project`/`reject`, `Mat4d.transform_dir`, `Quatd.rotate_vec3`, `mat4d_rotate_x`/`z`, `mat4d_perspective_vk`, `mat4d_ortho`).
+- `hl_sqlite`: Added `SqliteStmt.col_blob_opt(col: I32) -> Array[U8]?`.
+- `hl_ws`: Added `strip_crlf_or_nul` and `format_upgrade_response_checked -> Result[String, String]`.
 
 ### Changed
 - Updated all guides under `wiki/` (`Concurrency-CLI-and-AI.md`, `Data-Crypto-and-Compression.md`, `Desktop-and-Graphics.md`, `Game-and-Simulation.md`, `Getting-Started.md`, `Home.md`, and `Networking-and-Web.md`) and added `wiki/_Sidebar.md` for the 31-package collection.
 - Updated repository URLs from `buntatoes/*` to `hlangdev/*` across `.github/workflows/ci.yml`, `CONTRIBUTING.md`, `README.md`, package READMEs, `man/man3/*.3` manual pages, and `wiki/`.
 - Added per-package Apache-2.0 `LICENSE` copies to `hl_tui/` and `hl_web/`.
+
+### Fixed
+- `hl_cli`: Sanitized Bash completion function names, added shell-specific escaping for Bash/Zsh/Fish completions, included `aliases` in `has_long_def`, hid empty `Arguments:` headings when all positionals are hidden, and applied env/config/default fallbacks for omitted `multiple` positionals.
+- `hl_crypto`: Fixed RFC 8018 §5.2 `dk_len` overflow guards in `pbkdf2_hmac_sha256` and `pbkdf2_hmac_sha512`.
+- `hl_markdown`: Fixed `split_table_row` desync on `\\|`, scoped `&colon;` scheme filtering before `/`/`?`/`#`, kept blank lines inside fenced blocks in list items tight, and fixed `<script>`/`<style>`/`<pre>`/`<textarea>`/`<!--` HTML block parsing.
+- `hl_nogc_io`: Eliminated `Usize` overflow checks in `read_file_arena` and `ByteScanner.eat_bytes`.
+- `hl_pool`: Fixed `Semaphore.release_many` lost wakeup (`broadcast`), `TaskScope.spawn` TOCTOU race, `CancelToken` sticky poisoning (plus sub-ms rounding and overflow guard), and `future_any` negative timeout handling.
+- `hl_sqlite`: Guarded `len > 2147483647` before `to_i32` in `result_text`, `result_error`, `bind_text`, `bind_blob`, and `prepare`.
+- `hl_tui`: Ignored private/intermediate CSI and CPR responses in `parse_csi`, extended `is_incomplete_term_seq` for split SS3 and UTF-8 sequences with buffer compaction, wrapped paragraphs by display column width, and rejected raw control chars in `TextInputState.handle_key`.
+- `hl_web`: Tightened `valid_cookie_name` to RFC 6265 token chars, skipped gzip on `206`/`416` responses, honored HTTP/1.0 keep-alive and `max_requests` in `App.serve_conn`, and unlocked `@wake_mtx` before calling `hook()` in `ServerHandle.shutdown()`.
+- `hl_ws`: Rejected non-zero unused base64 padding bits, sanitized upgrade headers, folded duplicate HTTP header names per RFC 9110 §5.3, rejected control/whitespace/`#` in `parse_ws_url`, guarded `recv_wire_frame_limited` length overflow, and checked `find_header_end` before enforcing the 64 KiB header cap.
+- `hl_xml`: Validated XML characters and UTF-8 in `XmlWriter.attr`/`text`/`cdata`, enforced XML namespace rules in `attr`, and prevented empty `text("")` from breaking pretty-printing.
+- `hl_yaml`: Fixed leading fractional zeros exhausting float precision, rejected UTF-16 surrogates and `> 0x10FFFF` in `\u`/`\U` escapes, preserved escaped trailing whitespace across double-quoted line folding, terminated root-level block scalars on `---`/`...`, and allowed line breaks after `:` in flow plain scalars.
+- `hl_zip`: Rejected invalid 5th bytes in `read_varint_u32` and switched `lz_tans_decompress`/`codec.decompress_bytes` bounds checks to overflow-safe math.
+- `hlev`: Added saturating `sat_add_u64` for timer deadlines/rescheduling and rolled back `evfilt_read` on BSD kqueue registration failure in `hlev_backend_poll_update`.
+- `hlgraphics`: Fixed `fast_sqrt_f32` using exact IEEE-754 `v.sqrt()`, fixed `canvas_fill_shadow` top-edge clipping and radius clamping, guarded `NaN` in `color_lerp`, and added range reduction plus `NaN`/large-magnitude guards in `r3d_sin`.
+- `hl_image`: Implemented `BI_BITFIELDS`/`BI_ALPHABITFIELDS` 32-bit BMP mask parsing and validation, and rejected QOI `QOI_OP_RUN` overflow and unconsumed trailing bytes before the end marker.
+- `hlgpu`: Added zero-size/alignment/bounds validation in `ComputeEncoder.dispatch_ranges`, `dispatch_indirect`, `copy_buffer`, and `GpuDevice.copy_buffer`.
+- `hl_linalg`: Removed duplicate `Quat.rotate_vec3` definition and clamped `d <= 1.0` in `Quatd.slerp`.
+- `hlshaders`: Guarded `ocean_build_indexed_grid` against `U32` overflow and pushed center-coincident vertices out along `+Y` in `cloth_collide_sphere`.
+- `hlflock`: Mapped `DisplayBackend.wayland` to `VkSurfaceBackend.wayland`, added `sim_destroy` cleanup on exit and partial allocation failure, validated `--count`/`--width`/`--height`/`--seconds` bounds, and tracked spawned worker counts cleanly.
 
 ## 0.5.0
 

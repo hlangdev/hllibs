@@ -1492,3 +1492,64 @@ def test_overflow_boundaries_huge_chunks_semaphore_and_scheduler() -> Void
   t.assert(sem.available() == umax, "Semaphore.release_many saturated at Usize::MAX instead of wrapping")
   t.assert(sem.try_acquire(), "saturated semaphore still acquires permit")
 end
+
+def test_semaphore_broadcast_canceltoken_reset_and_future_any_neg_timeout() -> Void
+  # 1. Semaphore.release() wakes a 1-permit waiter even when a 5-permit waiter is also waiting
+  sem = pool.Semaphore.new(0)
+  defer sem.destroy()
+  big_got = sync.AtomicI32.new(0)
+  one_got = sync.AtomicI32.new(0)
+  big_got_p = &big_got
+  one_got_p = &one_got
+  t_big = thread.spawn(fn() -> Void do
+    if sem.try_acquire_many_timeout_ms(5, 250)
+      big_got_p.store_release(1)
+    end
+  end)
+  t_one = thread.spawn(fn() -> Void do
+    if sem.try_acquire_many_timeout_ms(1, 500)
+      one_got_p.store_release(1)
+    end
+  end)
+  time.sleep_ms(30)
+  sem.release()
+  _ = t_one.join()
+  _ = t_big.join()
+  t.assert_eq_i64(one_got.load_acquire().to_i64, 1, "1-permit waiter woken by release() despite 5-permit waiter")
+  t.assert_eq_i64(big_got.load_acquire().to_i64, 0, "5-permit waiter timed out without taking permit")
+
+  # 2. CancelToken.is_cancelled() / remaining_ms() do not poison child after parent.reset()
+  parent = pool.CancelToken.new()
+  child = parent.with_timeout_ms(500)
+  t.assert(child.remaining_ms() >= 1, "remaining_ms rounds sub-ms remainder up")
+  parent.cancel()
+  t.assert(child.is_cancelled(), "child observes cancelled parent")
+  t.assert_eq_i64(child.remaining_ms(), 0, "remaining_ms is 0 while parent cancelled")
+  parent.reset()
+  t.assert(!child.is_cancelled(), "child no longer stuck cancelled after parent.reset()")
+  t.assert(child.remaining_ms() >= 1, "child remaining_ms restored after parent.reset()")
+
+  # 3. future_any treats negative timeout (< -1) as immediate timeout, not infinite wait
+  f_pending = pool.Future[I64].new()
+  defer f_pending.destroy()
+  futs: Array[pool.Future[I64]] = [f_pending]
+  t0 = time.monotonic_ms()
+  got_any = pool.future_any[I64](futs, -5)
+  elapsed = time.monotonic_ms() - t0
+  t.assert(got_any == nil, "future_any(-5) returns nil")
+  t.assert(elapsed < 200, "future_any(-5) returns promptly without hanging")
+
+  # 4. TaskScope spawn + finish + join_and_close cleanly runs task
+  tp = pool.ThreadPool.new(2)
+  defer tp.shutdown()
+  sc = pool.TaskScope.new(tp)
+  ran = sync.AtomicI32.new(0)
+  ran_p = &ran
+  t.assert(sc.spawn(fn(_tok: pool.CancelToken) -> Void do
+    ran_p.store_release(1)
+  end), "TaskScope.spawn succeeded")
+  t.assert(result.is_ok(sc.finish()), "TaskScope.finish succeeded")
+  sc.join_and_close()
+  t.assert_eq_i64(ran.load_acquire().to_i64, 1, "TaskScope task executed")
+  t.assert(!sc.spawn(fn(_tok: pool.CancelToken) -> Void do end), "TaskScope.spawn rejected after close")
+end

@@ -1830,3 +1830,49 @@ def test_sqlite_pool_release_ownership_and_query_one_row_multi() -> Void
     t.fail("open_memory err: #{e}")
   end
 end
+
+def test_sqlite_col_blob_opt() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB);")), "create blobs table")
+    match db.prepare("INSERT INTO blobs (id, data) VALUES (?1, ?2);")
+    when .ok(ins)
+      defer ins.finalize()
+      _ = ins.bind_i64(1, 1)
+      _ = ins.bind_null(2)
+      t.assert(result.is_ok(ins.step()), "insert NULL blob")
+
+      _ = ins.reset()
+      empty_b = Array[U8].new()
+      _ = ins.bind_i64(1, 2)
+      _ = ins.bind_blob(2, empty_b.as_slice)
+      t.assert(result.is_ok(ins.step()), "insert empty blob")
+
+      _ = ins.reset()
+      raw_b: Array[U8] = [0x00, 0x42, 0xFF]
+      _ = ins.bind_i64(1, 3)
+      _ = ins.bind_blob(2, raw_b.as_slice)
+      t.assert(result.is_ok(ins.step()), "insert 3-byte blob")
+    when .err(e)
+      t.fail("prepare blobs insert err: #{e}")
+    end
+
+    match db.prepare("SELECT data FROM blobs ORDER BY id ASC;")
+    when .ok(q)
+      defer q.finalize()
+      _ = q.step()
+      t.assert(q.col_blob_opt(0) == nil, "col_blob_opt returns nil on SQL NULL")
+      _ = q.step()
+      eb = q.col_blob_opt(0)
+      t.assert(eb != nil and eb.len == 0, "col_blob_opt returns empty array on X''")
+      _ = q.step()
+      nb = q.col_blob_opt(0)
+      t.assert(nb != nil and nb.len == 3 and nb[0] == 0x00 and nb[1] == 0x42 and nb[2] == 0xFF, "col_blob_opt returns exact bytes")
+    when .err(e)
+      t.fail("prepare blobs select err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end

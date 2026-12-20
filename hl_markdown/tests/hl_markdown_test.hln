@@ -999,3 +999,30 @@ def test_xss_leading_zeros_and_to_markdown_escaping() -> Void
   t.assert_eq_str(md.to_html(esc_doc2), md.to_html(esc_doc1), "to_markdown preserves ']' in link/image label and '\\' in URL")
   t.assert_eq_str(md.to_markdown(esc_doc2), esc_md1, "to_markdown escaping is idempotent")
 end
+
+def test_table_escape_safe_url_fence_list_and_html_blocks() -> Void
+  # 1. Escaped backslash before pipe splits table cells properly
+  tbl_src = "| a \\\\| b |\n| - | - |\n| 1 | 2 |\n"
+  tbl_html = md.to_html(md.parse(tbl_src))
+  t.assert(str.contains(tbl_html, "<th>b</th>"), "table splits cell after escaped backslash before pipe")
+
+  # 2. &colon; in query/fragment does not falsely block https:// URLs
+  t.assert(md.is_safe_url("https://example.com/?a=&#38;colon;"), "is_safe_url allows &colon; in query string")
+  t.assert(!md.is_safe_url("javascript&#38;colon;alert(1)"), "is_safe_url still blocks obfuscated scheme before / ? #")
+
+  # 3. Blank line inside fenced code block within list item keeps list tight
+  list_src = "- intro\n  ```\n  a\n\n  b\n  ```\n- next\n"
+  list_html = md.to_html(md.parse(list_src))
+  t.assert(!str.contains(list_html, "<li><p>intro</p>"), "blank line inside fenced block does not loosen list")
+
+  # 4. Raw <script> / <textarea> blocks keep blank lines inside the HTML block
+  script_src = "<script>\nlet a = 1;\n\nalert(a);\n</script>\n\nAfter.\n"
+  script_html = md.to_html(md.parse(script_src))
+  t.assert(!str.contains(script_html, "<p>alert(a);</p>"), "blank line inside <script> stays inside HTML block")
+  t.assert(str.contains(script_html, "<p>After.</p>"), "paragraph after </script> parses normally")
+
+  # 5. Inline <!-- on a <div> line does not swallow following paragraphs until EOF
+  div_src = "<div> <!-- note\n\nSecond paragraph.\n"
+  div_html = md.to_html(md.parse(div_src))
+  t.assert(str.contains(div_html, "<p>Second paragraph.</p>"), "inline comment on <div> line stops at blank line")
+end

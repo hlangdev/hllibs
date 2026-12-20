@@ -85,23 +85,43 @@ def fl_clamp_f32(v: F32, lo: F32, hi: F32) -> F32
 end
 
 @[nogc]
+def sim_destroy(s: Ptr[Sim]) -> Void
+  fl_free(bitcast[Ptr[U8]?](s.px))
+  fl_free(bitcast[Ptr[U8]?](s.py))
+  fl_free(bitcast[Ptr[U8]?](s.vx))
+  fl_free(bitcast[Ptr[U8]?](s.vy))
+  fl_free(bitcast[Ptr[U8]?](s.nx))
+  fl_free(bitcast[Ptr[U8]?](s.ny))
+  fl_free(bitcast[Ptr[U8]?](s.nvx))
+  fl_free(bitcast[Ptr[U8]?](s.nvy))
+  fl_free(bitcast[Ptr[U8]?](s.head))
+  fl_free(bitcast[Ptr[U8]?](s.nxt))
+  s.* = Sim.zero()
+end
+
+@[nogc]
 def sim_init(s: Ptr[Sim], count: I32, w: F32, h: F32) -> Bool
+  s.* = Sim.zero()
+  if count <= 0 or count > 5000000 or w <= 0.0.to_f32 or h <= 0.0.to_f32
+    return false
+  end
   n = count.to_usize
   px_o = fl_calloc(n, 4); py_o = fl_calloc(n, 4)
   vx_o = fl_calloc(n, 4); vy_o = fl_calloc(n, 4)
   nx_o = fl_calloc(n, 4); ny_o = fl_calloc(n, 4)
   nvx_o = fl_calloc(n, 4); nvy_o = fl_calloc(n, 4)
   hd_o = fl_calloc(16384, 4); nxt_o = fl_calloc(n, 4)
-  if px_o == nil or py_o == nil or vx_o == nil or vy_o == nil or \
-     nx_o == nil or ny_o == nil or nvx_o == nil or nvy_o == nil or hd_o == nil or nxt_o == nil
-    return false
-  end
-  s.count = count
   s.px = bitcast[Ptr[F32]](px_o); s.py = bitcast[Ptr[F32]](py_o)
   s.vx = bitcast[Ptr[F32]](vx_o); s.vy = bitcast[Ptr[F32]](vy_o)
   s.nx = bitcast[Ptr[F32]](nx_o); s.ny = bitcast[Ptr[F32]](ny_o)
   s.nvx = bitcast[Ptr[F32]](nvx_o); s.nvy = bitcast[Ptr[F32]](nvy_o)
   s.head = bitcast[Ptr[I32]](hd_o); s.nxt = bitcast[Ptr[I32]](nxt_o)
+  if px_o == nil or py_o == nil or vx_o == nil or vy_o == nil or \
+     nx_o == nil or ny_o == nil or nvx_o == nil or nvy_o == nil or hd_o == nil or nxt_o == nil
+    sim_destroy(s)
+    return false
+  end
+  s.count = count
   s.cell_sz = 18.0.to_f32; s.w = w; s.h = h
   seed: U32 = 0x9E3779B9.to_u32
   i: I32 = 0
@@ -281,6 +301,10 @@ def main() -> I32
     end
     ai += 1
   end
+  if count <= 0 or count > 5000000 or req_w <= 0 or req_w > 16384 or req_h <= 0 or req_h > 16384 or max_sec < 0.0
+    proc.eputs("hlflock: invalid --count, --width, --height, or --seconds")
+    return 1
+  end
   win = window_empty()
   if !window_open_mode(&win, "hlflock - 100k Neon Murmuration", req_w, req_h, DisplayBackend.auto, fs)
     proc.eputs("hlflock: failed to open window")
@@ -290,6 +314,7 @@ def main() -> I32
   surf = window_surface_handle(&win)
   sb = VkSurfaceBackend.none
   if surf.backend == DisplayBackend.x11 sb = VkSurfaceBackend.x11
+  elsif surf.backend == DisplayBackend.wayland sb = VkSurfaceBackend.wayland
   elsif surf.backend == DisplayBackend.win32 sb = VkSurfaceBackend.win32 end
   sw = vk_win_empty()
   if !vk_win_init(&sw, sb, surf.display_ptr, surf.surface_ptr, surf.surface_id, surf.width, surf.height, vsync)
@@ -309,6 +334,7 @@ def main() -> I32
 
   sim = Sim.zero()
   if !sim_init(&sim, count, sw.width.to_f32, sw.height.to_f32) return 1 end
+  defer sim_destroy(&sim)
   gpu_sim_opt: GpuFlock? = nil
   if use_gpu
     gpu_sim_opt = gpu_flock_attach(&sw, &sbuf, sim.px, sim.py, sim.vx, sim.vy, count.to_u32)
@@ -319,14 +345,20 @@ def main() -> I32
     end
   end
   pool = Pool.zero()
-  nw = fl_clamp_i32(cpu.logical_count().to_i32, 1, 16)
-  pool.n_workers = nw; pool.sim = &sim
+  max_nw = fl_clamp_i32(cpu.logical_count().to_i32, 1, 16)
+  pool.sim = &sim
+  spawned: I32 = 0
   wi: I32 = 1
-  while wi < nw
-    pool.args[wi] = WorkerArg { pool: &pool, id: wi }
-    _ = th.hl_thread_spawn(&worker_entry, bitcast[Ptr[Void]?](&pool.args[wi]), &pool.threads[wi])
+  while wi < max_nw
+    slot = 1 + spawned
+    pool.args[slot] = WorkerArg { pool: &pool, id: slot }
+    if th.hl_thread_spawn(&worker_entry, bitcast[Ptr[Void]?](&pool.args[slot]), &pool.threads[slot]) == 0 and pool.threads[slot] != 0
+      spawned += 1
+    end
     wi += 1
   end
+  nw = 1 + spawned
+  pool.n_workers = nw
   t0 = tm.monotonic_ns(); t_last = t0; t_fps = t0
   frames: U64 = 0; fps_frames: U64 = 0
   while !window_is_closed(&win)

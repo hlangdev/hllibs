@@ -928,24 +928,47 @@ def parse_yaml_float(s: String) -> F64?
     pos += 1
   end
 
+  frac_val: F64 = 0.0
+  frac_exp: I64 = 0
   if pos < s.len and s[pos] == '.'
     has_dot = true
     pos += 1
-    frac: F64 = 0.0
-    frac_pow: F64 = 1.0
+    seen_nz = (int_digits > 0 and val != 0.0)
+    sig_frac: Usize = 0
     while pos < s.len and s[pos] >= '0' and s[pos] <= '9'
-      if frac_pow < 100000000000000000000.0
-        frac = frac * 10.0 + (s[pos] - '0').to_f64
-        frac_pow *= 10.0
+      d = s[pos] - '0'
+      if !seen_nz and d == 0
+        frac_exp -= 1
+      elsif sig_frac < 18
+        seen_nz = true
+        frac_val = frac_val * 10.0 + d.to_f64
+        frac_exp -= 1
+        sig_frac += 1
       end
       frac_digits += 1
       pos += 1
     end
-    val += frac / frac_pow
+    if val != 0.0 and frac_val != 0.0
+      scaled = frac_val
+      fe = -frac_exp
+      while fe > 0 and scaled != 0.0
+        scaled = scaled / 10.0
+        fe -= 1
+      end
+      val += scaled
+      frac_val = 0.0
+      frac_exp = 0
+    end
   end
 
   if int_digits == 0 and frac_digits == 0
     return nil
+  end
+
+  total_exp: I64 = 0
+  if val == 0.0 and frac_val != 0.0
+    val = frac_val
+    total_exp = frac_exp
   end
 
   if pos < s.len and (s[pos] == 'e' or s[pos] == 'E')
@@ -968,36 +991,46 @@ def parse_yaml_float(s: String) -> F64?
       end
       pos += 1
     end
-    if val != 0.0
-      rem = exp
-      while rem > 0
-        chunk = rem
-        if chunk > 300
-          chunk = 300
+    if exp_neg
+      total_exp -= exp
+    else
+      total_exp += exp
+    end
+  end
+
+  if val != 0.0 and total_exp != 0
+    eff_neg = total_exp < 0
+    rem = total_exp
+    if eff_neg
+      rem = -total_exp
+    end
+    while rem > 0
+      chunk = rem
+      if chunk > 300
+        chunk = 300
+      end
+      rem -= chunk
+      pow10: F64 = 1.0
+      base10: F64 = 10.0
+      e = chunk
+      while e > 0
+        if (e & 1) != 0
+          pow10 *= base10
         end
-        rem -= chunk
-        pow10: F64 = 1.0
-        base10: F64 = 10.0
-        e = chunk
-        while e > 0
-          if (e & 1) != 0
-            pow10 *= base10
-          end
-          e = e >> 1
-          if e > 0
-            base10 *= base10
-          end
+        e = e >> 1
+        if e > 0
+          base10 *= base10
         end
-        if exp_neg
-          val /= pow10
-          if val == 0.0
-            break
-          end
-        else
-          val *= pow10
-          if !math.is_finite_f64(val)
-            return nil
-          end
+      end
+      if eff_neg
+        val /= pow10
+        if val == 0.0
+          break
+        end
+      else
+        val *= pow10
+        if !math.is_finite_f64(val)
+          return nil
         end
       end
     end
@@ -1595,6 +1628,7 @@ class YamlParser
     start_ln = self.line_at(@pos)
     @pos += 1
     out = Array[U8].new()
+    protected_len: Usize = 0
     while @pos < @src.len
       c = @src[@pos]
       @pos += 1
@@ -1606,8 +1640,8 @@ class YamlParser
         if c == '\r' and @pos < @src.len and @src[@pos] == '\n'
           @pos += 1
         end
-        # Trim trailing spaces before newline
-        while out.len > 0 and (out[out.len - 1] == ' ' or out[out.len - 1] == '\t')
+        # Trim unescaped trailing spaces/tabs before newline
+        while out.len > protected_len and (out[out.len - 1] == ' ' or out[out.len - 1] == '\t')
           _ = out.pop
         end
         blank_lines: I64 = 0
@@ -1636,6 +1670,7 @@ class YamlParser
             bi += 1
           end
         end
+        protected_len = 0
         next
       end
       if c == '\\'
@@ -1656,6 +1691,7 @@ class YamlParser
           out.push('\r')
         elsif esc == 't'
           out.push('\t')
+          protected_len = out.len
         elsif esc == 'b'
           out.push(8)
         elsif esc == 'f'
@@ -1670,15 +1706,28 @@ class YamlParser
           out.push(0)
         elsif esc == ' '
           out.push(' ')
+          protected_len = out.len
         elsif esc == 'x'
           cp = self.parse_hex_n(2)?
           push_utf8_cp(out, cp)
         elsif esc == 'u'
           cp = self.parse_hex_n(4)?
+          if cp >= 0xD800 and cp <= 0xDFFF
+            return Result[String, String].err("yaml: invalid Unicode surrogate escape on line #{start_ln}")
+          end
           push_utf8_cp(out, cp)
+          if cp == ' ' or cp == '\t'
+            protected_len = out.len
+          end
         elsif esc == 'U'
           cp = self.parse_hex_n(8)?
+          if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+            return Result[String, String].err("yaml: invalid Unicode scalar escape on line #{start_ln}")
+          end
           push_utf8_cp(out, cp)
+          if cp == ' ' or cp == '\t'
+            protected_len = out.len
+          end
         elsif esc == '\r' or esc == '\n'
           if esc == '\r' and @pos < @src.len and @src[@pos] == '\n'
             @pos += 1
@@ -1933,6 +1982,10 @@ class YamlParser
         @pos = line_start
         break
       end
+      if !blank_here and block_indent == 0 and spaces == 0 and (self.is_doc_marker_at(line_start, '-') or self.is_doc_marker_at(line_start, '.'))
+        @pos = line_start
+        break
+      end
 
       # Scan to EOL
       eol = p
@@ -2099,7 +2152,7 @@ class YamlParser
         break
       end
       if stop_colon and c == ':'
-        if @pos + 1 >= @src.len or self.is_horiz_space(@src[@pos + 1]) or @src[@pos + 1] == ',' or @src[@pos + 1] == 125 or @src[@pos + 1] == ']'
+        if @pos + 1 >= @src.len or self.is_horiz_space(@src[@pos + 1]) or @src[@pos + 1] == '\r' or @src[@pos + 1] == '\n' or @src[@pos + 1] == ',' or @src[@pos + 1] == 125 or @src[@pos + 1] == ']'
           break
         end
       end

@@ -194,7 +194,9 @@ priv def valid_cookie_name(s: String) -> Bool
   i: Usize = 0
   while i < s.len
     c = s[i]
-    if c <= 32 or c >= 127 or c == ';' or c == '='
+    is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+    is_sym = c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or c == '^' or c == '_' or c == '`' or c == '|' or c == '~'
+    if !is_alnum and !is_sym
       return false
     end
     i += 1
@@ -1393,7 +1395,7 @@ def gzip_middleware(cfg: GzipConfig = default_gzip_config()) -> Middleware
     if ctx.req.method == "HEAD"
       return resp
     end
-    if resp.status == 204 or resp.status == 304 or (resp.status >= 100 and resp.status < 200)
+    if resp.status == 204 or resp.status == 206 or resp.status == 304 or resp.status == 416 or (resp.status >= 100 and resp.status < 200)
       return resp
     end
     if resp.body.len == 0 or resp.body.len < cfg.min_bytes
@@ -2024,7 +2026,19 @@ class App
       req = http.parse_request(raw)?
       wreq = from_http_request(req)
       req_conn = wreq.header("connection") ?? ""
-      keep_alive = (!header_has_token(req_conn, "close")) and (handled + 1 < max_requests)
+      wants_close = header_has_token(req_conn, "close")
+      wants_ka = header_has_token(req_conn, "keep-alive")
+      keep_alive = !wants_close
+      crlf_pos = str.index_of(raw, "\r\n")
+      if crlf_pos != nil
+        rline = str.to_upper(raw.slice(0, crlf_pos).to_string)
+        if str.ends_with(rline, " HTTP/1.0")
+          keep_alive = wants_ka and !wants_close
+        end
+      end
+      if handled + 1 >= max_requests
+        keep_alive = false
+      end
 
       wresp = self.handle_request(wreq)
       resp_conns = wresp.headers_all("connection")

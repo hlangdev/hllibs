@@ -65,6 +65,24 @@ def hmac_sha512(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 64]
 end
 
 @[nogc]
+def hmac_sha256_init(key: Slice[U8]) -> hmac.HmacSha256State
+  hmac.hmac_sha256_init(key)
+end
+
+@[nogc]
+def hmac_sha512_init(key: Slice[U8]) -> hmac.HmacSha512State
+  hmac.hmac_sha512_init(key)
+end
+
+def hmac_sha256_hex(key: Slice[U8], data: Slice[U8]) -> String
+  hmac.hmac_sha256_hex(key, data)
+end
+
+def hmac_sha512_hex(key: Slice[U8], data: Slice[U8]) -> String
+  hmac.hmac_sha512_hex(key, data)
+end
+
+@[nogc]
 def hkdf_sha256_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 32]
   hkdf.hkdf_sha256_extract(salt, ikm)
 end
@@ -80,6 +98,10 @@ end
 @[nogc]
 def blake3_hash(data: Slice[U8]) -> StaticArray[U8, 32]
   blake3.hash(data)
+end
+
+def blake3_hash_hex(data: Slice[U8]) -> String
+  blake3.hash_hex(data)
 end
 
 def blake3_keyed_hash(key: Slice[U8], data: Slice[U8]) -> Result[StaticArray[U8, 32], String]
@@ -142,6 +164,7 @@ def shake256(data: Slice[U8], out_len: Usize) -> Array[U8]
   sha3.shake256(data, out_len)
 end
 
+@[nogc]
 def hkdf_sha512_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 64]
   kdf.hkdf_sha512_extract(salt, ikm)
 end
@@ -260,6 +283,32 @@ def argon2id_hash_with_ad(
   out_len: Usize
 ) -> Result[Array[U8], String]
   argon2.argon2id_hash_with_ad(password, salt, secret, ad, time_cost, mem_kib, parallelism, out_len)
+end
+
+def argon2id_verify(
+  password: Slice[U8],
+  salt: Slice[U8],
+  expected_hash: Slice[U8],
+  time_cost: U32,
+  mem_kib: U32,
+  parallelism: U32
+) -> Result[Bool, String]
+  derived = argon2.argon2id_hash(password, salt, time_cost, mem_kib, parallelism, expected_hash.len)?
+  Result[Bool, String].ok(hmac.constant_time_eq(derived.as_slice, expected_hash))
+end
+
+def argon2id_verify_with_ad(
+  password: Slice[U8],
+  salt: Slice[U8],
+  secret: Slice[U8],
+  ad: Slice[U8],
+  expected_hash: Slice[U8],
+  time_cost: U32,
+  mem_kib: U32,
+  parallelism: U32
+) -> Result[Bool, String]
+  derived = argon2.argon2id_hash_with_ad(password, salt, secret, ad, time_cost, mem_kib, parallelism, expected_hash.len)?
+  Result[Bool, String].ok(hmac.constant_time_eq(derived.as_slice, expected_hash))
 end
 
 # ---- NIST FIPS 203 ML-KEM ----
