@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Updated all guides under `wiki/` (`Concurrency-CLI-and-AI.md`, `Data-Crypto-and-Compression.md`, `Desktop-and-Graphics.md`, `Game-and-Simulation.md`, `Getting-Started.md`, `Home.md`, and `Networking-and-Web.md`) and added `wiki/_Sidebar.md` for the 31-package collection.
+- Updated repository URLs from `buntatoes/*` to `hlangdev/*` across `.github/workflows/ci.yml`, `CONTRIBUTING.md`, `README.md`, package READMEs, `man/man3/*.3` manual pages, and `wiki/`.
+- Added per-package Apache-2.0 `LICENSE` copies to `hl_tui/` and `hl_web/`.
+
 ## 0.5.0
 
 ### New Packages
