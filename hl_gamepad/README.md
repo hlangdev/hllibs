@@ -44,6 +44,15 @@ end
 make test
 ```
 
+## Provenance & Trademarks
+
+`hl_gamepad` is an independent clean-room implementation authored in H under the Apache-2.0 license with no copied source code or third-party mapping databases:
+
+- Built-in controller presets in `src/mapping.hln` implement the public SDL2/SDL3 `gamecontrollerdb.txt` key-value syntax using standard USB vendor/product IDs and public Linux `evdev` / Windows / macOS HID button and axis layouts.
+- USB HID decoders in `src/hid_macos.hln` parse standard 8-byte generic HID reports and documented 64-byte report `0x01` layouts (`DualShock 4` / `DualSense`) without incorporating external vendor SDKs or drivers.
+
+Xbox® is a registered trademark of Microsoft Corporation. DualShock®, DualSense®, and Sony® are registered trademarks of Sony Interactive Entertainment Inc. Nintendo Switch® is a trademark of Nintendo Co., Ltd. Steam Deck® is a trademark of Valve Corporation. 8BitDo® is a trademark of 8BitDo Tech Ltd. Controller model and mapping format names identify hardware/format compatibility only; `hl_gamepad` and `hllibs` are not affiliated with or endorsed by Microsoft, Sony, Nintendo, Valve, 8BitDo, or the SDL project.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

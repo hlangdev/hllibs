@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# SDL2/SDL3 gamecontrollerdb.txt mapping parser, GUID encoder,
-# built-in standard controller database, and @[nogc] raw state mapper.
+# Clean-room H implementation of the SDL2/SDL3 gamecontrollerdb.txt key-value
+# mapping syntax, 16-byte GUID encoder, standard USB controller presets, and
+# @[nogc] raw state mapper. Authored directly in H without copying external
+# mapping databases or C source files.
 
 import "std/binary" as binary
 import "std/hex" as hex
