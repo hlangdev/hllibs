@@ -1,0 +1,2373 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H HLAV (.hlav) v1 audio container and codec implementation supporting
+# Mode 0 (HLAV-LMS), Mode 1 (HLAV-MDCT), and Mode 2 (HLAV-LOSSLESS), IEEE 802.3
+# CRC32 payload verification, HSKT O(log N) seek tables, and streaming decode
+# with sample-accurate looping.
+
+import "std/binary" as binary
+import "std/math" as math
+import "std/result"
+import "sample" as sample
+
+const hlav_magic_u32: U32 = 0x56414C48      # "HLAV" little-endian
+const hlav_seek_magic_u32: U32 = 0x544B5348 # "HSKT" little-endian
+const hlav_version_1: U16 = 1
+const hlav_header_bytes: Usize = 64
+const hlav_pkt_header_bytes: Usize = 12
+const hlav_max_channels: U16 = 8
+
+# Codec IDs (0..2 built-in, 3..15 reserved, 16..23 sealed-envelope passthrough)
+const hlav_mode_lms: U16 = 0
+const hlav_mode_mdct: U16 = 1
+const hlav_mode_lossless: U16 = 2
+const hlav_mode_pass_min: U16 = 16
+const hlav_mode_pass_max: U16 = 23
+
+# Header flags
+const hlav_flag_loop: U16 = 1
+const hlav_flag_mid_side: U16 = 2
+const hlav_flag_seek_table: U16 = 4
+const hlav_flag_passthrough: U16 = 8
+
+priv const hlav_lms_packet_frames: U32 = 4096
+priv const hlav_lms_slice_len: U32 = 20
+priv const hlav_lossless_packet_frames: U32 = 4096
+priv const hlav_mdct_hop: U32 = 256
+priv const hlav_mdct_bands: Usize = 24
+priv const hlav_rice_escape_q: U32 = 24
+priv const hlav_inv_sqrt2: F64 = 0.70710678118654752440
+
+priv const hlav_lms_sf_table: StaticArray[I32, 64] = [
+  1, 2, 3, 5, 7, 10, 14, 19,
+  25, 32, 40, 50, 62, 76, 92, 110,
+  131, 154, 180, 209, 241, 276, 315, 358,
+  405, 456, 511, 571, 636, 706, 782, 864,
+  952, 1047, 1149, 1258, 1375, 1500, 1634, 1777,
+  1929, 2091, 2264, 2448, 2644, 2852, 3073, 3307,
+  3555, 3818, 4096, 4390, 4700, 5027, 5372, 5736,
+  6119, 6522, 6946, 7392, 7860, 8352, 8868, 9410
+]
+
+priv const hlav_lms_deq2: StaticArray[I32, 4] = [-14, -4, 4, 14]
+priv const hlav_lms_deq3: StaticArray[I32, 8] = [-26, -16, -9, -3, 3, 9, 16, 26]
+priv const hlav_lms_deq4: StaticArray[I32, 16] = [
+  -42, -33, -26, -20, -15, -11, -7, -2,
+    2,   7,  11,  15,  20,  26, 33, 42
+]
+
+priv const hlav_mdct_band_edges: StaticArray[U16, 25] = [
+  0, 2, 4, 6, 8, 10, 13, 16,
+  20, 24, 29, 35, 42, 50, 60, 72,
+  86, 102, 120, 140, 164, 190, 220, 242, 256
+]
+
+priv const hlav_mdct_band_weight: StaticArray[F64, 24] = [
+  1.15, 1.05, 1.00, 1.00, 1.00, 0.98, 0.95, 0.95,
+  0.95, 0.98, 1.00, 1.05, 1.10, 1.18, 1.28, 1.40,
+  1.58, 1.80, 2.10, 2.50, 3.00, 3.80, 5.00, 7.00
+]
+
+struct HlavHeader
+  version: U16
+  codec_mode: U16
+  channels: U16
+  flags: U16
+  sample_rate: U32
+  total_frames: U64
+  loop_start: U64
+  loop_end: U64
+  seek_table_offset: U64
+  packet_count: U32
+  quality: U16
+  target_kbps: U16
+  peak_q15: U16
+  rms_q15: U16
+  payload_crc32: U32
+end
+
+struct HlavEncodeOpts
+  codec_mode: U16
+  quality: U16
+  target_kbps: U16
+  use_mid_side: Bool
+  loop_enabled: Bool
+  loop_start: U64
+  loop_end: U64
+end
+
+struct HlavSeekEntry
+  sample_offset: U64
+  byte_offset: U64
+end
+
+class HlavData
+  sample_rate: U32
+  channels: U16
+  codec_mode: U16
+  header: HlavHeader
+  samples: Array[F32]
+
+  def initialize(@sample_rate: U32, @channels: U16, @codec_mode: U16, @header: HlavHeader, @samples: Array[F32])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+
+  def duration_sec() -> F64
+    if @sample_rate == 0 or @channels == 0
+      return 0.0
+    end
+    self.frame_count().to_f64 / @sample_rate.to_f64
+  end
+end
+
+class HlavS16Data
+  sample_rate: U32
+  channels: U16
+  codec_mode: U16
+  header: HlavHeader
+  samples: Array[I16]
+
+  def initialize(@sample_rate: U32, @channels: U16, @codec_mode: U16, @header: HlavHeader, @samples: Array[I16])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+
+  def duration_sec() -> F64
+    if @sample_rate == 0 or @channels == 0
+      return 0.0
+    end
+    self.frame_count().to_f64 / @sample_rate.to_f64
+  end
+end
+
+@[nogc]
+def hlav_default_opts(mode: U16 = hlav_mode_mdct) -> HlavEncodeOpts
+  kbps: U16 = 0
+  if mode == hlav_mode_mdct
+    kbps = 160
+  end
+  HlavEncodeOpts {
+    codec_mode: mode,
+    quality: 6,
+    target_kbps: kbps,
+    use_mid_side: true,
+    loop_enabled: false,
+    loop_start: 0,
+    loop_end: 0
+  }
+end
+
+@[nogc]
+def hlav_is_passthrough(codec_mode: U16) -> Bool
+  codec_mode >= hlav_mode_pass_min and codec_mode <= hlav_mode_pass_max
+end
+
+# IEEE 802.3 CRC32 (polynomial 0xEDB88320)
+@[nogc]
+def hlav_crc32(data: Slice[U8], start: Usize, len: Usize) -> U32
+  if start >= data.len
+    return 0
+  end
+  avail = data.len - start
+  n = len
+  if n > avail
+    n = avail
+  end
+  crc: U32 = 0xFFFFFFFF
+  i: Usize = 0
+  while i < n
+    crc = crc ^ data[start + i].to_u32
+    b: I32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF
+end
+
+priv @[nogc]
+def hlav_clamp_i16(v: I32) -> I16
+  if v < -32768
+    return (-32768).to_i16
+  end
+  if v > 32767
+    return 32767.to_i16
+  end
+  v.to_i16
+end
+
+priv @[nogc]
+def hlav_clamp_f64_i16(v: F64) -> I16
+  if !(v >= -32768.0)
+    return (-32768).to_i16
+  end
+  if v >= 32767.0
+    return 32767.to_i16
+  end
+  if v >= 0.0
+    return (v + 0.5).to_i32.to_i16
+  end
+  (v - 0.5).to_i32.to_i16
+end
+
+priv @[nogc]
+def hlav_abs_i32(v: I32) -> I32
+  if v < 0
+    return -v
+  end
+  v
+end
+
+priv @[nogc]
+def hlav_round_f64_i32(v: F64) -> I32
+  if v >= 0.0
+    return (v + 0.5).to_i32
+  end
+  (v - 0.5).to_i32
+end
+
+priv @[nogc]
+def hlav_zigzag_encode(v: I32) -> U32
+  if v >= 0
+    return v.to_u32 << 1
+  end
+  (((-v).to_u32) << 1) - 1
+end
+
+priv @[nogc]
+def hlav_zigzag_decode(u: U32) -> I32
+  if (u & 1) == 0
+    return (u >> 1).to_i32
+  end
+  -(((u + 1) >> 1).to_i32)
+end
+
+priv def hlav_push_u16_le(out: Array[U8], v: U16) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+end
+
+priv def hlav_push_i16_le(out: Array[U8], v: I16) -> Void
+  hlav_push_u16_le(out, v.to_u16)
+end
+
+priv def hlav_push_u32_le(out: Array[U8], v: U32) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 24) & 0xFF).to_u8)
+end
+
+priv def hlav_push_i32_le(out: Array[U8], v: I32) -> Void
+  hlav_push_u32_le(out, v.to_u32)
+end
+
+priv def hlav_push_u64_le(out: Array[U8], v: U64) -> Void
+  hlav_push_u32_le(out, (v & 0xFFFFFFFF).to_u32)
+  hlav_push_u32_le(out, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+priv def hlav_set_u16_le(out: Array[U8], off: Usize, v: U16) -> Void
+  out[off] = (v & 0xFF).to_u8
+  out[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+priv def hlav_set_u32_le(out: Array[U8], off: Usize, v: U32) -> Void
+  out[off] = (v & 0xFF).to_u8
+  out[off + 1] = ((v >> 8) & 0xFF).to_u8
+  out[off + 2] = ((v >> 16) & 0xFF).to_u8
+  out[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+priv def hlav_set_u64_le(out: Array[U8], off: Usize, v: U64) -> Void
+  hlav_set_u32_le(out, off, (v & 0xFFFFFFFF).to_u32)
+  hlav_set_u32_le(out, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+priv def hlav_write_header_into(out: Array[U8], hdr: HlavHeader) -> Void
+  hlav_set_u32_le(out, 0, hlav_magic_u32)
+  hlav_set_u16_le(out, 4, hdr.version)
+  hlav_set_u16_le(out, 6, hdr.codec_mode)
+  hlav_set_u16_le(out, 8, hdr.channels)
+  hlav_set_u16_le(out, 10, hdr.flags)
+  hlav_set_u32_le(out, 12, hdr.sample_rate)
+  hlav_set_u64_le(out, 16, hdr.total_frames)
+  hlav_set_u64_le(out, 24, hdr.loop_start)
+  hlav_set_u64_le(out, 32, hdr.loop_end)
+  hlav_set_u64_le(out, 40, hdr.seek_table_offset)
+  hlav_set_u32_le(out, 48, hdr.packet_count)
+  hlav_set_u16_le(out, 52, hdr.quality)
+  hlav_set_u16_le(out, 54, hdr.target_kbps)
+  hlav_set_u16_le(out, 56, hdr.peak_q15)
+  hlav_set_u16_le(out, 58, hdr.rms_q15)
+  hlav_set_u32_le(out, 60, hdr.payload_crc32)
+end
+
+priv @[nogc]
+def hlav_payload_end_offset(hdr: HlavHeader, total_len: Usize) -> Usize
+  if hdr.seek_table_offset > 0
+    so = hdr.seek_table_offset.to_usize
+    if so >= hlav_header_bytes and so <= total_len
+      return so
+    end
+  end
+  total_len
+end
+
+def hlav_parse_header(data: Slice[U8]) -> Result[HlavHeader, String]
+  if data.len < hlav_header_bytes
+    return Result[HlavHeader, String].err("truncated HLAV header")
+  end
+  magic = binary.get_u32_le(data, 0)
+  if magic != hlav_magic_u32
+    return Result[HlavHeader, String].err("missing HLAV magic")
+  end
+  ver = binary.get_u16_le(data, 4)
+  if ver != hlav_version_1
+    return Result[HlavHeader, String].err("unsupported HLAV version")
+  end
+  mode = binary.get_u16_le(data, 6)
+  ch = binary.get_u16_le(data, 8)
+  fl = binary.get_u16_le(data, 10)
+  sr = binary.get_u32_le(data, 12)
+  if !hlav_is_passthrough(mode)
+    if mode >= 3 and mode <= 15
+      return Result[HlavHeader, String].err("unsupported reserved HLAV codec mode")
+    end
+    if mode > hlav_mode_lossless
+      return Result[HlavHeader, String].err("unknown HLAV codec mode")
+    end
+    if ch == 0 or ch > hlav_max_channels
+      return Result[HlavHeader, String].err("invalid HLAV channel count")
+    end
+    if sr < 8000 or sr > 192000
+      return Result[HlavHeader, String].err("invalid HLAV sample rate")
+    end
+  end
+  hdr = HlavHeader {
+    version: ver,
+    codec_mode: mode,
+    channels: ch,
+    flags: fl,
+    sample_rate: sr,
+    total_frames: binary.get_u64_le(data, 16),
+    loop_start: binary.get_u64_le(data, 24),
+    loop_end: binary.get_u64_le(data, 32),
+    seek_table_offset: binary.get_u64_le(data, 40),
+    packet_count: binary.get_u32_le(data, 48),
+    quality: binary.get_u16_le(data, 52),
+    target_kbps: binary.get_u16_le(data, 54),
+    peak_q15: binary.get_u16_le(data, 56),
+    rms_q15: binary.get_u16_le(data, 58),
+    payload_crc32: binary.get_u32_le(data, 60)
+  }
+  Result[HlavHeader, String].ok(hdr)
+end
+
+@[nogc]
+def hlav_verify_crc32(data: Slice[U8], hdr: HlavHeader) -> Bool
+  if data.len < hlav_header_bytes
+    return false
+  end
+  pend = hlav_payload_end_offset(hdr, data.len)
+  if pend < hlav_header_bytes or pend > data.len
+    return false
+  end
+  calc = hlav_crc32(data, hlav_header_bytes, pend - hlav_header_bytes)
+  calc == hdr.payload_crc32
+end
+
+def hlav_verify(data: Slice[U8]) -> Result[HlavHeader, String]
+  hdr = hlav_parse_header(data)?
+  if !hlav_verify_crc32(data, hdr)
+    return Result[HlavHeader, String].err("HLAV CRC32 integrity mismatch")
+  end
+  Result[HlavHeader, String].ok(hdr)
+end
+
+def hlav_parse_seek_table(data: Slice[U8], hdr: HlavHeader) -> Result[Array[HlavSeekEntry], String]
+  entries = Array[HlavSeekEntry].new()
+  s_count = hdr.packet_count
+  if s_count == 0
+    return Result[Array[HlavSeekEntry], String].ok(entries)
+  end
+
+  if hdr.seek_table_offset > 0
+    so = hdr.seek_table_offset.to_usize
+    if so + 4 <= data.len
+      table_bytes = s_count.to_u64 * 16
+      if (data.len - so - 4).to_u64 >= table_bytes and binary.get_u32_le(data, so) == hlav_seek_magic_u32
+        i: U32 = 0
+        while i < s_count
+          eo = so + 4 + i.to_usize * 16
+          entries.push(HlavSeekEntry {
+            sample_offset: binary.get_u64_le(data, eo),
+            byte_offset: binary.get_u64_le(data, eo + 8)
+          })
+          i += 1
+        end
+        return Result[Array[HlavSeekEntry], String].ok(entries)
+      end
+    end
+  end
+
+  # Fallback: scan packet headers sequentially
+  pend = hlav_payload_end_offset(hdr, data.len)
+  pos = hlav_header_bytes
+  f_acc: U64 = 0
+  i: U32 = 0
+  while i < s_count
+    if pos + hlav_pkt_header_bytes > pend
+      return Result[Array[HlavSeekEntry], String].err("truncated HLAV packet while building seek table")
+    end
+    entries.push(HlavSeekEntry { sample_offset: f_acc, byte_offset: pos.to_u64 })
+    nfr = binary.get_u32_le(data, pos)
+    plen = binary.get_u32_le(data, pos + 4).to_usize
+    if pos + hlav_pkt_header_bytes + plen > pend
+      return Result[Array[HlavSeekEntry], String].err("truncated HLAV packet payload while building seek table")
+    end
+    pos += hlav_pkt_header_bytes + plen
+    f_acc += nfr.to_u64
+    i += 1
+  end
+  Result[Array[HlavSeekEntry], String].ok(entries)
+end
+
+# ----------------------------------------------------------------------------
+# LSB-first BitWriter / BitReader + Zig-Zag Golomb-Rice
+# ----------------------------------------------------------------------------
+
+priv class HlavBitWriter
+  out: Array[U8]
+  accum: U64
+  nbits: U32
+
+  def initialize(@out: Array[U8])
+    @accum = 0
+    @nbits = 0
+  end
+
+  def put_bits(val: U32, count: U32) -> Void
+    if count == 0
+      return
+    end
+    mask: U64 = 0
+    if count >= 32
+      mask = 0xFFFFFFFF.to_u64
+    else
+      mask = (1.to_u64 << count.to_u64) - 1
+    end
+    @accum = @accum | ((val.to_u64 & mask) << @nbits.to_u64)
+    @nbits += count
+    while @nbits >= 8
+      @out.push((@accum & 0xFF).to_u8)
+      @accum = @accum >> 8
+      @nbits -= 8
+    end
+  end
+
+  def flush() -> Void
+    if @nbits > 0
+      @out.push((@accum & 0xFF).to_u8)
+      @accum = 0
+      @nbits = 0
+    end
+  end
+
+  def put_rice_u32(u: U32, k: U32) -> Void
+    q = u >> k
+    if q < hlav_rice_escape_q
+      if q > 0
+        ones: U32 = (1.to_u32 << q) - 1
+        self.put_bits(ones, q)
+      end
+      self.put_bits(0, 1)
+      if k > 0
+        self.put_bits(u, k)
+      end
+    else
+      if u < 262144
+        self.put_bits(0x00FFFFFF, 24)
+        self.put_bits(0, 1)
+        self.put_bits(u, 18)
+      else
+        self.put_bits(0x01FFFFFF, 25)
+        self.put_bits(0, 1)
+        self.put_bits(u, 32)
+      end
+    end
+  end
+
+  def put_rice_i32(v: I32, k: U32) -> Void
+    self.put_rice_u32(hlav_zigzag_encode(v), k)
+  end
+end
+
+priv struct HlavBitReader
+  data: Slice[U8]
+  pos: Usize
+  accum: U64
+  nbits: U32
+  ok: Bool
+
+  @[nogc]
+  mut def refill(need: U32) -> Void
+    while @nbits < need and @pos < @data.len
+      @accum = @accum | (@data[@pos].to_u64 << @nbits.to_u64)
+      @pos += 1
+      @nbits += 8
+    end
+  end
+
+  @[nogc]
+  mut def get_bits(count: U32) -> U32
+    if !@ok or count == 0
+      return 0
+    end
+    if @nbits < count
+      self.refill(count)
+    end
+    if @nbits < count
+      @ok = false
+      return 0
+    end
+    mask: U64 = 0
+    if count >= 32
+      mask = 0xFFFFFFFF.to_u64
+    else
+      mask = (1.to_u64 << count.to_u64) - 1
+    end
+    out = (@accum & mask).to_u32
+    @accum = @accum >> count.to_u64
+    @nbits -= count
+    out
+  end
+
+  @[nogc]
+  mut def get_rice_u32(k: U32) -> U32
+    if !@ok
+      return 0
+    end
+    q: U32 = 0
+    while true
+      bit = self.get_bits(1)
+      if !@ok
+        return 0
+      end
+      if bit == 0
+        break
+      end
+      q += 1
+      if q > 26
+        @ok = false
+        return 0
+      end
+    end
+    if q < hlav_rice_escape_q
+      rem = self.get_bits(k)
+      return (q << k) | rem
+    elsif q == hlav_rice_escape_q
+      return self.get_bits(18)
+    elsif q == hlav_rice_escape_q + 1
+      return self.get_bits(32)
+    end
+    @ok = false
+    0
+  end
+
+  @[nogc]
+  mut def get_rice_i32(k: U32) -> I32
+    hlav_zigzag_decode(self.get_rice_u32(k))
+  end
+
+  @[nogc]
+  def bytes_consumed() -> Usize
+    @pos - (@nbits / 8).to_usize
+  end
+end
+
+priv @[nogc]
+def hlav_br_init(data: Slice[U8]) -> HlavBitReader
+  HlavBitReader { data: data, pos: 0, accum: 0, nbits: 0, ok: true }
+end
+
+# ----------------------------------------------------------------------------
+# Mode 0: HLAV-LMS (Adaptive 4-tap LMS with variable 2/3/4-bit/silence slices)
+# ----------------------------------------------------------------------------
+
+priv struct HlavLmsState
+  h: StaticArray[I32, 4]
+  w: StaticArray[I32, 4]
+
+  @[nogc]
+  def predict() -> I32
+    acc: I64 = @h[0].to_i64 * @w[0].to_i64
+    acc += @h[1].to_i64 * @w[1].to_i64
+    acc += @h[2].to_i64 * @w[2].to_i64
+    acc += @h[3].to_i64 * @w[3].to_i64
+    (acc >> 13).to_i32
+  end
+
+  @[nogc]
+  mut def update(samp: I32, residual: I32) -> Void
+    delta = residual >> 4
+    i: Usize = 0
+    while i < 4
+      if @h[i] < 0
+        @w[i] -= delta
+      else
+        @w[i] += delta
+      end
+      if @w[i] < -32768
+        @w[i] = -32768
+      end
+      if @w[i] > 32767
+        @w[i] = 32767
+      end
+      i += 1
+    end
+    @h[0] = @h[1]
+    @h[1] = @h[2]
+    @h[2] = @h[3]
+    @h[3] = samp
+  end
+end
+
+priv @[nogc]
+def hlav_lms_state_init() -> HlavLmsState
+  HlavLmsState {
+    h: [0, 0, 0, 0],
+    w: [0, 0, -8192, 16384]
+  }
+end
+
+priv @[nogc]
+def hlav_lms_dequant_sample(bmode: U32, sf_idx: U32, code: U32) -> I32
+  sf = hlav_lms_sf_table[sf_idx.to_usize]
+  q: I32 = 0
+  if bmode == 0
+    q = hlav_lms_deq2[(code & 3).to_usize]
+  elsif bmode == 1
+    q = hlav_lms_deq3[(code & 7).to_usize]
+  elsif bmode == 2
+    q = hlav_lms_deq4[(code & 15).to_usize]
+  else
+    return 0
+  end
+  v = (sf.to_i64 * q.to_i64 + 4) >> 3
+  if q < 0
+    v = (sf.to_i64 * q.to_i64 - 4) >> 3
+  end
+  v.to_i32
+end
+
+priv @[nogc]
+def hlav_lms_quant_best_code(bmode: U32, sf_idx: U32, residual: I32) -> U32
+  nlevels: U32 = 4
+  if bmode == 1
+    nlevels = 8
+  elsif bmode == 2
+    nlevels = 16
+  end
+  best_code: U32 = 0
+  best_err: I64 = 0x7FFFFFFFFFFFFFFF.to_i64
+  c: U32 = 0
+  while c < nlevels
+    dq = hlav_lms_dequant_sample(bmode, sf_idx, c)
+    d = (residual - dq).to_i64
+    e = d * d
+    if e < best_err
+      best_err = e
+      best_code = c
+    end
+    c += 1
+  end
+  best_code
+end
+
+priv @[nogc]
+def hlav_lms_eval_slice(
+  st_in: HlavLmsState,
+  samples: Slice[I32],
+  base: Usize,
+  n: U32,
+  bmode: U32,
+  sf_idx: U32,
+  out_codes: Slice[U8]
+) -> I64
+  st = st_in
+  total_err: I64 = 0
+  i: U32 = 0
+  while i < n
+    pred = st.predict()
+    orig = samples[base + i.to_usize]
+    res = orig - pred
+    code: U32 = 0
+    dq: I32 = 0
+    if bmode != 3
+      code = hlav_lms_quant_best_code(bmode, sf_idx, res)
+      dq = hlav_lms_dequant_sample(bmode, sf_idx, code)
+    end
+    rec = hlav_clamp_i16(pred + dq).to_i32
+    diff = (orig - rec).to_i64
+    total_err += diff * diff
+    out_codes[i.to_usize] = code.to_u8
+    st.update(rec, dq)
+    i += 1
+  end
+  total_err
+end
+
+priv def hlav_lms_encode_channel(
+  out: Array[U8],
+  st_in: HlavLmsState,
+  samples: Slice[I32],
+  base: Usize,
+  count: U32,
+  quality: U16
+) -> HlavLmsState
+  st = st_in
+  k: Usize = 0
+  while k < 4
+    hlav_push_i16_le(out, hlav_clamp_i16(st.h[k]))
+    k += 1
+  end
+  k = 0
+  while k < 4
+    hlav_push_i16_le(out, hlav_clamp_i16(st.w[k]))
+    k += 1
+  end
+
+  q_clamped = quality.to_i32
+  if q_clamped < 1
+    q_clamped = 1
+  end
+  if q_clamped > 10
+    q_clamped = 10
+  end
+
+  lambda: I64 = ((11 - q_clamped) * (11 - q_clamped) * 180).to_i64
+  if q_clamped >= 9
+    lambda = 20
+  end
+  sil_err_limit: I64 = ((11 - q_clamped) * (11 - q_clamped) * 6).to_i64
+  if q_clamped >= 9
+    sil_err_limit = 4
+  end
+
+  bw = HlavBitWriter.new(out)
+  tmp_codes = Array[U8].new()
+  best_codes = Array[U8].new()
+  ti: Usize = 0
+  while ti < 20
+    tmp_codes.push(0)
+    best_codes.push(0)
+    ti += 1
+  end
+
+  off: U32 = 0
+  while off < count
+    slen = count - off
+    if slen > hlav_lms_slice_len
+      slen = hlav_lms_slice_len
+    end
+    sbase = base + off.to_usize
+
+    sil_err = hlav_lms_eval_slice(st, samples, sbase, slen, 3, 0, tmp_codes.as_slice)
+    if sil_err <= sil_err_limit * slen.to_i64
+      bw.put_bits(3, 8)
+      si: U32 = 0
+      while si < slen
+        pred = st.predict()
+        rec = hlav_clamp_i16(pred).to_i32
+        st.update(rec, 0)
+        si += 1
+      end
+      off += slen
+      next
+    end
+
+    est_st = st
+    max_res: I32 = 1
+    si: U32 = 0
+    while si < slen
+      p = est_st.predict()
+      r = hlav_abs_i32(samples[sbase + si.to_usize] - p)
+      if r > max_res
+        max_res = r
+      end
+      est_st.update(samples[sbase + si.to_usize], 0)
+      si += 1
+    end
+
+    best_cost: I64 = 0x7FFFFFFFFFFFFFFF.to_i64
+    best_bmode: U32 = 1
+    best_sf: U32 = 0
+
+    min_bm: U32 = 0
+    max_bm: U32 = 2
+    if q_clamped <= 2
+      max_bm = 1
+    elsif q_clamped >= 8
+      min_bm = 1
+    end
+
+    bm = min_bm
+    while bm <= max_bm
+      denom: I32 = 14
+      if bm == 1
+        denom = 26
+      elsif bm == 2
+        denom = 42
+      end
+      target_sf = (max_res * 8) / denom
+      center_sf: I32 = 0
+      while center_sf < 63 and hlav_lms_sf_table[center_sf.to_usize] < target_sf
+        center_sf += 1
+      end
+      lo_sf = center_sf - 4
+      hi_sf = center_sf + 3
+      if lo_sf < 0
+        lo_sf = 0
+      end
+      if hi_sf > 63
+        hi_sf = 63
+      end
+
+      bits_per_sample: I64 = (bm + 2).to_i64
+      rate_pen = lambda * bits_per_sample * slen.to_i64
+
+      sfi = lo_sf
+      while sfi <= hi_sf
+        err = hlav_lms_eval_slice(st, samples, sbase, slen, bm, sfi.to_u32, tmp_codes.as_slice)
+        cost = err + rate_pen
+        if cost < best_cost
+          best_cost = cost
+          best_bmode = bm
+          best_sf = sfi.to_u32
+          ci: U32 = 0
+          while ci < slen
+            best_codes[ci.to_usize] = tmp_codes[ci.to_usize]
+            ci += 1
+          end
+        end
+        sfi += 1
+      end
+      bm += 1
+    end
+
+    desc = (best_bmode & 3) | ((best_sf & 63) << 2)
+    bw.put_bits(desc, 8)
+    nbits: U32 = best_bmode + 2
+    si = 0
+    while si < slen
+      code = best_codes[si.to_usize].to_u32
+      bw.put_bits(code, nbits)
+      pred = st.predict()
+      dq = hlav_lms_dequant_sample(best_bmode, best_sf, code)
+      rec = hlav_clamp_i16(pred + dq).to_i32
+      st.update(rec, dq)
+      si += 1
+    end
+    off += slen
+  end
+
+  bw.flush()
+  st
+end
+
+priv def hlav_lms_decode_channel(
+  pkt: Slice[U8],
+  pos: Usize,
+  out_samples: Slice[I32],
+  out_base: Usize,
+  count: U32
+) -> Result[Usize, String]
+  if pos + 16 > pkt.len
+    return Result[Usize, String].err("truncated HLAV-LMS channel state")
+  end
+  st = hlav_lms_state_init()
+  k: Usize = 0
+  while k < 4
+    st.h[k] = binary.get_u16_le(pkt, pos + k * 2).to_i16.to_i32
+    k += 1
+  end
+  k = 0
+  while k < 4
+    st.w[k] = binary.get_u16_le(pkt, pos + 8 + k * 2).to_i16.to_i32
+    k += 1
+  end
+  cur_pos = pos + 16
+
+  br = hlav_br_init(pkt.slice(cur_pos, pkt.len))
+  off: U32 = 0
+  while off < count
+    slen = count - off
+    if slen > hlav_lms_slice_len
+      slen = hlav_lms_slice_len
+    end
+    desc = br.get_bits(8)
+    if !br.ok
+      return Result[Usize, String].err("truncated HLAV-LMS slice descriptor")
+    end
+    bmode = desc & 3
+    sf_idx = (desc >> 2) & 63
+    if bmode == 3
+      si: U32 = 0
+      while si < slen
+        pred = st.predict()
+        rec = hlav_clamp_i16(pred).to_i32
+        out_samples[out_base + (off + si).to_usize] = rec
+        st.update(rec, 0)
+        si += 1
+      end
+    else
+      nbits: U32 = bmode + 2
+      si: U32 = 0
+      while si < slen
+        code = br.get_bits(nbits)
+        if !br.ok
+          return Result[Usize, String].err("truncated HLAV-LMS slice codes")
+        end
+        pred = st.predict()
+        dq = hlav_lms_dequant_sample(bmode, sf_idx, code)
+        rec = hlav_clamp_i16(pred + dq).to_i32
+        out_samples[out_base + (off + si).to_usize] = rec
+        st.update(rec, dq)
+        si += 1
+      end
+    end
+    off += slen
+  end
+
+  Result[Usize, String].ok(cur_pos + br.bytes_consumed())
+end
+
+# ----------------------------------------------------------------------------
+# Mode 1: HLAV-MDCT (512-sample sine-window TDAC MDCT + 24 Bark bands)
+# ----------------------------------------------------------------------------
+
+priv class HlavMdctTables
+  win: Array[F64]
+  pre_re: Array[F64]
+  pre_im: Array[F64]
+  post_re: Array[F64]
+  post_im: Array[F64]
+  scale_table: Array[F64]
+
+  def initialize()
+    @win = Array[F64].new()
+    @pre_re = Array[F64].new()
+    @pre_im = Array[F64].new()
+    @post_re = Array[F64].new()
+    @post_im = Array[F64].new()
+    @scale_table = Array[F64].new()
+
+    n: Usize = 0
+    while n < 512
+      @win.push(math.sin_f64(math.pi * (n.to_f64 + 0.5) / 512.0))
+      n += 1
+    end
+    m: Usize = 0
+    while m < 128
+      ang1 = -math.pi * m.to_f64 / 256.0
+      @pre_re.push(math.cos_f64(ang1))
+      @pre_im.push(math.sin_f64(ang1))
+      ang2 = -math.pi * (m.to_f64 + 0.25) / 256.0
+      @post_re.push(math.cos_f64(ang2))
+      @post_im.push(math.sin_f64(ang2))
+      m += 1
+    end
+    @scale_table.push(0.0)
+    s: Usize = 1
+    while s < 64
+      @scale_table.push(math.pow_f64(2.0, (s.to_f64 - 1.0) / 3.5))
+      s += 1
+    end
+  end
+end
+
+priv def hlav_fft128(re: Slice[F64], im: Slice[F64]) -> Void
+  j: Usize = 0
+  i: Usize = 1
+  while i < 128
+    bit: Usize = 64
+    while (j & bit) != 0
+      j = j ^ bit
+      bit = bit >> 1
+    end
+    j = j ^ bit
+    if i < j
+      tr = re[i]
+      ti = im[i]
+      re[i] = re[j]
+      im[i] = im[j]
+      re[j] = tr
+      im[j] = ti
+    end
+    i += 1
+  end
+
+  length: Usize = 2
+  while length <= 128
+    half = length >> 1
+    ang = -2.0 * math.pi / length.to_f64
+    wlen_re = math.cos_f64(ang)
+    wlen_im = math.sin_f64(ang)
+    base: Usize = 0
+    while base < 128
+      wr: F64 = 1.0
+      wi: F64 = 0.0
+      k: Usize = 0
+      while k < half
+        u_re = re[base + k]
+        u_im = im[base + k]
+        vr_src = re[base + k + half]
+        vi_src = im[base + k + half]
+        v_re = vr_src * wr - vi_src * wi
+        v_im = vr_src * wi + vi_src * wr
+        re[base + k] = u_re + v_re
+        im[base + k] = u_im + v_im
+        re[base + k + half] = u_re - v_re
+        im[base + k + half] = u_im - v_im
+        nwr = wr * wlen_re - wi * wlen_im
+        wi = wr * wlen_im + wi * wlen_re
+        wr = nwr
+        k += 1
+      end
+      base += length
+    end
+    length = length << 1
+  end
+end
+
+priv def hlav_dct4_256(tab: HlavMdctTables, inp: Slice[F64], out: Slice[F64], out_base: Usize) -> Void
+  re = StaticArray[F64, 128].zero()
+  im = StaticArray[F64, 128].zero()
+  n: Usize = 0
+  while n < 128
+    a = inp[2 * n]
+    b = inp[255 - 2 * n]
+    tr = tab.pre_re[n]
+    ti = tab.pre_im[n]
+    re[n] = a * tr - b * ti
+    im[n] = a * ti + b * tr
+    n += 1
+  end
+  hlav_fft128(re.as_slice, im.as_slice)
+  k: Usize = 0
+  while k < 128
+    tr = tab.post_re[k]
+    ti = tab.post_im[k]
+    vr = re[k] * tr - im[k] * ti
+    vi = re[k] * ti + im[k] * tr
+    out[out_base + 2 * k] = vr
+    out[out_base + 255 - 2 * k] = -vi
+    k += 1
+  end
+end
+
+priv def hlav_mdct_forward_512(tab: HlavMdctTables, x512: Slice[F64], out_spec: Slice[F64], out_base: Usize) -> Void
+  u = StaticArray[F64, 512].zero()
+  n: Usize = 0
+  while n < 512
+    u[n] = x512[n] * tab.win[n]
+    n += 1
+  end
+  c = StaticArray[F64, 256].zero()
+  n = 0
+  while n < 128
+    c[n] = -u[383 - n] - u[384 + n]
+    c[128 + n] = u[n] - u[255 - n]
+    n += 1
+  end
+  hlav_dct4_256(tab, c.as_slice, out_spec, out_base)
+  k: Usize = 0
+  while k < 256
+    out_spec[out_base + k] = out_spec[out_base + k] * (2.0 / 256.0)
+    k += 1
+  end
+end
+
+priv def hlav_mdct_inverse_512(tab: HlavMdctTables, spec: Slice[F64], spec_base: Usize, out512: Slice[F64]) -> Void
+  d = StaticArray[F64, 256].zero()
+  hlav_dct4_256(tab, spec.slice(spec_base, spec_base + 256), d.as_slice, 0)
+  n: Usize = 0
+  while n < 128
+    out512[n] = d[128 + n] * tab.win[n]
+    out512[128 + n] = -d[255 - n] * tab.win[128 + n]
+    out512[256 + n] = -d[127 - n] * tab.win[256 + n]
+    out512[384 + n] = -d[n] * tab.win[384 + n]
+    n += 1
+  end
+end
+
+priv def hlav_mdct_find_scale_idx(tab: HlavMdctTables, val: F64) -> U32
+  if val < 0.35
+    return 0
+  end
+  lo: Usize = 1
+  hi: Usize = 63
+  while lo < hi
+    mid = (lo + hi) >> 1
+    if tab.scale_table[mid] < val
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  lo.to_u32
+end
+
+priv struct HlavBandEst
+  bits: U32
+  k: U32
+end
+
+priv def hlav_mdct_estimate_band_bits(qvals: Slice[I32], b0: Usize, b1: Usize) -> HlavBandEst
+  best_bits: U32 = 0x7FFFFFFF
+  best_k: U32 = 0
+  k: U32 = 0
+  while k <= 10
+    total: U32 = 4
+    i = b0
+    while i < b1
+      u = hlav_zigzag_encode(qvals[i])
+      q = u >> k
+      if q < hlav_rice_escape_q
+        total += q + 1 + k
+      elsif u < 262144
+        total += 25 + 18
+      else
+        total += 26 + 32
+      end
+      i += 1
+    end
+    if total < best_bits
+      best_bits = total
+      best_k = k
+    end
+    k += 1
+  end
+  HlavBandEst { bits: best_bits, k: best_k }
+end
+
+priv def hlav_mdct_encode_channel_spec(
+  tab: HlavMdctTables,
+  bw: HlavBitWriter,
+  spec: Slice[F64],
+  spec_base: Usize,
+  target_bits: U32,
+  is_side: Bool
+) -> Void
+  band_peak = StaticArray[F64, 24].zero()
+  b: Usize = 0
+  while b < hlav_mdct_bands
+    b0 = hlav_mdct_band_edges[b].to_usize
+    b1 = hlav_mdct_band_edges[b + 1].to_usize
+    pk: F64 = 0.0
+    i = b0
+    while i < b1
+      v = spec[spec_base + i]
+      if v < 0.0
+        v = -v
+      end
+      if v > pk
+        pk = v
+      end
+      i += 1
+    end
+    band_peak[b] = pk
+    b += 1
+  end
+
+  qvals = StaticArray[I32, 256].zero()
+  band_sidx = StaticArray[U32, 24].zero()
+  band_k = StaticArray[U32, 24].zero()
+
+  q_lo: F64 = 0.25
+  q_hi: F64 = 4096.0
+  q_best: F64 = 4.0
+
+  iter: I32 = 0
+  while iter < 12
+    q_mid = math.sqrt_f64(q_lo * q_hi)
+    used_bits: U32 = 24 * 6 + 6
+    b = 0
+    while b < hlav_mdct_bands
+      b0 = hlav_mdct_band_edges[b].to_usize
+      b1 = hlav_mdct_band_edges[b + 1].to_usize
+      bw_mult = hlav_mdct_band_weight[b]
+      if is_side and b >= 14
+        bw_mult = bw_mult * 1.45
+      end
+      step = q_mid * bw_mult
+      if band_peak[b] < step * 0.65
+        band_sidx[b] = 0
+      else
+        si = hlav_mdct_find_scale_idx(tab, step)
+        if si == 0
+          si = 1
+        end
+        real_step = tab.scale_table[si.to_usize]
+        inv_step = 1.0 / real_step
+        any_nz = false
+        i = b0
+        while i < b1
+          fv = spec[spec_base + i] * inv_step
+          qi: I32 = 0
+          if fv > 0.62
+            qi = (fv + 0.38).to_i32
+          elsif fv < -0.62
+            qi = (fv - 0.38).to_i32
+          end
+          if qi != 0
+            any_nz = true
+          end
+          qvals[i] = qi
+          i += 1
+        end
+        if !any_nz
+          band_sidx[b] = 0
+        else
+          band_sidx[b] = si
+          est = hlav_mdct_estimate_band_bits(qvals.as_slice, b0, b1)
+          used_bits += est.bits
+          band_k[b] = est.k
+        end
+      end
+      b += 1
+    end
+    q_best = q_mid
+    if used_bits > target_bits
+      q_lo = q_mid
+    else
+      q_hi = q_mid
+    end
+    iter += 1
+  end
+
+  b = 0
+  while b < hlav_mdct_bands
+    b0 = hlav_mdct_band_edges[b].to_usize
+    b1 = hlav_mdct_band_edges[b + 1].to_usize
+    bw_mult = hlav_mdct_band_weight[b]
+    if is_side and b >= 14
+      bw_mult = bw_mult * 1.45
+    end
+    step = q_best * bw_mult
+    if band_peak[b] < step * 0.65
+      band_sidx[b] = 0
+    else
+      si = hlav_mdct_find_scale_idx(tab, step)
+      if si == 0
+        si = 1
+      end
+      real_step = tab.scale_table[si.to_usize]
+      inv_step = 1.0 / real_step
+      any_nz = false
+      i = b0
+      while i < b1
+        fv = spec[spec_base + i] * inv_step
+        qi: I32 = 0
+        if fv > 0.62
+          qi = (fv + 0.38).to_i32
+        elsif fv < -0.62
+          qi = (fv - 0.38).to_i32
+        end
+        if qi != 0
+          any_nz = true
+        end
+        qvals[i] = qi
+        i += 1
+      end
+      if !any_nz
+        band_sidx[b] = 0
+      else
+        band_sidx[b] = si
+        est = hlav_mdct_estimate_band_bits(qvals.as_slice, b0, b1)
+        band_k[b] = est.k
+      end
+    end
+    b += 1
+  end
+
+  b = 0
+  while b < hlav_mdct_bands
+    bw.put_bits(band_sidx[b], 6)
+    b += 1
+  end
+  b = 0
+  while b < hlav_mdct_bands
+    if band_sidx[b] != 0
+      rk = band_k[b]
+      bw.put_bits(rk, 4)
+      b0 = hlav_mdct_band_edges[b].to_usize
+      b1 = hlav_mdct_band_edges[b + 1].to_usize
+      i = b0
+      while i < b1
+        bw.put_rice_i32(qvals[i], rk)
+        i += 1
+      end
+    end
+    b += 1
+  end
+end
+
+priv def hlav_mdct_decode_channel_spec(
+  tab: HlavMdctTables,
+  br: Ptr[HlavBitReader],
+  out_spec: Slice[F64],
+  out_base: Usize
+) -> Bool
+  band_sidx = StaticArray[U32, 24].zero()
+  b: Usize = 0
+  while b < hlav_mdct_bands
+    band_sidx[b] = br.get_bits(6)
+    if !br.ok
+      return false
+    end
+    b += 1
+  end
+  b = 0
+  while b < hlav_mdct_bands
+    b0 = hlav_mdct_band_edges[b].to_usize
+    b1 = hlav_mdct_band_edges[b + 1].to_usize
+    si = band_sidx[b]
+    if si == 0
+      i = b0
+      while i < b1
+        out_spec[out_base + i] = 0.0
+        i += 1
+      end
+    else
+      rk = br.get_bits(4)
+      if !br.ok or rk > 14
+        return false
+      end
+      step = tab.scale_table[si.to_usize]
+      i = b0
+      while i < b1
+        qi = br.get_rice_i32(rk)
+        if !br.ok
+          return false
+        end
+        out_spec[out_base + i] = qi.to_f64 * step
+        i += 1
+      end
+    end
+    b += 1
+  end
+  true
+end
+
+# ----------------------------------------------------------------------------
+# Mode 2: HLAV-LOSSLESS (Reversible Integer M/S + Fixed Order 0..4 LPC + Rice)
+# ----------------------------------------------------------------------------
+
+priv @[nogc]
+def hlav_lpc_predict(order: U32, samples: Slice[I32], base: Usize, idx: Usize) -> I32
+  if order == 0
+    return 0
+  elsif order == 1
+    return samples[base + idx - 1]
+  elsif order == 2
+    return 2 * samples[base + idx - 1] - samples[base + idx - 2]
+  elsif order == 3
+    return 3 * samples[base + idx - 1] - 3 * samples[base + idx - 2] + samples[base + idx - 3]
+  end
+  4 * samples[base + idx - 1] - 6 * samples[base + idx - 2] + 4 * samples[base + idx - 3] - samples[base + idx - 4]
+end
+
+priv def hlav_lossless_encode_channel(out: Array[U8], samples: Slice[I32], base: Usize, count: U32) -> Void
+  best_order: U32 = 0
+  best_sad: I64 = 0x7FFFFFFFFFFFFFFF.to_i64
+  max_ord: U32 = 4
+  if count < 4
+    max_ord = count
+  end
+
+  ord: U32 = 0
+  while ord <= max_ord
+    sad: I64 = 0
+    i = ord.to_usize
+    while i < count.to_usize
+      r = samples[base + i] - hlav_lpc_predict(ord, samples, base, i)
+      sad += hlav_abs_i32(r).to_i64
+      i += 1
+    end
+    if sad < best_sad
+      best_sad = sad
+      best_order = ord
+    end
+    ord += 1
+  end
+
+  nres = count - best_order
+  best_k: U32 = 0
+  if nres > 0
+    mean = best_sad / nres.to_i64
+    best_k = 0
+    while best_k < 14 and (1.to_i64 << best_k.to_i64) < mean
+      best_k += 1
+    end
+  end
+
+  hdr_byte = ((best_order & 7) | ((best_k & 15) << 3)).to_u8
+  out.push(hdr_byte)
+
+  w: Usize = 0
+  while w < best_order.to_usize
+    hlav_push_i32_le(out, samples[base + w])
+    w += 1
+  end
+
+  bw = HlavBitWriter.new(out)
+  i = best_order.to_usize
+  while i < count.to_usize
+    r = samples[base + i] - hlav_lpc_predict(best_order, samples, base, i)
+    bw.put_rice_i32(r, best_k)
+    i += 1
+  end
+  bw.flush()
+end
+
+priv def hlav_lossless_decode_channel(
+  pkt: Slice[U8],
+  pos: Usize,
+  out_samples: Slice[I32],
+  out_base: Usize,
+  count: U32
+) -> Result[Usize, String]
+  if pos >= pkt.len
+    return Result[Usize, String].err("truncated HLAV-LOSSLESS channel header")
+  end
+  hdr_byte = pkt[pos].to_u32
+  cur_pos = pos + 1
+  order = hdr_byte & 7
+  rk = (hdr_byte >> 3) & 15
+  if order > 4 or order > count or rk > 14
+    return Result[Usize, String].err("invalid HLAV-LOSSLESS channel parameters")
+  end
+  if cur_pos + order.to_usize * 4 > pkt.len
+    return Result[Usize, String].err("truncated HLAV-LOSSLESS warmup samples")
+  end
+
+  w: Usize = 0
+  while w < order.to_usize
+    out_samples[out_base + w] = binary.get_u32_le(pkt, cur_pos + w * 4).to_i32
+    w += 1
+  end
+  cur_pos += order.to_usize * 4
+
+  br = hlav_br_init(pkt.slice(cur_pos, pkt.len))
+  i = order.to_usize
+  while i < count.to_usize
+    r = br.get_rice_i32(rk)
+    if !br.ok
+      return Result[Usize, String].err("truncated HLAV-LOSSLESS residuals")
+    end
+    out_samples[out_base + i] = hlav_lpc_predict(order, out_samples, out_base, i) + r
+    i += 1
+  end
+
+  Result[Usize, String].ok(cur_pos + br.bytes_consumed())
+end
+
+# ----------------------------------------------------------------------------
+# Full File Encoder (Modes 0, 1, 2 + Seek Table + CRC32 + Loudness)
+# ----------------------------------------------------------------------------
+
+priv def make_zero_i32_array(n: Usize) -> Array[I32]
+  arr = Array[I32].new()
+  i: Usize = 0
+  while i < n
+    arr.push(0)
+    i += 1
+  end
+  arr
+end
+
+priv def make_zero_f64_array(n: Usize) -> Array[F64]
+  arr = Array[F64].new()
+  i: Usize = 0
+  while i < n
+    arr.push(0.0)
+    i += 1
+  end
+  arr
+end
+
+priv def make_zero_i16_array(n: Usize) -> Array[I16]
+  arr = Array[I16].new()
+  i: Usize = 0
+  while i < n
+    arr.push(0.to_i16)
+    i += 1
+  end
+  arr
+end
+
+def hlav_encode_s16(
+  samples: Slice[I16],
+  sample_rate: U32,
+  channels: U16,
+  opts: HlavEncodeOpts = hlav_default_opts(hlav_mode_mdct)
+) -> Result[Array[U8], String]
+  if channels == 0 or channels > hlav_max_channels
+    return Result[Array[U8], String].err("HLAV channels must be in 1..8")
+  end
+  if sample_rate < 8000 or sample_rate > 192000
+    return Result[Array[U8], String].err("HLAV sample rate must be in 8000..192000")
+  end
+  if opts.codec_mode >= 3 and opts.codec_mode <= 15
+    return Result[Array[U8], String].err("unsupported reserved HLAV codec mode")
+  end
+  if opts.codec_mode > hlav_mode_lossless
+    return Result[Array[U8], String].err("unknown HLAV codec mode")
+  end
+  ch = channels.to_usize
+  if (samples.len % ch) != 0
+    return Result[Array[U8], String].err("HLAV sample count must be a multiple of channels")
+  end
+  total_frames = (samples.len / ch).to_u64
+
+  out = Array[U8].new()
+  z: Usize = 0
+  while z < hlav_header_bytes
+    out.push(0)
+    z += 1
+  end
+
+  # Loudness peak & RMS
+  peak: I32 = 0
+  sum_sq: F64 = 0.0
+  si: Usize = 0
+  while si < samples.len
+    v = samples[si].to_i32
+    av = hlav_abs_i32(v)
+    if av > peak
+      peak = av
+    end
+    fv = v.to_f64
+    sum_sq += fv * fv
+    si += 1
+  end
+  if peak > 32768
+    peak = 32768
+  end
+  rms: I32 = 0
+  if samples.len > 0
+    rms = hlav_round_f64_i32(math.sqrt_f64(sum_sq / samples.len.to_f64))
+  end
+  if rms < 0
+    rms = 0
+  end
+  if rms > 32768
+    rms = 32768
+  end
+
+  use_ms = channels == 2 and opts.use_mid_side
+  qual = opts.quality
+  if qual < 1
+    qual = 6
+  end
+  if qual > 10
+    qual = 10
+  end
+
+  seek_entries = Array[HlavSeekEntry].new()
+  pkt_count: U32 = 0
+
+  if opts.codec_mode == hlav_mode_lms
+    lms_states: StaticArray[HlavLmsState, 8] = [
+      hlav_lms_state_init(), hlav_lms_state_init(), hlav_lms_state_init(), hlav_lms_state_init(),
+      hlav_lms_state_init(), hlav_lms_state_init(), hlav_lms_state_init(), hlav_lms_state_init()
+    ]
+    ch_buf = make_zero_i32_array(hlav_lms_packet_frames.to_usize * ch)
+
+    frame_off: U64 = 0
+    while frame_off < total_frames
+      rem = total_frames - frame_off
+      nfr = hlav_lms_packet_frames
+      if rem < nfr.to_u64
+        nfr = rem.to_u32
+      end
+
+      seek_entries.push(HlavSeekEntry { sample_offset: frame_off, byte_offset: out.len.to_u64 })
+
+      pkt_flags: U16 = 0
+      f: U32 = 0
+      if use_ms
+        pkt_flags = 1
+        while f < nfr
+          base = (frame_off + f.to_u64).to_usize * 2
+          l = samples[base].to_i32
+          r = samples[base + 1].to_i32
+          ch_buf[f.to_usize] = (l + r) >> 1
+          ch_buf[nfr.to_usize + f.to_usize] = (l - r) >> 1
+          f += 1
+        end
+      else
+        while f < nfr
+          base = (frame_off + f.to_u64).to_usize * ch
+          c: Usize = 0
+          while c < ch
+            ch_buf[c * nfr.to_usize + f.to_usize] = samples[base + c].to_i32
+            c += 1
+          end
+          f += 1
+        end
+      end
+
+      pkt_payload = Array[U8].new()
+      c: Usize = 0
+      while c < ch
+        lms_states[c] = hlav_lms_encode_channel(pkt_payload, lms_states[c], ch_buf.as_slice, c * nfr.to_usize, nfr, qual)
+        c += 1
+      end
+
+      hlav_push_u32_le(out, nfr)
+      hlav_push_u32_le(out, pkt_payload.len.to_u32)
+      hlav_push_u16_le(out, pkt_flags)
+      hlav_push_u16_le(out, 0)
+      bi: Usize = 0
+      while bi < pkt_payload.len
+        out.push(pkt_payload[bi])
+        bi += 1
+      end
+
+      pkt_count += 1
+      frame_off += nfr.to_u64
+    end
+
+  elsif opts.codec_mode == hlav_mode_lossless
+    ch_buf = make_zero_i32_array(hlav_lossless_packet_frames.to_usize * ch)
+
+    frame_off: U64 = 0
+    while frame_off < total_frames
+      rem = total_frames - frame_off
+      nfr = hlav_lossless_packet_frames
+      if rem < nfr.to_u64
+        nfr = rem.to_u32
+      end
+
+      seek_entries.push(HlavSeekEntry { sample_offset: frame_off, byte_offset: out.len.to_u64 })
+
+      pkt_flags: U16 = 0
+      f: U32 = 0
+      if use_ms
+        pkt_flags = 1
+        while f < nfr
+          base = (frame_off + f.to_u64).to_usize * 2
+          l = samples[base].to_i32
+          r = samples[base + 1].to_i32
+          ch_buf[f.to_usize] = (l + r) >> 1
+          ch_buf[nfr.to_usize + f.to_usize] = l - r
+          f += 1
+        end
+      else
+        while f < nfr
+          base = (frame_off + f.to_u64).to_usize * ch
+          c: Usize = 0
+          while c < ch
+            ch_buf[c * nfr.to_usize + f.to_usize] = samples[base + c].to_i32
+            c += 1
+          end
+          f += 1
+        end
+      end
+
+      pkt_payload = Array[U8].new()
+      c: Usize = 0
+      while c < ch
+        hlav_lossless_encode_channel(pkt_payload, ch_buf.as_slice, c * nfr.to_usize, nfr)
+        c += 1
+      end
+
+      hlav_push_u32_le(out, nfr)
+      hlav_push_u32_le(out, pkt_payload.len.to_u32)
+      hlav_push_u16_le(out, pkt_flags)
+      hlav_push_u16_le(out, 0)
+      bi: Usize = 0
+      while bi < pkt_payload.len
+        out.push(pkt_payload[bi])
+        bi += 1
+      end
+
+      pkt_count += 1
+      frame_off += nfr.to_u64
+    end
+
+  else
+    # Mode 1: HLAV-MDCT
+    tab = HlavMdctTables.new()
+    kbps = opts.target_kbps.to_u32
+    if kbps == 0
+      kbps = 96 + (qual.to_u32 * 16)
+    end
+    if kbps < 48
+      kbps = 48
+    end
+    if kbps > 512
+      kbps = 512
+    end
+
+    pkt_total_bits_f = (kbps.to_f64 * 1000.0 * hlav_mdct_hop.to_f64) / sample_rate.to_f64
+    pkt_total_bits = hlav_round_f64_i32(pkt_total_bits_f)
+    if pkt_total_bits < 160
+      pkt_total_bits = 160
+    end
+    payload_budget = pkt_total_bits - 96
+    if payload_budget < 120
+      payload_budget = 120
+    end
+
+    prev_f = make_zero_f64_array(ch * 256)
+    win_f = make_zero_f64_array(512)
+    spec_f = make_zero_f64_array(ch * 256)
+
+    n_blocks: U64 = (total_frames + hlav_mdct_hop.to_u64 - 1) / hlav_mdct_hop.to_u64
+    p: U64 = 0
+    while p <= n_blocks
+      emit_frames: U32 = 0
+      emit_start: U64 = 0
+      if p > 0
+        emit_start = (p - 1) * hlav_mdct_hop.to_u64
+        rem = total_frames - emit_start
+        emit_frames = hlav_mdct_hop
+        if rem < emit_frames.to_u64
+          emit_frames = rem.to_u32
+        end
+      end
+
+      seek_entries.push(HlavSeekEntry { sample_offset: emit_start, byte_offset: out.len.to_u64 })
+
+      c: Usize = 0
+      while c < ch
+        n: Usize = 0
+        while n < 256
+          win_f[n] = prev_f[c * 256 + n]
+          cur_v: F64 = 0.0
+          if p < n_blocks
+            fidx = p * hlav_mdct_hop.to_u64 + n.to_u64
+            if fidx < total_frames
+              cur_v = samples[fidx.to_usize * ch + c].to_f64
+            end
+          end
+          win_f[256 + n] = cur_v
+          prev_f[c * 256 + n] = cur_v
+          n += 1
+        end
+        hlav_mdct_forward_512(tab, win_f.as_slice, spec_f.as_slice, c * 256)
+        c += 1
+      end
+
+      pkt_flags: U16 = 0
+      if use_ms
+        pkt_flags = 1
+        k: Usize = 0
+        while k < 256
+          sl = spec_f[k]
+          sr = spec_f[256 + k]
+          spec_f[k] = (sl + sr) * hlav_inv_sqrt2
+          spec_f[256 + k] = (sl - sr) * hlav_inv_sqrt2
+          k += 1
+        end
+      end
+
+      pkt_payload = Array[U8].new()
+      bw = HlavBitWriter.new(pkt_payload)
+      if use_ms
+        mid_bits = ((payload_budget * 62) / 100).to_u32
+        side_bits = payload_budget.to_u32 - mid_bits
+        hlav_mdct_encode_channel_spec(tab, bw, spec_f.as_slice, 0, mid_bits, false)
+        hlav_mdct_encode_channel_spec(tab, bw, spec_f.as_slice, 256, side_bits, true)
+      else
+        ch_bits = (payload_budget / channels.to_i32).to_u32
+        c = 0
+        while c < ch
+          hlav_mdct_encode_channel_spec(tab, bw, spec_f.as_slice, c * 256, ch_bits, false)
+          c += 1
+        end
+      end
+      bw.flush()
+
+      hlav_push_u32_le(out, emit_frames)
+      hlav_push_u32_le(out, pkt_payload.len.to_u32)
+      hlav_push_u16_le(out, pkt_flags)
+      hlav_push_u16_le(out, 0)
+      bi: Usize = 0
+      while bi < pkt_payload.len
+        out.push(pkt_payload[bi])
+        bi += 1
+      end
+
+      pkt_count += 1
+      p += 1
+    end
+  end
+
+  seek_off = out.len.to_u64
+  crc = hlav_crc32(out.as_slice, hlav_header_bytes, out.len - hlav_header_bytes)
+
+  # Append seek table ("HSKT" + entries)
+  hlav_push_u32_le(out, hlav_seek_magic_u32)
+  ei: Usize = 0
+  while ei < seek_entries.len
+    hlav_push_u64_le(out, seek_entries[ei].sample_offset)
+    hlav_push_u64_le(out, seek_entries[ei].byte_offset)
+    ei += 1
+  end
+
+  flags: U16 = hlav_flag_seek_table
+  if opts.loop_enabled
+    flags = flags | hlav_flag_loop
+  end
+  if use_ms
+    flags = flags | hlav_flag_mid_side
+  end
+
+  hdr = HlavHeader {
+    version: hlav_version_1,
+    codec_mode: opts.codec_mode,
+    channels: channels,
+    flags: flags,
+    sample_rate: sample_rate,
+    total_frames: total_frames,
+    loop_start: opts.loop_start,
+    loop_end: opts.loop_end,
+    seek_table_offset: seek_off,
+    packet_count: pkt_count,
+    quality: qual,
+    target_kbps: opts.target_kbps,
+    peak_q15: peak.to_u16,
+    rms_q15: rms.to_u16,
+    payload_crc32: crc
+  }
+  hlav_write_header_into(out, hdr)
+  Result[Array[U8], String].ok(out)
+end
+
+def hlav_encode(
+  samples: Slice[F32],
+  sample_rate: U32,
+  channels: U16,
+  opts: HlavEncodeOpts = hlav_default_opts(hlav_mode_mdct)
+) -> Result[Array[U8], String]
+  s16 = sample.f32_to_s16_array(samples)
+  hlav_encode_s16(s16.as_slice, sample_rate, channels, opts)
+end
+
+# ----------------------------------------------------------------------------
+# Full File Decoder (Modes 0, 1, 2)
+# ----------------------------------------------------------------------------
+
+def hlav_decode_s16(data: Slice[U8], verify_crc: Bool = true) -> Result[HlavS16Data, String]
+  hdr = hlav_parse_header(data)?
+  if hlav_is_passthrough(hdr.codec_mode)
+    return Result[HlavS16Data, String].err("HLAV file is a sealed passthrough envelope, not native PCM")
+  end
+  if verify_crc and !hlav_verify_crc32(data, hdr)
+    return Result[HlavS16Data, String].err("HLAV CRC32 integrity mismatch")
+  end
+
+  pend = hlav_payload_end_offset(hdr, data.len)
+  ch = hdr.channels.to_usize
+  tot_samples_u64 = hdr.total_frames * ch.to_u64
+  if tot_samples_u64 > 0x3FFFFFFF.to_u64
+    return Result[HlavS16Data, String].err("HLAV decoded PCM size exceeds limit")
+  end
+  out = make_zero_i16_array(tot_samples_u64.to_usize)
+
+  pos = hlav_header_bytes
+  written_frames: U64 = 0
+
+  if hdr.codec_mode == hlav_mode_lms or hdr.codec_mode == hlav_mode_lossless
+    ch_buf = make_zero_i32_array(hlav_lms_packet_frames.to_usize * ch)
+    p: U32 = 0
+    while p < hdr.packet_count
+      if pos + hlav_pkt_header_bytes > pend
+        return Result[HlavS16Data, String].err("truncated HLAV packet header")
+      end
+      nfr = binary.get_u32_le(data, pos)
+      plen = binary.get_u32_le(data, pos + 4).to_usize
+      pflags = binary.get_u16_le(data, pos + 8)
+      pos += hlav_pkt_header_bytes
+      if pos + plen > pend or nfr > hlav_lms_packet_frames
+        return Result[HlavS16Data, String].err("truncated HLAV packet payload")
+      end
+      if (pflags & 0xFFFE) != 0
+        return Result[HlavS16Data, String].err("unsupported reserved HLAV packet flags")
+      end
+
+      pkt = data.slice(pos, pos + plen)
+      sub_pos: Usize = 0
+      c: Usize = 0
+      while c < ch
+        if hdr.codec_mode == hlav_mode_lms
+          sub_pos = hlav_lms_decode_channel(pkt, sub_pos, ch_buf.as_slice, c * nfr.to_usize, nfr)?
+        else
+          sub_pos = hlav_lossless_decode_channel(pkt, sub_pos, ch_buf.as_slice, c * nfr.to_usize, nfr)?
+        end
+        c += 1
+      end
+
+      is_ms = ch == 2 and (pflags & 1) != 0
+      f: U32 = 0
+      while f < nfr and written_frames < hdr.total_frames
+        dst_base = written_frames.to_usize * ch
+        if is_ms
+          if hdr.codec_mode == hlav_mode_lossless
+            mid = ch_buf[f.to_usize]
+            side = ch_buf[nfr.to_usize + f.to_usize]
+            l = mid + ((side + 1) >> 1)
+            r = l - side
+            out[dst_base] = hlav_clamp_i16(l)
+            out[dst_base + 1] = hlav_clamp_i16(r)
+          else
+            mid = ch_buf[f.to_usize]
+            side = ch_buf[nfr.to_usize + f.to_usize]
+            out[dst_base] = hlav_clamp_i16(mid + side)
+            out[dst_base + 1] = hlav_clamp_i16(mid - side)
+          end
+        else
+          c = 0
+          while c < ch
+            out[dst_base + c] = hlav_clamp_i16(ch_buf[c * nfr.to_usize + f.to_usize])
+            c += 1
+          end
+        end
+        written_frames += 1
+        f += 1
+      end
+
+      pos += plen
+      p += 1
+    end
+
+  else
+    # Mode 1: HLAV-MDCT
+    tab = HlavMdctTables.new()
+    ov_f = make_zero_f64_array(ch * 256)
+    spec_f = make_zero_f64_array(ch * 256)
+    y512 = make_zero_f64_array(512)
+
+    p: U32 = 0
+    while p < hdr.packet_count
+      if pos + hlav_pkt_header_bytes > pend
+        return Result[HlavS16Data, String].err("truncated HLAV-MDCT packet header")
+      end
+      nfr = binary.get_u32_le(data, pos)
+      plen = binary.get_u32_le(data, pos + 4).to_usize
+      pflags = binary.get_u16_le(data, pos + 8)
+      pos += hlav_pkt_header_bytes
+      if pos + plen > pend or nfr > hlav_mdct_hop
+        return Result[HlavS16Data, String].err("truncated HLAV-MDCT packet payload")
+      end
+      if (pflags & 0xFFFE) != 0
+        return Result[HlavS16Data, String].err("unsupported reserved HLAV packet flags")
+      end
+
+      is_ms = ch == 2 and (pflags & 1) != 0
+      br = hlav_br_init(data.slice(pos, pos + plen))
+      c: Usize = 0
+      while c < ch
+        if !hlav_mdct_decode_channel_spec(tab, &br, spec_f.as_slice, c * 256)
+          return Result[HlavS16Data, String].err("malformed HLAV-MDCT spectral payload")
+        end
+        c += 1
+      end
+
+      if is_ms
+        k: Usize = 0
+        while k < 256
+          sm = spec_f[k]
+          ss = spec_f[256 + k]
+          spec_f[k] = (sm + ss) * hlav_inv_sqrt2
+          spec_f[256 + k] = (sm - ss) * hlav_inv_sqrt2
+          k += 1
+        end
+      end
+
+      c = 0
+      while c < ch
+        hlav_mdct_inverse_512(tab, spec_f.as_slice, c * 256, y512.as_slice)
+        f: U32 = 0
+        while f < nfr
+          if written_frames + f.to_u64 < hdr.total_frames
+            val = ov_f[c * 256 + f.to_usize] + y512[f.to_usize]
+            out[(written_frames + f.to_u64).to_usize * ch + c] = hlav_clamp_f64_i16(val)
+          end
+          f += 1
+        end
+        n: Usize = 0
+        while n < 256
+          ov_f[c * 256 + n] = y512[256 + n]
+          n += 1
+        end
+        c += 1
+      end
+      written_frames += nfr.to_u64
+
+      pos += plen
+      p += 1
+    end
+  end
+
+  Result[HlavS16Data, String].ok(HlavS16Data.new(hdr.sample_rate, hdr.channels, hdr.codec_mode, hdr, out))
+end
+
+def hlav_decode(data: Slice[U8], verify_crc: Bool = true) -> Result[HlavData, String]
+  s16 = hlav_decode_s16(data, verify_crc)?
+  f32_samples = sample.s16_to_f32_array(s16.samples.as_slice)
+  Result[HlavData, String].ok(HlavData.new(s16.sample_rate, s16.channels, s16.codec_mode, s16.header, f32_samples))
+end
+
+# ----------------------------------------------------------------------------
+# Streaming Decoder with O(log N) Seek Table & Sample-Accurate Looping
+# ----------------------------------------------------------------------------
+
+class HlavStream
+  data: Array[U8]
+  header: HlavHeader
+  seek_entries: Array[HlavSeekEntry]
+  cur_packet: U32
+  cur_frame: U64
+  pkt_pcm: Array[I16]
+  pkt_frames: U32
+  pkt_cursor: U32
+  ch_buf: Array[I32]
+  mdct_ov: Array[F64]
+  mdct_spec: Array[F64]
+  mdct_y512: Array[F64]
+  mdct_tab: HlavMdctTables
+  looping: Bool
+
+  def initialize(@data: Array[U8], @header: HlavHeader, @seek_entries: Array[HlavSeekEntry])
+    ch = @header.channels.to_usize
+    @cur_packet = 0
+    @cur_frame = 0
+    @pkt_pcm = make_zero_i16_array(hlav_lms_packet_frames.to_usize * ch)
+    @pkt_frames = 0
+    @pkt_cursor = 0
+    @ch_buf = make_zero_i32_array(hlav_lms_packet_frames.to_usize * ch)
+    @mdct_ov = make_zero_f64_array(ch * 256)
+    @mdct_spec = make_zero_f64_array(ch * 256)
+    @mdct_y512 = make_zero_f64_array(512)
+    @mdct_tab = HlavMdctTables.new()
+    @looping = (@header.flags & hlav_flag_loop) != 0
+  end
+
+  def sample_rate() -> U32
+    @header.sample_rate
+  end
+
+  def channels() -> U16
+    @header.channels
+  end
+
+  def codec_mode() -> U16
+    @header.codec_mode
+  end
+
+  def total_frames() -> U64
+    @header.total_frames
+  end
+
+  def position_frames() -> U64
+    @cur_frame
+  end
+
+  def set_looping(enabled: Bool) -> Void
+    @looping = enabled
+  end
+
+  def decode_packet(pkt_idx: U32) -> Result[Bool, String]
+    if pkt_idx.to_usize >= @seek_entries.len
+      return Result[Bool, String].err("packet index out of bounds")
+    end
+    dslice = @data.as_slice
+    pend = hlav_payload_end_offset(@header, dslice.len)
+    pos = @seek_entries[pkt_idx.to_usize].byte_offset.to_usize
+    if pos + hlav_pkt_header_bytes > pend
+      return Result[Bool, String].err("truncated HLAV stream packet header")
+    end
+    nfr = binary.get_u32_le(dslice, pos)
+    plen = binary.get_u32_le(dslice, pos + 4).to_usize
+    pflags = binary.get_u16_le(dslice, pos + 8)
+    pos += hlav_pkt_header_bytes
+    if pos + plen > pend or nfr > hlav_lms_packet_frames
+      return Result[Bool, String].err("truncated HLAV stream packet payload")
+    end
+    if (pflags & 0xFFFE) != 0
+      return Result[Bool, String].err("unsupported reserved HLAV packet flags")
+    end
+
+    ch = @header.channels.to_usize
+    is_ms = ch == 2 and (pflags & 1) != 0
+    mode = @header.codec_mode
+
+    if mode == hlav_mode_lms or mode == hlav_mode_lossless
+      pkt = dslice.slice(pos, pos + plen)
+      sub_pos: Usize = 0
+      c: Usize = 0
+      while c < ch
+        if mode == hlav_mode_lossless
+          sub_pos = hlav_lossless_decode_channel(pkt, sub_pos, @ch_buf.as_slice, c * nfr.to_usize, nfr)?
+        else
+          sub_pos = hlav_lms_decode_channel(pkt, sub_pos, @ch_buf.as_slice, c * nfr.to_usize, nfr)?
+        end
+        c += 1
+      end
+      f: U32 = 0
+      while f < nfr
+        base = f.to_usize * ch
+        if is_ms
+          if mode == hlav_mode_lossless
+            mid = @ch_buf[f.to_usize]
+            side = @ch_buf[nfr.to_usize + f.to_usize]
+            l = mid + ((side + 1) >> 1)
+            r = l - side
+            @pkt_pcm[base] = hlav_clamp_i16(l)
+            @pkt_pcm[base + 1] = hlav_clamp_i16(r)
+          else
+            mid = @ch_buf[f.to_usize]
+            side = @ch_buf[nfr.to_usize + f.to_usize]
+            @pkt_pcm[base] = hlav_clamp_i16(mid + side)
+            @pkt_pcm[base + 1] = hlav_clamp_i16(mid - side)
+          end
+        else
+          c = 0
+          while c < ch
+            @pkt_pcm[base + c] = hlav_clamp_i16(@ch_buf[c * nfr.to_usize + f.to_usize])
+            c += 1
+          end
+        end
+        f += 1
+      end
+      @pkt_frames = nfr
+      @pkt_cursor = 0
+      return Result[Bool, String].ok(true)
+    end
+
+    # Mode 1: HLAV-MDCT
+    if nfr > hlav_mdct_hop
+      return Result[Bool, String].err("invalid HLAV-MDCT packet frame count")
+    end
+    br = hlav_br_init(dslice.slice(pos, pos + plen))
+    c: Usize = 0
+    while c < ch
+      if !hlav_mdct_decode_channel_spec(@mdct_tab, &br, @mdct_spec.as_slice, c * 256)
+        return Result[Bool, String].err("malformed HLAV-MDCT stream spectral payload")
+      end
+      c += 1
+    end
+    if is_ms
+      k: Usize = 0
+      while k < 256
+        sm = @mdct_spec[k]
+        ss = @mdct_spec[256 + k]
+        @mdct_spec[k] = (sm + ss) * hlav_inv_sqrt2
+        @mdct_spec[256 + k] = (sm - ss) * hlav_inv_sqrt2
+        k += 1
+      end
+    end
+    c = 0
+    while c < ch
+      hlav_mdct_inverse_512(@mdct_tab, @mdct_spec.as_slice, c * 256, @mdct_y512.as_slice)
+      f: U32 = 0
+      while f < nfr
+        val = @mdct_ov[c * 256 + f.to_usize] + @mdct_y512[f.to_usize]
+        @pkt_pcm[f.to_usize * ch + c] = hlav_clamp_f64_i16(val)
+        f += 1
+      end
+      n: Usize = 0
+      while n < 256
+        @mdct_ov[c * 256 + n] = @mdct_y512[256 + n]
+        n += 1
+      end
+      c += 1
+    end
+    @pkt_frames = nfr
+    @pkt_cursor = 0
+    Result[Bool, String].ok(true)
+  end
+
+  def seek(target_frame: U64) -> Result[Bool, String]
+    tf = target_frame
+    if tf > @header.total_frames
+      tf = @header.total_frames
+    end
+    @pkt_frames = 0
+    @pkt_cursor = 0
+    @cur_frame = tf
+    if @seek_entries.len == 0 or tf >= @header.total_frames
+      @cur_packet = @seek_entries.len.to_u32
+      return Result[Bool, String].ok(true)
+    end
+
+    lo: U32 = 0
+    hi: U32 = (@seek_entries.len - 1).to_u32
+    while lo < hi
+      mid = lo + ((hi - lo + 1) >> 1)
+      if @seek_entries[mid.to_usize].sample_offset <= tf
+        lo = mid
+      else
+        hi = mid - 1
+      end
+    end
+
+    # Reset MDCT overlap and prime from lo - 1 if in MDCT mode
+    oi: Usize = 0
+    while oi < @mdct_ov.len
+      @mdct_ov[oi] = 0.0
+      oi += 1
+    end
+    if @header.codec_mode == hlav_mode_mdct and lo > 0
+      _ = self.decode_packet(lo - 1)?
+    end
+
+    _ = self.decode_packet(lo)?
+    @cur_packet = lo + 1
+    pkt_start = @seek_entries[lo.to_usize].sample_offset
+    skip = (tf - pkt_start).to_u32
+    if skip > @pkt_frames
+      skip = @pkt_frames
+    end
+    @pkt_cursor = skip
+    Result[Bool, String].ok(true)
+  end
+
+  def read_s16(dst: Slice[I16]) -> Result[Usize, String]
+    ch = @header.channels.to_usize
+    if ch == 0 or (dst.len % ch) != 0
+      return Result[Usize, String].err("HLAV stream destination length must be a multiple of channels")
+    end
+    max_frames = (dst.len / ch).to_u32
+    if max_frames == 0
+      return Result[Usize, String].ok(0)
+    end
+
+    loop_end = @header.loop_end
+    if loop_end == 0 or loop_end > @header.total_frames
+      loop_end = @header.total_frames
+    end
+    loop_start = @header.loop_start
+    if loop_start >= loop_end
+      loop_start = 0
+    end
+
+    written: U32 = 0
+    while written < max_frames
+      if @looping and @cur_frame >= loop_end
+        _ = self.seek(loop_start)?
+      elsif @cur_frame >= @header.total_frames
+        break
+      end
+
+      if @pkt_cursor >= @pkt_frames
+        got = false
+        while @cur_packet.to_usize < @seek_entries.len
+          _ = self.decode_packet(@cur_packet)?
+          @cur_packet += 1
+          if @pkt_frames > 0
+            got = true
+            break
+          end
+        end
+        if !got
+          if @looping and loop_end > loop_start
+            _ = self.seek(loop_start)?
+            next
+          end
+          break
+        end
+      end
+
+      avail = @pkt_frames - @pkt_cursor
+      need = max_frames - written
+      take = avail
+      if need < take
+        take = need
+      end
+      limit_frame = @header.total_frames
+      if @looping
+        limit_frame = loop_end
+      end
+      rem_stream = (limit_frame - @cur_frame).to_u32
+      if rem_stream < take
+        take = rem_stream
+      end
+      if take == 0
+        break
+      end
+
+      fi: U32 = 0
+      while fi < take
+        src_base = (@pkt_cursor + fi).to_usize * ch
+        dst_base = (written + fi).to_usize * ch
+        ci: Usize = 0
+        while ci < ch
+          dst[dst_base + ci] = @pkt_pcm[src_base + ci]
+          ci += 1
+        end
+        fi += 1
+      end
+      @pkt_cursor += take
+      @cur_frame += take.to_u64
+      written += take
+    end
+
+    Result[Usize, String].ok(written.to_usize)
+  end
+
+  def read_f32(dst: Slice[F32]) -> Result[Usize, String]
+    ch = @header.channels.to_usize
+    if ch == 0 or (dst.len % ch) != 0
+      return Result[Usize, String].err("HLAV stream destination length must be a multiple of channels")
+    end
+    tmp = make_zero_i16_array(dst.len)
+    got_frames = self.read_s16(tmp.as_slice)?
+    n = got_frames * ch
+    i: Usize = 0
+    while i < n
+      dst[i] = sample.s16_to_f32(tmp[i])
+      i += 1
+    end
+    Result[Usize, String].ok(got_frames)
+  end
+end
+
+def hlav_stream_open(data: Slice[U8]) -> Result[HlavStream, String]
+  hdr = hlav_verify(data)?
+  if hlav_is_passthrough(hdr.codec_mode)
+    return Result[HlavStream, String].err("HLAV file is a sealed passthrough envelope, not native PCM")
+  end
+  entries = hlav_parse_seek_table(data, hdr)?
+  copy = Array[U8].new()
+  i: Usize = 0
+  while i < data.len
+    copy.push(data[i])
+    i += 1
+  end
+  Result[HlavStream, String].ok(HlavStream.new(copy, hdr, entries))
+end

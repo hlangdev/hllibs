@@ -1,0 +1,538 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic unit and integration tests for native HLAV (.hlav) support in
+# hl_audio: Mode 0 (LMS), Mode 1 (MDCT), Mode 2 (Lossless), CRC32 corruption
+# rejection, reserved mode 3 rejection, HlavStream chunked/seek/loop parity,
+# and format auto-detection via decode_audio_bytes / load_audio_file.
+
+import "std/fs" as fs
+import "std/math" as math
+import "std/process" as proc
+import "std/result" as result
+import "std/test" as t
+import "lib" as audio
+
+def clamp_f64_s16(v: F64) -> I16
+  if v <= -32768.0
+    return (-32768).to_i16
+  end
+  if v >= 32767.0
+    return 32767.to_i16
+  end
+  v.round().to_i16
+end
+
+def make_test_stereo_s16(n_frames: Usize, sample_rate: U32) -> Array[I16]
+  out = Array[I16].new()
+  f: Usize = 0
+  while f < n_frames
+    tm = f.to_f64 / sample_rate.to_f64
+    env: F64 = 1.0
+    if f > n_frames * 3 / 4 and f < n_frames * 7 / 8
+      env = 0.0
+    end
+    lv = (math.sin_f64(math.tau * 440.0 * tm) * 11000.0 + math.sin_f64(math.tau * 660.0 * tm) * 5000.0 + math.sin_f64(math.tau * 1320.0 * tm) * 2400.0) * env
+    rv = (math.sin_f64(math.tau * 440.0 * tm + 0.35) * 10500.0 + math.sin_f64(math.tau * 554.37 * tm) * 5200.0 + math.sin_f64(math.tau * 880.0 * tm) * 2100.0) * env
+    out.push(clamp_f64_s16(lv))
+    out.push(clamp_f64_s16(rv))
+    f += 1
+  end
+  out
+end
+
+def make_test_mono_s16(n_frames: Usize, sample_rate: U32) -> Array[I16]
+  out = Array[I16].new()
+  f: Usize = 0
+  while f < n_frames
+    tm = f.to_f64 / sample_rate.to_f64
+    v = math.sin_f64(math.tau * 330.0 * tm) * 16000.0 + math.sin_f64(math.tau * 990.0 * tm) * 4500.0
+    out.push(clamp_f64_s16(v))
+    f += 1
+  end
+  out
+end
+
+def calc_snr_db_s16(orig: Slice[I16], dec: Slice[I16]) -> F64
+  if orig.len == 0 or orig.len != dec.len
+    return 0.0
+  end
+  sig: F64 = 0.0
+  err: F64 = 0.0
+  i: Usize = 0
+  while i < orig.len
+    o = orig[i].to_f64
+    d = dec[i].to_f64
+    diff = o - d
+    sig += o * o
+    err += diff * diff
+    i += 1
+  end
+  if err < 0.000000001
+    return 120.0
+  end
+  if sig < 0.000000001
+    return 0.0
+  end
+  10.0 * (math.ln_f64(sig / err) / math.ln10)
+end
+
+def test_hlav_lossless_bit_exact_stereo_and_mono() -> Void
+  n_frames: Usize = 9876
+  pcm = make_test_stereo_s16(n_frames, 44100)
+  opts = audio.hlav_default_opts(audio.hlav_mode_lossless)
+
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, opts)
+  when .err(e)
+    t.fail("hlav_encode_s16 lossless stereo err: #{e}")
+  when .ok(encoded)
+    t.assert(encoded.len < n_frames * 4, "HLAV-LOSSLESS shrinks raw stereo PCM16")
+    match audio.hlav_verify(encoded.as_slice)
+    when .err(e)
+      t.fail("hlav_verify lossless err: #{e}")
+    when .ok(hdr)
+      t.assert_eq_i64(hdr.codec_mode.to_i64, audio.hlav_mode_lossless.to_i64, "lossless codec_mode == 2")
+      t.assert_eq_i64(hdr.sample_rate.to_i64, 44100, "lossless sample_rate == 44100")
+      t.assert_eq_i64(hdr.channels.to_i64, 2, "lossless channels == 2")
+      t.assert_eq_u64(hdr.total_frames, n_frames.to_u64, "lossless total_frames exact")
+      t.assert(hdr.seek_table_offset > 64, "lossless has HSKT seek table")
+      t.assert(hdr.peak_q15 > 0 and hdr.rms_q15 > 0, "lossless loudness metadata populated")
+      match audio.hlav_parse_seek_table(encoded.as_slice, hdr)
+      when .ok(entries)
+        t.assert_eq_u64(entries.len.to_u64, hdr.packet_count.to_u64, "seek table entry count matches packet_count")
+      when .err(e)
+        t.fail("hlav_parse_seek_table err: #{e}")
+      end
+    end
+
+    match audio.hlav_decode_s16(encoded.as_slice, true)
+    when .err(e)
+      t.fail("hlav_decode_s16 lossless err: #{e}")
+    when .ok(dec)
+      t.assert_eq_u64(dec.frame_count().to_u64, n_frames.to_u64, "decoded frame count exact")
+      mismatches: Usize = 0
+      i: Usize = 0
+      while i < pcm.len
+        if dec.samples[i] != pcm[i]
+          mismatches += 1
+        end
+        i += 1
+      end
+      t.assert_eq_u64(mismatches.to_u64, 0, "HLAV-LOSSLESS stereo is 100% bit-exact")
+    end
+  end
+
+  # Mono lossless check
+  mono = make_test_mono_s16(4500, 48000)
+  match audio.hlav_encode_s16(mono.as_slice, 48000, 1, opts)
+  when .err(e)
+    t.fail("hlav_encode_s16 lossless mono err: #{e}")
+  when .ok(enc_m)
+    match audio.hlav_decode_s16(enc_m.as_slice, true)
+    when .err(e)
+      t.fail("hlav_decode_s16 lossless mono err: #{e}")
+    when .ok(dec_m)
+      mismatches: Usize = 0
+      i: Usize = 0
+      while i < mono.len
+        if dec_m.samples[i] != mono[i]
+          mismatches += 1
+        end
+        i += 1
+      end
+      t.assert_eq_u64(mismatches.to_u64, 0, "HLAV-LOSSLESS mono is 100% bit-exact")
+    end
+  end
+end
+
+def test_hlav_lms_and_mdct_quality_and_compression() -> Void
+  n_frames: Usize = 16384
+  pcm = make_test_stereo_s16(n_frames, 44100)
+  raw_bytes = n_frames * 4
+
+  # Mode 0: HLAV-LMS
+  opts_lms = audio.hlav_default_opts(audio.hlav_mode_lms)
+  opts_lms.quality = 7
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, opts_lms)
+  when .err(e)
+    t.fail("HLAV-LMS encode err: #{e}")
+  when .ok(buf_lms)
+    t.assert(buf_lms.len * 3 < raw_bytes, "HLAV-LMS achieves > 3x compression")
+    match audio.hlav_decode_s16(buf_lms.as_slice, true)
+    when .err(e)
+      t.fail("HLAV-LMS decode err: #{e}")
+    when .ok(dec_lms)
+      t.assert_eq_u64(dec_lms.frame_count().to_u64, n_frames.to_u64, "HLAV-LMS frame count exact")
+      snr_lms = calc_snr_db_s16(pcm.as_slice, dec_lms.samples.as_slice)
+      t.assert(snr_lms > 30.0, "HLAV-LMS SNR > 30 dB")
+    end
+  end
+
+  # Mode 1: HLAV-MDCT at 160 kbps (via both s16 and F32 encode_hlav / decode_hlav)
+  opts_mdct = audio.hlav_default_opts(audio.hlav_mode_mdct)
+  opts_mdct.target_kbps = 160
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, opts_mdct)
+  when .err(e)
+    t.fail("HLAV-MDCT encode err: #{e}")
+  when .ok(buf_mdct)
+    t.assert(buf_mdct.len * 6 < raw_bytes, "HLAV-MDCT 160kbps achieves > 6x compression")
+    match audio.hlav_decode_s16(buf_mdct.as_slice, true)
+    when .err(e)
+      t.fail("HLAV-MDCT decode err: #{e}")
+    when .ok(dec_mdct)
+      t.assert_eq_u64(dec_mdct.frame_count().to_u64, n_frames.to_u64, "HLAV-MDCT frame count exact")
+      snr_mdct = calc_snr_db_s16(pcm.as_slice, dec_mdct.samples.as_slice)
+      t.assert(snr_mdct > 24.0, "HLAV-MDCT 160kbps SNR > 24 dB")
+    end
+  end
+
+  # F32 convenience API encode_hlav / decode_hlav + clip_from_hlav
+  f32_in = audio.s16_to_f32_array(pcm.as_slice)
+  match audio.encode_hlav(f32_in.as_slice, 44100, 2, opts_mdct)
+  when .err(e)
+    t.fail("encode_hlav err: #{e}")
+  when .ok(bytes_f32)
+    match audio.decode_hlav(bytes_f32.as_slice)
+    when .err(e)
+      t.fail("decode_hlav err: #{e}")
+    when .ok(hd)
+      t.assert_eq_u64(hd.frame_count().to_u64, n_frames.to_u64, "decode_hlav frame count exact")
+      clip = audio.clip_from_hlav(hd)
+      t.assert_eq_u64(clip.frame_count().to_u64, n_frames.to_u64, "clip_from_hlav frame count exact")
+      dec_s16 = audio.f32_to_s16_array(hd.samples.as_slice)
+      t.assert(calc_snr_db_s16(pcm.as_slice, dec_s16.as_slice) > 24.0, "F32 encode_hlav/decode_hlav SNR > 24 dB")
+    end
+  end
+end
+
+def verify_stream_chunked_parity(encoded: Slice[U8], mode_label: String) -> Void
+  match audio.hlav_decode_s16(encoded, true)
+  when .err(e)
+    t.fail("full decode failed for #{mode_label}: #{e}")
+  when .ok(full)
+    match audio.hlav_stream_open(encoded)
+    when .err(e)
+      t.fail("stream_open failed for #{mode_label}: #{e}")
+    when .ok(st)
+      ch = st.channels().to_usize
+      chunk_frames: Usize = 137 # prime chunk size to exercise packet boundaries
+      chunk = Array[I16].new()
+      ci: Usize = 0
+      while ci < chunk_frames * ch
+        chunk.push(0.to_i16)
+        ci += 1
+      end
+
+      collected = Array[I16].new()
+      while true
+        match st.read_s16(chunk.as_slice)
+        when .err(e)
+          t.fail("stream read_s16 failed for #{mode_label}: #{e}")
+          return
+        when .ok(got)
+          if got == 0
+            break
+          end
+          k: Usize = 0
+          while k < got * ch
+            collected.push(chunk[k])
+            k += 1
+          end
+        end
+      end
+
+      t.assert_eq_u64(collected.len.to_u64, full.samples.len.to_u64, "#{mode_label} stream total sample count matches full decode")
+      mismatches: Usize = 0
+      i: Usize = 0
+      while i < collected.len and i < full.samples.len
+        if collected[i] != full.samples[i]
+          mismatches += 1
+        end
+        i += 1
+      end
+      t.assert_eq_u64(mismatches.to_u64, 0, "#{mode_label} chunked stream decode is sample-exact with full decode")
+
+      # Test seek to mid-stream + read_f32 parity
+      seek_pos: U64 = 1500
+      match st.seek(seek_pos)
+      when .err(e)
+        t.fail("stream seek failed for #{mode_label}: #{e}")
+      when .ok(_)
+        fbuf = Array[F32].new()
+        fi: Usize = 0
+        while fi < 200 * ch
+          fbuf.push(0.0.to_f32)
+          fi += 1
+        end
+        match st.read_f32(fbuf.as_slice)
+        when .err(e)
+          t.fail("stream read_f32 after seek failed for #{mode_label}: #{e}")
+        when .ok(fgot)
+          t.assert_eq_u64(fgot.to_u64, 200, "#{mode_label} read_f32 after seek returns 200 frames")
+          s16_got = audio.f32_to_s16_array(fbuf.as_slice)
+          seek_mismatch: Usize = 0
+          k: Usize = 0
+          while k < 200 * ch
+            if s16_got[k] != full.samples[seek_pos.to_usize * ch + k]
+              seek_mismatch += 1
+            end
+            k += 1
+          end
+          t.assert_eq_u64(seek_mismatch.to_u64, 0, "#{mode_label} seek + read_f32 matches exact full-decode samples")
+        end
+      end
+    end
+  end
+end
+
+def test_hlav_streaming_parity_and_looping() -> Void
+  n_frames: Usize = 6000
+  pcm = make_test_stereo_s16(n_frames, 44100)
+
+  # Chunked streaming & seek parity across all 3 modes (LMS, MDCT, Lossless)
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, audio.hlav_default_opts(audio.hlav_mode_lms))
+  when .ok(b0)
+    verify_stream_chunked_parity(b0.as_slice, "HLAV-LMS")
+  when .err(e)
+    t.fail("LMS encode err: #{e}")
+  end
+
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, audio.hlav_default_opts(audio.hlav_mode_mdct))
+  when .ok(b1)
+    verify_stream_chunked_parity(b1.as_slice, "HLAV-MDCT")
+  when .err(e)
+    t.fail("MDCT encode err: #{e}")
+  end
+
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, audio.hlav_default_opts(audio.hlav_mode_lossless))
+  when .ok(b2)
+    verify_stream_chunked_parity(b2.as_slice, "HLAV-LOSSLESS")
+  when .err(e)
+    t.fail("LOSSLESS encode err: #{e}")
+  end
+
+  # Sample-accurate gapless looping test
+  lopts = audio.hlav_default_opts(audio.hlav_mode_lossless)
+  lopts.loop_enabled = true
+  lopts.loop_start = 1000
+  lopts.loop_end = 3000
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, lopts)
+  when .err(e)
+    t.fail("loop encode err: #{e}")
+  when .ok(lbuf)
+    match audio.hlav_stream_open(lbuf.as_slice)
+    when .err(e)
+      t.fail("loop stream_open err: #{e}")
+    when .ok(st)
+      t.assert(st.looping, "stream inherits loop flag from header")
+      match st.seek(2900)
+      when .err(e)
+        t.fail("loop seek err: #{e}")
+      when .ok(_)
+        out = Array[I16].new()
+        oi: Usize = 0
+        while oi < 250 * 2
+          out.push(0.to_i16)
+          oi += 1
+        end
+        match st.read_s16(out.as_slice)
+        when .err(e)
+          t.fail("loop read_s16 err: #{e}")
+        when .ok(got)
+          t.assert_eq_u64(got.to_u64, 250, "loop read returns full 250 frames across wrap")
+          pre_ok = true
+          i: Usize = 0
+          while i < 100
+            if out[i * 2] != pcm[(2900 + i) * 2] or out[i * 2 + 1] != pcm[(2900 + i) * 2 + 1]
+              pre_ok = false
+            end
+            i += 1
+          end
+          t.assert(pre_ok, "pre-wrap samples match frames 2900..2999")
+          post_ok = true
+          i = 0
+          while i < 150
+            if out[(100 + i) * 2] != pcm[(1000 + i) * 2] or out[(100 + i) * 2 + 1] != pcm[(1000 + i) * 2 + 1]
+              post_ok = false
+            end
+            i += 1
+          end
+          t.assert(post_ok, "post-wrap samples match frames 1000..1149")
+        end
+      end
+    end
+  end
+end
+
+def test_hlav_crc_corruption_and_error_rejection() -> Void
+  pcm = make_test_stereo_s16(2048, 44100)
+
+  # Reserved Mode 3 rejected on encode
+  bad_opts = audio.hlav_default_opts(3)
+  t.assert(result.is_err(audio.hlav_encode_s16(pcm.as_slice, 44100, 2, bad_opts)), "encode rejects reserved mode 3")
+
+  # Invalid channel count / sample rate rejected
+  t.assert(result.is_err(audio.hlav_encode_s16(pcm.as_slice, 44100, 0)), "encode rejects 0 channels")
+  t.assert(result.is_err(audio.hlav_encode_s16(pcm.as_slice, 44100, 9)), "encode rejects >8 channels")
+  t.assert(result.is_err(audio.hlav_encode_s16(pcm.as_slice, 4000, 2)), "encode rejects <8000 Hz sample rate")
+
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, audio.hlav_default_opts(audio.hlav_mode_lms))
+  when .err(e)
+    t.fail("encode LMS err: #{e}")
+  when .ok(valid)
+    # 1. Corrupt 1 payload byte -> CRC32 must reject
+    corrupt = Array[U8].new()
+    i: Usize = 0
+    while i < valid.len
+      corrupt.push(valid[i])
+      i += 1
+    end
+    corrupt[80] = corrupt[80] ^ 0x55
+    t.assert(result.is_err(audio.hlav_verify(corrupt.as_slice)), "hlav_verify rejects CRC corruption")
+    t.assert(result.is_err(audio.hlav_decode(corrupt.as_slice, true)), "hlav_decode rejects CRC corruption")
+    t.assert(result.is_err(audio.hlav_stream_open(corrupt.as_slice)), "hlav_stream_open rejects CRC corruption")
+
+    # 2. Header with reserved mode 3 -> rejected everywhere
+    mode3 = Array[U8].new()
+    i = 0
+    while i < valid.len
+      mode3.push(valid[i])
+      i += 1
+    end
+    mode3[6] = 3
+    mode3[7] = 0
+    t.assert(result.is_err(audio.hlav_parse_header(mode3.as_slice)), "hlav_parse_header rejects reserved mode 3")
+    t.assert(result.is_err(audio.hlav_decode_s16(mode3.as_slice, false)), "hlav_decode_s16 rejects reserved mode 3")
+    t.assert(result.is_err(audio.hlav_stream_open(mode3.as_slice)), "hlav_stream_open rejects reserved mode 3")
+
+    # 3. Reserved packet_flags bit set -> rejected
+    bad_pflag = Array[U8].new()
+    i = 0
+    while i < valid.len
+      bad_pflag.push(valid[i])
+      i += 1
+    end
+    bad_pflag[64 + 8] = bad_pflag[64 + 8] | 2
+    t.assert(result.is_err(audio.hlav_decode_s16(bad_pflag.as_slice, false)), "hlav_decode_s16 rejects reserved packet_flags")
+
+    # 4. Passthrough codec ID (16) accepted by header parser, rejected by PCM decoder
+    pass_buf = Array[U8].new()
+    i = 0
+    while i < valid.len
+      pass_buf.push(valid[i])
+      i += 1
+    end
+    pass_buf[6] = 16
+    pass_buf[7] = 0
+    t.assert(result.is_ok(audio.hlav_parse_header(pass_buf.as_slice)), "hlav_parse_header accepts passthrough mode 16")
+    t.assert(result.is_err(audio.hlav_decode_s16(pass_buf.as_slice, false)), "hlav_decode_s16 rejects passthrough container")
+
+    # 5. Truncated / bad magic rejected
+    t.assert(result.is_err(audio.hlav_parse_header(valid.as_slice.slice(0, 32))), "rejects truncated header")
+    bad_magic = Array[U8].new()
+    i = 0
+    while i < valid.len
+      bad_magic.push(valid[i])
+      i += 1
+    end
+    bad_magic[0] = 'X'
+    t.assert(result.is_err(audio.hlav_parse_header(bad_magic.as_slice)), "rejects bad magic")
+  end
+end
+
+def test_load_audio_file_autodetect_hlav_wav_flac_qoa() -> Void
+  n_frames: Usize = 1024
+  pcm_s16 = make_test_stereo_s16(n_frames, 44100)
+  pcm_f32 = audio.s16_to_f32_array(pcm_s16.as_slice)
+  pcm_i32 = Array[I32].new()
+  i: Usize = 0
+  while i < pcm_s16.len
+    pcm_i32.push(pcm_s16[i].to_i32)
+    i += 1
+  end
+
+  pid = proc.pid()
+  p_hlav = "#{fs.temp_dir()}/hl_audio_test_#{pid}.hlav"
+  p_wav = "#{fs.temp_dir()}/hl_audio_test_#{pid}.wav"
+  p_qoa = "#{fs.temp_dir()}/hl_audio_test_#{pid}.qoa"
+  p_flac = "#{fs.temp_dir()}/hl_audio_test_#{pid}.flac"
+
+  # 1. HLAV auto-detect via load_audio_file
+  match audio.encode_hlav(pcm_f32.as_slice, 44100, 2, audio.hlav_default_opts(audio.hlav_mode_lossless))
+  when .err(e)
+    t.fail("encode_hlav err: #{e}")
+  when .ok(hb)
+    _ = fs.write_bytes(p_hlav, hb.as_slice)
+    match audio.load_audio_file(p_hlav)
+    when .err(e)
+      t.fail("load_audio_file(.hlav) err: #{e}")
+    when .ok(clip)
+      t.assert_eq_i64(clip.sample_rate.to_i64, 44100, "load_audio_file HLAV sample_rate")
+      t.assert_eq_i64(clip.channels.to_i64, 2, "load_audio_file HLAV channels")
+      t.assert_eq_u64(clip.frame_count().to_u64, n_frames.to_u64, "load_audio_file HLAV frame_count")
+      # Verify playback through AudioMixer
+      mx = audio.AudioMixer.new(44100, 2)
+      v = mx.add_clip(clip, 1.0.to_f32, 0.0.to_f32, false)
+      v.play()
+      mix_out = Array[F32].new()
+      mi: Usize = 0
+      while mi < 128
+        mix_out.push(0.0.to_f32)
+        mi += 1
+      end
+      got = mx.mix_interleaved_f32(mix_out.as_slice)
+      t.assert_eq_u64(got.to_u64, 64, "AudioMixer renders HLAV AudioClip")
+    end
+  end
+
+  # 2. WAV auto-detect via load_audio_file
+  match audio.wav_encode_pcm16(pcm_f32.as_slice, 44100, 2)
+  when .err(e)
+    t.fail("wav_encode_pcm16 err: #{e}")
+  when .ok(wb)
+    _ = fs.write_bytes(p_wav, wb.as_slice)
+    match audio.load_audio_file(p_wav)
+    when .err(e)
+      t.fail("load_audio_file(.wav) err: #{e}")
+    when .ok(clip)
+      t.assert_eq_u64(clip.frame_count().to_u64, n_frames.to_u64, "load_audio_file WAV frame_count")
+    end
+  end
+
+  # 3. QOA auto-detect via load_audio_file
+  match audio.qoa_encode_s16(pcm_s16.as_slice, 44100, 2)
+  when .err(e)
+    t.fail("qoa_encode_s16 err: #{e}")
+  when .ok(qb)
+    _ = fs.write_bytes(p_qoa, qb.as_slice)
+    match audio.load_audio_file(p_qoa)
+    when .err(e)
+      t.fail("load_audio_file(.qoa) err: #{e}")
+    when .ok(clip)
+      t.assert_eq_u64(clip.frame_count().to_u64, n_frames.to_u64, "load_audio_file QOA frame_count")
+    end
+  end
+
+  # 4. FLAC auto-detect via load_audio_file
+  match audio.flac_encode_verbatim(pcm_i32.as_slice, 44100, 2, 16)
+  when .err(e)
+    t.fail("flac_encode_verbatim err: #{e}")
+  when .ok(fb)
+    _ = fs.write_bytes(p_flac, fb.as_slice)
+    match audio.load_audio_file(p_flac)
+    when .err(e)
+      t.fail("load_audio_file(.flac) err: #{e}")
+    when .ok(clip)
+      t.assert_eq_u64(clip.frame_count().to_u64, n_frames.to_u64, "load_audio_file FLAC frame_count")
+    end
+  end
+
+  # Unknown magic rejected cleanly
+  junk: Array[U8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+  t.assert(result.is_err(audio.decode_audio_bytes(junk.as_slice)), "decode_audio_bytes rejects unrecognized magic")
+
+  _ = fs.remove(p_hlav)
+  _ = fs.remove(p_wav)
+  _ = fs.remove(p_qoa)
+  _ = fs.remove(p_flac)
+end

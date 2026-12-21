@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# hl_audio: Pure-H audio DSP, RIFF/WAVE, QOA, and FLAC codecs, biquad/delay/reverb
-# effects, 3D spatial audio, thread-safe ring buffer, multi-voice software mixer,
-# dynamic OS audio sinks via std/ffi, and headless NullAudioDevice.
+# hl_audio: Pure-H audio DSP, RIFF/WAVE, QOA, FLAC, and HLAV codecs,
+# biquad/delay/reverb effects, 3D spatial audio, thread-safe ring buffer,
+# multi-voice software mixer, dynamic OS audio sinks via std/ffi, and headless
+# NullAudioDevice.
 
+import "std/fs" as fs
 import "std/math" as math
 import "std/result"
 import "std/sync" as sync
@@ -12,11 +14,20 @@ import "sample" as sample
 import "wav" as wav
 import "qoa" as qoa
 import "flac" as flac
+import "hlav" as hlav
 import "dsp" as dsp
 import "sink" as sink
 
 const wav_format_pcm: U16 = wav.wav_format_pcm
 const wav_format_ieee_float: U16 = wav.wav_format_ieee_float
+
+const hlav_mode_lms: U16 = hlav.hlav_mode_lms
+const hlav_mode_mdct: U16 = hlav.hlav_mode_mdct
+const hlav_mode_lossless: U16 = hlav.hlav_mode_lossless
+const hlav_flag_loop: U16 = hlav.hlav_flag_loop
+const hlav_flag_mid_side: U16 = hlav.hlav_flag_mid_side
+const hlav_flag_seek_table: U16 = hlav.hlav_flag_seek_table
+const hlav_flag_passthrough: U16 = hlav.hlav_flag_passthrough
 
 type QoaLms = qoa.QoaLms
 type QoaData = qoa.QoaData
@@ -25,6 +36,12 @@ type FlacData = flac.FlacData
 type FlacI32Data = flac.FlacI32Data
 type FlacBitReader = flac.FlacBitReader
 type FlacBitWriter = flac.FlacBitWriter
+type HlavHeader = hlav.HlavHeader
+type HlavEncodeOpts = hlav.HlavEncodeOpts
+type HlavSeekEntry = hlav.HlavSeekEntry
+type HlavData = hlav.HlavData
+type HlavS16Data = hlav.HlavS16Data
+type HlavStream = hlav.HlavStream
 type BiquadFilter = dsp.BiquadFilter
 type DelayLine = dsp.DelayLine
 type SimpleReverb = dsp.SimpleReverb
@@ -302,6 +319,63 @@ end
 
 def flac_encode_verbatim(samples: Slice[I32], sample_rate: U32, channels: U16, bits_per_sample: U16 = 16) -> Result[Array[U8], String]
   flac.flac_encode_verbatim(samples, sample_rate, channels, bits_per_sample)
+end
+
+# --- HLAV (.hlav) v1 Codec ---
+
+@[nogc]
+def hlav_default_opts(mode: U16 = hlav.hlav_mode_mdct) -> hlav.HlavEncodeOpts
+  hlav.hlav_default_opts(mode)
+end
+
+@[nogc]
+def hlav_crc32(data: Slice[U8], start: Usize, len: Usize) -> U32
+  hlav.hlav_crc32(data, start, len)
+end
+
+def hlav_parse_header(data: Slice[U8]) -> Result[hlav.HlavHeader, String]
+  hlav.hlav_parse_header(data)
+end
+
+@[nogc]
+def hlav_verify_crc32(data: Slice[U8], hdr: hlav.HlavHeader) -> Bool
+  hlav.hlav_verify_crc32(data, hdr)
+end
+
+def hlav_verify(data: Slice[U8]) -> Result[hlav.HlavHeader, String]
+  hlav.hlav_verify(data)
+end
+
+def hlav_parse_seek_table(data: Slice[U8], hdr: hlav.HlavHeader) -> Result[Array[hlav.HlavSeekEntry], String]
+  hlav.hlav_parse_seek_table(data, hdr)
+end
+
+def hlav_encode_s16(samples: Slice[I16], sample_rate: U32, channels: U16, opts: hlav.HlavEncodeOpts = hlav.hlav_default_opts(hlav.hlav_mode_mdct)) -> Result[Array[U8], String]
+  hlav.hlav_encode_s16(samples, sample_rate, channels, opts)
+end
+
+def hlav_encode(samples: Slice[F32], sample_rate: U32, channels: U16, opts: hlav.HlavEncodeOpts = hlav.hlav_default_opts(hlav.hlav_mode_mdct)) -> Result[Array[U8], String]
+  hlav.hlav_encode(samples, sample_rate, channels, opts)
+end
+
+def encode_hlav(samples: Slice[F32], sample_rate: U32, channels: U16, opts: hlav.HlavEncodeOpts = hlav.hlav_default_opts(hlav.hlav_mode_mdct)) -> Result[Array[U8], String]
+  hlav.hlav_encode(samples, sample_rate, channels, opts)
+end
+
+def hlav_decode_s16(data: Slice[U8], verify_crc: Bool = true) -> Result[hlav.HlavS16Data, String]
+  hlav.hlav_decode_s16(data, verify_crc)
+end
+
+def hlav_decode(data: Slice[U8], verify_crc: Bool = true) -> Result[hlav.HlavData, String]
+  hlav.hlav_decode(data, verify_crc)
+end
+
+def decode_hlav(data: Slice[U8], verify_crc: Bool = true) -> Result[hlav.HlavData, String]
+  hlav.hlav_decode(data, verify_crc)
+end
+
+def hlav_stream_open(data: Slice[U8]) -> Result[hlav.HlavStream, String]
+  hlav.hlav_stream_open(data)
 end
 
 # --- DSP Effects & 3D Spatial Audio ---
@@ -606,6 +680,38 @@ end
 
 def clip_from_flac(f: flac.FlacData) -> AudioClip
   AudioClip.new(f.samples, f.sample_rate, f.channels.to_u32)
+end
+
+def clip_from_hlav(h: hlav.HlavData) -> AudioClip
+  AudioClip.new(h.samples, h.sample_rate, h.channels.to_u32)
+end
+
+def decode_audio_bytes(data: Slice[U8]) -> Result[AudioClip, String]
+  if data.len < 4
+    return Result[AudioClip, String].err("audio data too short to detect format")
+  end
+  if data[0] == 'H' and data[1] == 'L' and data[2] == 'A' and data[3] == 'V'
+    h = hlav.hlav_decode(data, true)?
+    return Result[AudioClip, String].ok(clip_from_hlav(h))
+  end
+  if data.len >= 12 and data[0] == 'R' and data[1] == 'I' and data[2] == 'F' and data[3] == 'F' and data[8] == 'W' and data[9] == 'A' and data[10] == 'V' and data[11] == 'E'
+    w = wav_decode(data)?
+    return Result[AudioClip, String].ok(clip_from_wav(w))
+  end
+  if data[0] == 'f' and data[1] == 'L' and data[2] == 'a' and data[3] == 'C'
+    f = flac.flac_decode(data)?
+    return Result[AudioClip, String].ok(clip_from_flac(f))
+  end
+  if data[0] == 'q' and data[1] == 'o' and data[2] == 'a' and data[3] == 'f'
+    q = qoa.qoa_decode(data)?
+    return Result[AudioClip, String].ok(clip_from_qoa(q))
+  end
+  Result[AudioClip, String].err("unrecognized audio container magic (expected HLAV, WAV, FLAC, or QOA)")
+end
+
+def load_audio_file(path: String) -> Result[AudioClip, String]
+  raw = fs.read_bytes(path)?
+  decode_audio_bytes(raw.as_slice)
 end
 
 class AudioVoice
