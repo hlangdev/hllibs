@@ -9,6 +9,7 @@ The repository contains 31 packages covering windowing, GPU compute, 2D/3D graph
 | Guide | Topics & Packages |
 | :--- | :--- |
 | [Getting Started](Getting-Started.md) | Pinning packages with `hlpkg`, `h.toml` setup, import paths, running tests, CLI tools, C ABI targets, and man pages |
+| [HV Compatibility](HV-Compatibility.md) | Using `hllibs` packages with HV (`hvc`), strict FFI status, and Target sandbox limits |
 | [Desktop and Graphics](Desktop-and-Graphics.md) | `hlwin`, `hlgpu`, `hlgraphics`, `hlgui`, `hlshaders`, `hlflock`, `hl_image`, `hl_gltf`, `hl_tui` |
 | [Game and Simulation](Game-and-Simulation.md) | `hl_linalg`, `hl_physics`, `hl_ecs`, `hl_audio`, `hl_gamepad` |
 | [Networking and Web](Networking-and-Web.md) | `hlev`, `hl_web`, `hl_ws`, `hl_redis`, `hl_sqlite`, `hl_nogc_io` |

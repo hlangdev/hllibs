@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [Getting Started](Getting-Started.md)
+- [HV Compatibility](HV-Compatibility.md)
 
 ### Package Guides
 

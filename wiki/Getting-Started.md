@@ -133,3 +133,7 @@ man hl_image/man/man3/hl_image.3
 ```
 
 After running an install target (such as `make -C hl_zip install`), installed man pages can be opened with `man 3 hl-zip` or `man 3 hl-zbench`.
+
+## Using `hllibs` with HV
+
+The [HV ("H Vigil")](https://github.com/hlangdev/hv-lang) compiler (`hvc`) imports `.hln` packages directly via `-I <path/to/hllibs>/<pkg>/src`. See [HV Compatibility](HV-Compatibility.md) for which packages pass `--policy=strict`, which have been run live inside a Linux Target sandbox, and which require `--allow-trusted-ffi` or plain H host code.
