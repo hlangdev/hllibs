@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language. Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, and tensor inference.
+Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language and its security-hardened userspace dialect, [HV ("H Vigil")](https://github.com/hlangdev/hv-lang). Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, and tensor inference.
 
 > [!NOTE]
 > AI was used throughout development of this project.
@@ -32,6 +32,14 @@ hl_image = { github = "hlangdev/hllibs", subdir = "hl_image" }
 ```
 
 See [Getting Started](wiki/Getting-Started.md) for manifest configuration and submodule imports.
+
+## Using with HV (`.hlv`)
+
+[HV ("H Vigil")](https://github.com/hlangdev/hv-lang) (`hvc`) imports these packages directly with `-I <path/to/hllibs>/<pkg>/src`. No separate fork is needed.
+
+Pure H packages for math, parsing, and crypto (`hl_linalg`, `hl_crypto`, `hl_yaml`, `hl_xml`, `hl_markdown`, and similar) compile and run inside an HV Target sandbox under strict policy. Packages that touch files or sockets directly (like `hl_sqlite`, `hl_web`, `hl_ws`, or `hl_redis`) pass FFI checks, though the Target sandbox blocks direct OS calls. Use their in-memory helpers or route I/O through the HV Broker instead.
+
+A few packages declare `extern "C"`. Strict builds reject those unless you pass `--allow-trusted-ffi`, which makes sense for compute or compression libraries like `hl_zip` and `hltensor`. Windowing, GPU, and hardware packages (`hlwin`, `hlgpu`, `hlgraphics`, `hlgui`, `hlshaders`, `hl_gamepad`, `hl_tui`, `hlev`, `hlflock`, `hl_nogc_io`) are meant for plain H host code rather than a sandboxed Target.
 
 ## Packages
 
