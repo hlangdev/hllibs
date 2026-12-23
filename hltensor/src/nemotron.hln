@@ -1,0 +1,740 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Hybrid Mamba-2 + MoE + NoPE GQA decoder support (Nemotron-H / Nemotron-3 / Cascade-3).
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/math" as math
+import "std/path" as path
+import "std/result" as result
+import "std/str" as str
+import model
+import quant
+import safetensors
+import weights
+
+const nh_layer_mamba: I32 = 0
+const nh_layer_moe: I32 = 1
+const nh_layer_attn: I32 = 2
+
+class NemotronConfig
+  dim: Usize
+  n_layers: Usize
+  vocab_size: Usize
+  max_seq: Usize
+  rms_norm_eps: F64
+  pattern: String
+  # Attention (*)
+  n_heads: Usize
+  n_kv_heads: Usize
+  head_dim: Usize
+  # Mamba-2 (M)
+  mamba_num_heads: Usize
+  mamba_head_dim: Usize
+  ssm_state_size: Usize
+  n_groups: Usize
+  conv_kernel: Usize
+  # MoE (E)
+  n_routed_experts: Usize
+  num_experts_per_tok: Usize
+  moe_intermediate_size: Usize
+  moe_shared_expert_intermediate_size: Usize
+  routed_scaling_factor: F64
+  norm_topk_prob: Bool
+  # Meta
+  tie_word_embeddings: Bool
+  bos_token_id: I64
+  eos_token_ids: Array[Usize]
+
+  def initialize(
+      @dim: Usize,
+      @n_layers: Usize,
+      @vocab_size: Usize,
+      @max_seq: Usize,
+      @rms_norm_eps: F64,
+      @pattern: String,
+      @n_heads: Usize,
+      @n_kv_heads: Usize,
+      @head_dim: Usize,
+      @mamba_num_heads: Usize,
+      @mamba_head_dim: Usize,
+      @ssm_state_size: Usize,
+      @n_groups: Usize,
+      @conv_kernel: Usize,
+      @n_routed_experts: Usize,
+      @num_experts_per_tok: Usize,
+      @moe_intermediate_size: Usize,
+      @moe_shared_expert_intermediate_size: Usize,
+      @routed_scaling_factor: F64,
+      @norm_topk_prob: Bool,
+      @tie_word_embeddings: Bool,
+      @bos_token_id: I64,
+      @eos_token_ids: Array[Usize]
+    )
+  end
+
+  def mamba_ssm_dim() -> Usize
+    @mamba_num_heads * @mamba_head_dim
+  end
+
+  def mamba_bc_dim() -> Usize
+    @n_groups * @ssm_state_size
+  end
+
+  def mamba_xbc_dim() -> Usize
+    self.mamba_ssm_dim() + self.mamba_bc_dim() * 2
+  end
+
+  def q_dim() -> Usize
+    @n_heads * @head_dim
+  end
+
+  def kv_dim() -> Usize
+    @n_kv_heads * @head_dim
+  end
+
+  def layer_kind(idx: Usize) -> I32
+    if idx < @pattern.len
+      ch = @pattern[idx]
+      if ch == 'M'
+        return nh_layer_mamba
+      elsif ch == 'E'
+        return nh_layer_moe
+      elsif ch == '*'
+        return nh_layer_attn
+      end
+    end
+    nh_layer_attn
+  end
+
+  def count_kind(kind: I32) -> Usize
+    cnt: Usize = 0
+    for i in 0..@n_layers
+      if self.layer_kind(i) == kind
+        cnt += 1
+      end
+    end
+    cnt
+  end
+end
+
+class NemotronExpertWeights
+  up_proj: LinearStorage
+  down_proj: LinearStorage
+
+  def initialize(@up_proj: LinearStorage, @down_proj: LinearStorage)
+  end
+
+  def byte_len() -> I64
+    @up_proj.byte_len() + @down_proj.byte_len()
+  end
+
+  def free_mem() -> Void
+    @up_proj.free_mem()
+    @down_proj.free_mem()
+  end
+end
+
+def empty_lin() -> LinearStorage
+  LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+end
+
+class NemotronLayerWeights
+  kind: I32
+  norm: Slice[F32]
+  # Mamba-2
+  in_proj: LinearStorage
+  out_proj: LinearStorage
+  conv_w: Slice[F32]
+  conv_b: Slice[F32]
+  a_log: Slice[F32]
+  d_skip: Slice[F32]
+  dt_bias: Slice[F32]
+  mamba_norm: Slice[F32]
+  # Attention (*)
+  wq: LinearStorage
+  wk: LinearStorage
+  wv: LinearStorage
+  wo: LinearStorage
+  # MoE (E)
+  gate: LinearStorage
+  e_bias: Slice[F32]
+  shared_up: LinearStorage
+  shared_down: LinearStorage
+  experts: Array[NemotronExpertWeights]
+
+  def initialize(@kind: I32)
+    @norm = Heap.alloc_slice[F32](0)
+    @in_proj = empty_lin()
+    @out_proj = empty_lin()
+    @conv_w = Heap.alloc_slice[F32](0)
+    @conv_b = Heap.alloc_slice[F32](0)
+    @a_log = Heap.alloc_slice[F32](0)
+    @d_skip = Heap.alloc_slice[F32](0)
+    @dt_bias = Heap.alloc_slice[F32](0)
+    @mamba_norm = Heap.alloc_slice[F32](0)
+    @wq = empty_lin()
+    @wk = empty_lin()
+    @wv = empty_lin()
+    @wo = empty_lin()
+    @gate = empty_lin()
+    @e_bias = Heap.alloc_slice[F32](0)
+    @shared_up = empty_lin()
+    @shared_down = empty_lin()
+    @experts = Array[NemotronExpertWeights].new()
+  end
+
+  def byte_len() -> I64
+    b: I64 = (@norm.len + @conv_w.len + @conv_b.len + @a_log.len + @d_skip.len + @dt_bias.len + @mamba_norm.len + @e_bias.len).to_i64 * 4
+    b += @in_proj.byte_len() + @out_proj.byte_len()
+    b += @wq.byte_len() + @wk.byte_len() + @wv.byte_len() + @wo.byte_len()
+    b += @gate.byte_len() + @shared_up.byte_len() + @shared_down.byte_len()
+    for ex in @experts
+      b += ex.byte_len()
+    end
+    b
+  end
+
+  def free_mem() -> Void
+    if @norm.len > 0
+      Heap.free_slice(@norm)
+    end
+    @in_proj.free_mem()
+    @out_proj.free_mem()
+    if @conv_w.len > 0
+      Heap.free_slice(@conv_w)
+    end
+    if @conv_b.len > 0
+      Heap.free_slice(@conv_b)
+    end
+    if @a_log.len > 0
+      Heap.free_slice(@a_log)
+    end
+    if @d_skip.len > 0
+      Heap.free_slice(@d_skip)
+    end
+    if @dt_bias.len > 0
+      Heap.free_slice(@dt_bias)
+    end
+    if @mamba_norm.len > 0
+      Heap.free_slice(@mamba_norm)
+    end
+    @wq.free_mem()
+    @wk.free_mem()
+    @wv.free_mem()
+    @wo.free_mem()
+    @gate.free_mem()
+    if @e_bias.len > 0
+      Heap.free_slice(@e_bias)
+    end
+    @shared_up.free_mem()
+    @shared_down.free_mem()
+    for ex in @experts
+      ex.free_mem()
+    end
+  end
+end
+
+class NemotronWeights
+  cfg: NemotronConfig
+  embed_tokens: Slice[F32]
+  layers: Array[NemotronLayerWeights]
+  out_norm: Slice[F32]
+  lm_head: LinearStorage
+  quant_mode: I32
+  weight_bytes: I64
+  freed: Bool
+
+  def initialize(
+      @cfg: NemotronConfig,
+      @embed_tokens: Slice[F32],
+      @layers: Array[NemotronLayerWeights],
+      @out_norm: Slice[F32],
+      @lm_head: LinearStorage,
+      @quant_mode: I32,
+      @weight_bytes: I64
+    )
+    @freed = false
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    if @embed_tokens.len > 0
+      Heap.free_slice(@embed_tokens)
+    end
+    for lw in @layers
+      lw.free_mem()
+    end
+    if @out_norm.len > 0
+      Heap.free_slice(@out_norm)
+    end
+    @lm_head.free_mem()
+  end
+end
+
+class NemotronState
+  cfg: NemotronConfig
+  pos: Usize
+  conv_states: Array[Slice[F32]]
+  ssm_states: Array[Slice[F32]]
+  k_caches: Array[Slice[F32]]
+  v_caches: Array[Slice[F32]]
+  x: Slice[F32]
+  xb: Slice[F32]
+  xb2: Slice[F32]
+  logits: Slice[F32]
+  q_buf: Slice[F32]
+  scores: Slice[F32]
+  in_proj_buf: Slice[F32]
+  xbc_act: Slice[F32]
+  ssm_y: Slice[F32]
+  router_logits: Slice[F32]
+  router_probs: Slice[F32]
+  exp_buf: Slice[F32]
+  exp_out: Slice[F32]
+  sh_buf: Slice[F32]
+  qpool: QuantPool
+  freed: Bool
+
+  def initialize(@cfg: NemotronConfig, threads: I32 = 16)
+    @pos = 0
+    @conv_states = Array[Slice[F32]].new()
+    @ssm_states = Array[Slice[F32]].new()
+    @k_caches = Array[Slice[F32]].new()
+    @v_caches = Array[Slice[F32]].new()
+    hist: Usize = 0
+    if @cfg.conv_kernel > 1
+      hist = @cfg.conv_kernel - 1
+    end
+    conv_len = hist * @cfg.mamba_xbc_dim()
+    ssm_len = @cfg.mamba_ssm_dim() * @cfg.ssm_state_size
+    kv_len = @cfg.max_seq * @cfg.kv_dim()
+    for li in 0..@cfg.n_layers
+      kind = @cfg.layer_kind(li)
+      if kind == nh_layer_mamba
+        cs = Heap.alloc_slice[F32](conv_len)
+        ss = Heap.alloc_slice[F32](ssm_len)
+        for i in 0..conv_len
+          cs[i] = 0.0.to_f32
+        end
+        for i in 0..ssm_len
+          ss[i] = 0.0.to_f32
+        end
+        @conv_states.push(cs)
+        @ssm_states.push(ss)
+        @k_caches.push(Heap.alloc_slice[F32](0))
+        @v_caches.push(Heap.alloc_slice[F32](0))
+      elsif kind == nh_layer_attn
+        @conv_states.push(Heap.alloc_slice[F32](0))
+        @ssm_states.push(Heap.alloc_slice[F32](0))
+        @k_caches.push(Heap.alloc_slice[F32](kv_len))
+        @v_caches.push(Heap.alloc_slice[F32](kv_len))
+      else
+        @conv_states.push(Heap.alloc_slice[F32](0))
+        @ssm_states.push(Heap.alloc_slice[F32](0))
+        @k_caches.push(Heap.alloc_slice[F32](0))
+        @v_caches.push(Heap.alloc_slice[F32](0))
+      end
+    end
+    @x = Heap.alloc_slice[F32](@cfg.dim)
+    xb_max = math.max_i64(@cfg.dim.to_i64, @cfg.q_dim().to_i64).to_usize
+    @xb = Heap.alloc_slice[F32](xb_max)
+    @xb2 = Heap.alloc_slice[F32](@cfg.dim)
+    @logits = Heap.alloc_slice[F32](@cfg.vocab_size)
+    @q_buf = Heap.alloc_slice[F32](@cfg.q_dim())
+    @scores = Heap.alloc_slice[F32](math.max_i64(@cfg.max_seq.to_i64, 1).to_usize)
+    in_proj_dim = @cfg.mamba_ssm_dim() + @cfg.mamba_xbc_dim() + @cfg.mamba_num_heads
+    @in_proj_buf = Heap.alloc_slice[F32](in_proj_dim)
+    @xbc_act = Heap.alloc_slice[F32](@cfg.mamba_xbc_dim())
+    @ssm_y = Heap.alloc_slice[F32](@cfg.mamba_ssm_dim())
+    @router_logits = Heap.alloc_slice[F32](math.max_i64(@cfg.n_routed_experts.to_i64, 1).to_usize)
+    @router_probs = Heap.alloc_slice[F32](math.max_i64(@cfg.n_routed_experts.to_i64, 1).to_usize)
+    @exp_buf = Heap.alloc_slice[F32](math.max_i64(@cfg.moe_intermediate_size.to_i64, 1).to_usize)
+    @exp_out = Heap.alloc_slice[F32](@cfg.dim)
+    @sh_buf = Heap.alloc_slice[F32](math.max_i64(@cfg.moe_shared_expert_intermediate_size.to_i64, 1).to_usize)
+    @qpool = QuantPool.new(safetensors.normalize_threads(threads))
+    @freed = false
+  end
+
+  def reset() -> Void
+    @pos = 0
+    for cs in @conv_states
+      for i in 0..cs.len
+        cs[i] = 0.0.to_f32
+      end
+    end
+    for ss in @ssm_states
+      for i in 0..ss.len
+        ss[i] = 0.0.to_f32
+      end
+    end
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    @qpool.shutdown()
+    for s in @conv_states
+      if s.len > 0
+        Heap.free_slice(s)
+      end
+    end
+    for s in @ssm_states
+      if s.len > 0
+        Heap.free_slice(s)
+      end
+    end
+    for s in @k_caches
+      if s.len > 0
+        Heap.free_slice(s)
+      end
+    end
+    for s in @v_caches
+      if s.len > 0
+        Heap.free_slice(s)
+      end
+    end
+    Heap.free_slice(@x)
+    Heap.free_slice(@xb)
+    Heap.free_slice(@xb2)
+    Heap.free_slice(@logits)
+    Heap.free_slice(@q_buf)
+    Heap.free_slice(@scores)
+    Heap.free_slice(@in_proj_buf)
+    Heap.free_slice(@xbc_act)
+    Heap.free_slice(@ssm_y)
+    Heap.free_slice(@router_logits)
+    Heap.free_slice(@router_probs)
+    Heap.free_slice(@exp_buf)
+    Heap.free_slice(@exp_out)
+    Heap.free_slice(@sh_buf)
+  end
+end
+
+def parse_nemotron_config_json(src: String, max_ctx: Usize = 0) -> Result[NemotronConfig, String]
+  root = json.parse(src)?
+  dim_opt = json.obj_get_i64(root, "hidden_size")
+  layers_opt = json.obj_get_i64(root, "num_hidden_layers")
+  vocab_opt = json.obj_get_i64(root, "vocab_size")
+  if dim_opt == nil or dim_opt <= 0 or layers_opt == nil or layers_opt <= 0 or vocab_opt == nil or vocab_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config missing hidden_size, num_hidden_layers, or vocab_size")
+  end
+  dim = dim_opt.to_usize
+  n_layers = layers_opt.to_usize
+  vocab_size = vocab_opt.to_usize
+  pattern = json.obj_get_str(root, "hybrid_override_pattern") ?? ""
+  if pattern.len == 0
+    # Default fallback if pattern omitted
+    sb = Array[U8].new()
+    for _i in 0..n_layers
+      sb.push('*')
+    end
+    pattern = sb.as_slice.to_string
+  end
+  model_max_seq = (json.obj_get_i64(root, "max_position_embeddings") ?? 4096).to_usize
+  max_seq = model_max_seq
+  if max_ctx > 0 and max_ctx < max_seq
+    max_seq = max_ctx
+  elsif max_seq > 8192 and max_ctx == 0
+    max_seq = 8192
+  end
+  eps = weights.obj_get_num_f64(root, "layer_norm_epsilon") ?? (weights.obj_get_num_f64(root, "rms_norm_eps") ?? 0.00001)
+  n_heads = (json.obj_get_i64(root, "num_attention_heads") ?? 32).to_usize
+  n_kv_heads = (json.obj_get_i64(root, "num_key_value_heads") ?? n_heads.to_i64).to_usize
+  head_dim = (json.obj_get_i64(root, "head_dim") ?? (dim / n_heads).to_i64).to_usize
+  mamba_nh = (json.obj_get_i64(root, "mamba_num_heads") ?? 64).to_usize
+  mamba_hd = (json.obj_get_i64(root, "mamba_head_dim") ?? 64).to_usize
+  ssm_n = (json.obj_get_i64(root, "ssm_state_size") ?? 128).to_usize
+  n_grp = (json.obj_get_i64(root, "n_groups") ?? 8).to_usize
+  ck = (json.obj_get_i64(root, "conv_kernel") ?? 4).to_usize
+  n_exp = (json.obj_get_i64(root, "n_routed_experts") ?? 0).to_usize
+  top_k = (json.obj_get_i64(root, "num_experts_per_tok") ?? 6).to_usize
+  moe_int = (json.obj_get_i64(root, "moe_intermediate_size") ?? 0).to_usize
+  sh_int = (json.obj_get_i64(root, "moe_shared_expert_intermediate_size") ?? 0).to_usize
+  r_scale = weights.obj_get_num_f64(root, "routed_scaling_factor") ?? 1.0
+  norm_tk = json.obj_get_bool(root, "norm_topk_prob") ?? true
+  tied = json.obj_get_bool(root, "tie_word_embeddings") ?? false
+  bos_id = json.obj_get_i64(root, "bos_token_id") ?? -1
+  eos_ids = Array[Usize].new()
+  ev = json.obj_get(root, "eos_token_id")
+  if ev != nil
+    s_eos = json.as_i64(ev)
+    if s_eos != nil and s_eos >= 0
+      eos_ids.push(s_eos.to_usize)
+    end
+  end
+  Result[NemotronConfig, String].ok(
+    NemotronConfig.new(
+      dim, n_layers, vocab_size, max_seq, eps, pattern,
+      n_heads, n_kv_heads, head_dim,
+      mamba_nh, mamba_hd, ssm_n, n_grp, ck,
+      n_exp, top_k, moe_int, sh_int, r_scale, norm_tk,
+      tied, bos_id, eos_ids
+    )
+  )
+end
+
+def strip_nemotron_prefix(name: String) -> String
+  if str.starts_with(name, "backbone.")
+    return name.slice(9, name.len).to_string
+  elsif str.starts_with(name, "model.")
+    return name.slice(6, name.len).to_string
+  end
+  name
+end
+
+def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[NemotronWeights, String]
+  model_dir = model_path
+  if !fs.is_dir(model_path)
+    model_dir = path.dirname(model_path)
+  end
+  cfg_txt = fs.read_file(path.join(model_dir, "config.json"))
+  if cfg_txt == nil
+    return Result[NemotronWeights, String].err("missing config.json in #{model_dir}")
+  end
+  cfg = parse_nemotron_config_json(cfg_txt, max_ctx)?
+  shards = safetensors.resolve_safetensors_shards(model_path)?
+
+  nw = safetensors.normalize_threads(threads)
+  qpool = QuantPool.new(nw)
+  defer qpool.shutdown()
+
+  layers = Array[NemotronLayerWeights].new()
+  for li in 0..cfg.n_layers
+    lw = NemotronLayerWeights.new(cfg.layer_kind(li))
+    if lw.kind == nh_layer_moe
+      for _e in 0..cfg.n_routed_experts
+        lw.experts.push(NemotronExpertWeights.new(empty_lin(), empty_lin()))
+      end
+    end
+    layers.push(lw)
+  end
+
+  embed = Heap.alloc_slice[F32](0)
+  out_norm = Heap.alloc_slice[F32](0)
+  lm_head = empty_lin()
+  has_embed = false
+  has_out_norm = false
+  has_lm_head = false
+
+  for sh in shards
+    f = fs.open_read(sh)?
+    hdr = safetensors.read_safetensors_header_from_file(f)?
+    sum = hdr.summary
+    for t in sum.tensors
+      s = strip_nemotron_prefix(t.name)
+      if s == "embeddings.weight" or s == "embed_tokens.weight"
+        sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim)?
+        if embed.len > 0
+          Heap.free_slice(embed)
+        end
+        embed = sl
+        has_embed = true
+      elsif s == "norm_f.weight" or s == "norm.weight"
+        sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.dim)?
+        if out_norm.len > 0
+          Heap.free_slice(out_norm)
+        end
+        out_norm = sl
+        has_out_norm = true
+      elsif s == "lm_head.weight"
+        sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim)?
+        lm_head.free_mem()
+        lm_head = weights.build_and_free_temp(sl, cfg.vocab_size, cfg.dim, quant_mode, qpool)
+        has_lm_head = true
+      elsif str.starts_with(s, "layers.")
+        rest = s.slice(7, s.len).to_string
+        dot = str.index_of(rest, ".")
+        if dot == nil or dot == 0
+          next
+        end
+        lidx_opt = str.parse_u64(rest.slice(0, dot).to_string)
+        if lidx_opt == nil or lidx_opt.to_usize >= cfg.n_layers
+          next
+        end
+        lw = layers[lidx_opt.to_usize]
+        sub = rest.slice(dot + 1, rest.len).to_string
+        if sub == "norm.weight"
+          lw.norm = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.dim)?
+        elsif sub == "mixer.in_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.in_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.out_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.out_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.conv1d.weight"
+          lw.conv_w = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, 0)?
+        elsif sub == "mixer.conv1d.bias"
+          lw.conv_b = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, 0)?
+        elsif sub == "mixer.A_log"
+          lw.a_log = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads)?
+        elsif sub == "mixer.D"
+          lw.d_skip = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads)?
+        elsif sub == "mixer.dt_bias"
+          lw.dt_bias = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads)?
+        elsif sub == "mixer.norm.weight"
+          lw.mamba_norm = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_ssm_dim())?
+        elsif sub == "mixer.q_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.wq = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.k_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.wk = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.v_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.wv = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.o_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.wo = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.gate.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.gate = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.e_score_correction_bias"
+          lw.e_bias = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.n_routed_experts)?
+        elsif sub == "mixer.shared_experts.up_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.shared_up = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif sub == "mixer.shared_experts.down_proj.weight" and t.shape.len == 2
+          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+          lw.shared_down = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+        elsif str.starts_with(sub, "mixer.experts.") and t.shape.len == 2
+          erest = sub.slice(14, sub.len).to_string
+          edot = str.index_of(erest, ".")
+          if edot != nil and edot > 0
+            eidx_opt = str.parse_u64(erest.slice(0, edot).to_string)
+            if eidx_opt != nil and eidx_opt.to_usize < lw.experts.len
+              esub = erest.slice(edot + 1, erest.len).to_string
+              ex = lw.experts[eidx_opt.to_usize]
+              if esub == "up_proj.weight"
+                sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+                ex.up_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+              elsif esub == "down_proj.weight"
+                sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
+                ex.down_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+              end
+            end
+          end
+        end
+      end
+    end
+    Heap.free_slice(hdr.hdr_buf)
+    f.close()
+  end
+
+  if !has_lm_head and has_embed
+    lm_head = model.build_linear_for_mode(embed, cfg.vocab_size, cfg.dim, quant_mode, qpool)
+    has_lm_head = true
+  end
+  if !has_embed or !has_out_norm or !has_lm_head
+    for lw in layers
+      lw.free_mem()
+    end
+    if embed.len > 0
+      Heap.free_slice(embed)
+    end
+    if out_norm.len > 0
+      Heap.free_slice(out_norm)
+    end
+    lm_head.free_mem()
+    return Result[NemotronWeights, String].err("nemotron_h checkpoint missing embeddings, norm_f, or lm_head")
+  end
+
+  total_bytes: I64 = (embed.len + out_norm.len).to_i64 * 4 + lm_head.byte_len()
+  for lw in layers
+    total_bytes += lw.byte_len()
+  end
+  Result[NemotronWeights, String].ok(NemotronWeights.new(cfg, embed, layers, out_norm, lm_head, quant_mode, total_bytes))
+end
+
+def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize) -> Result[Bool, String]
+  cfg = w.cfg
+  if st.pos >= cfg.max_seq
+    return Result[Bool, String].err("KV cache limit reached")
+  end
+  eps = cfg.rms_norm_eps.to_f32
+  qm = w.quant_mode
+  ssm_dim = cfg.mamba_ssm_dim()
+  xbc_dim = cfg.mamba_xbc_dim()
+  kv_dim = cfg.kv_dim()
+
+  model.embed_token_into(w.embed_tokens, tok_id, cfg.dim, st.x.ptr)
+  top_idx = Heap.alloc_slice[Usize](math.max_i64(cfg.num_experts_per_tok.to_i64, 1).to_usize)
+  top_w = Heap.alloc_slice[F32](math.max_i64(cfg.num_experts_per_tok.to_i64, 1).to_usize)
+  defer Heap.free_slice(top_idx)
+  defer Heap.free_slice(top_w)
+
+  for li in 0..w.layers.len
+    lw = w.layers[li]
+    model.rmsnorm(st.x.ptr, lw.norm.ptr, st.xb.ptr, cfg.dim, eps)
+    if lw.kind == nh_layer_mamba
+      model.run_linear(st.qpool, qm, lw.in_proj, st.xb.ptr, st.in_proj_buf.ptr)
+      z_ptr = st.in_proj_buf.ptr
+      xbc_ptr = &st.in_proj_buf.ptr[ssm_dim]
+      dt_ptr = &st.in_proj_buf.ptr[ssm_dim + xbc_dim]
+      model.mamba2_step_nogc(
+        z_ptr, xbc_ptr, dt_ptr,
+        lw.conv_w.ptr, lw.conv_b.ptr, lw.conv_b.len > 0,
+        lw.a_log.ptr, lw.d_skip.ptr, lw.dt_bias.ptr, lw.mamba_norm.ptr,
+        st.conv_states[li].ptr, st.ssm_states[li].ptr,
+        st.xbc_act.ptr, st.ssm_y.ptr,
+        cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups, cfg.conv_kernel, eps
+      )
+      model.run_linear(st.qpool, qm, lw.out_proj, st.ssm_y.ptr, st.xb2.ptr)
+      model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
+    elsif lw.kind == nh_layer_attn
+      kp = &st.k_caches[li].ptr[st.pos * kv_dim]
+      vp = &st.v_caches[li].ptr[st.pos * kv_dim]
+      model.run_linear(st.qpool, qm, lw.wq, st.xb.ptr, st.q_buf.ptr)
+      model.run_linear(st.qpool, qm, lw.wk, st.xb.ptr, kp)
+      model.run_linear(st.qpool, qm, lw.wv, st.xb.ptr, vp)
+      # NoPE GQA attention
+      model.gqa_attention_decode(st.q_buf.ptr, st.k_caches[li].ptr, st.v_caches[li].ptr, st.xb.ptr, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, st.pos + 1, st.scores.ptr)
+      model.run_linear(st.qpool, qm, lw.wo, st.xb.ptr, st.xb2.ptr)
+      model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
+    else
+      # Sparse MoE with Squared ReLU + shared expert
+      for di in 0..cfg.dim
+        st.xb2[di] = 0.0.to_f32
+      end
+      if lw.gate.rows > 0 and lw.experts.len > 0
+        model.run_linear(st.qpool, qm, lw.gate, st.xb.ptr, st.router_logits.ptr)
+        n_sel = model.moe_route_sigmoid_topk(
+          st.router_logits.ptr, lw.e_bias.ptr, lw.e_bias.len > 0,
+          st.router_probs.ptr, cfg.n_routed_experts, cfg.num_experts_per_tok,
+          cfg.norm_topk_prob, cfg.routed_scaling_factor,
+          top_idx.ptr, top_w.ptr
+        )
+        for si in 0..n_sel
+          eidx = top_idx[si]
+          ew = top_w[si]
+          ex = lw.experts[eidx]
+          if ex.up_proj.rows > 0 and ex.down_proj.rows > 0
+            model.run_linear(st.qpool, qm, ex.up_proj, st.xb.ptr, st.exp_buf.ptr)
+            model.relu2_inplace(st.exp_buf.ptr, ex.up_proj.rows)
+            model.run_linear(st.qpool, qm, ex.down_proj, st.exp_buf.ptr, st.exp_out.ptr)
+            for di in 0..cfg.dim
+              st.xb2[di] += ew * st.exp_out[di]
+            end
+          end
+        end
+      end
+      if lw.shared_up.rows > 0 and lw.shared_down.rows > 0
+        model.run_linear(st.qpool, qm, lw.shared_up, st.xb.ptr, st.sh_buf.ptr)
+        model.relu2_inplace(st.sh_buf.ptr, lw.shared_up.rows)
+        model.run_linear(st.qpool, qm, lw.shared_down, st.sh_buf.ptr, st.exp_out.ptr)
+        model.vec_add_inplace(st.xb2.ptr, st.exp_out.ptr, cfg.dim)
+      end
+      model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
+    end
+  end
+
+  model.rmsnorm(st.x.ptr, w.out_norm.ptr, st.xb.ptr, cfg.dim, eps)
+  model.run_linear(st.qpool, qm, w.lm_head, st.xb.ptr, st.logits.ptr)
+  st.pos += 1
+  Result[Bool, String].ok(true)
+end

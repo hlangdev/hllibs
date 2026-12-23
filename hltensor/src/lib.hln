@@ -12,6 +12,7 @@ import tokenizer
 import weights
 import sample
 import gpu
+import nemotron
 
 const quant_block_size: Usize = quant.quant_block_size
 const q8_block_bytes: Usize = quant.q8_block_bytes
@@ -357,4 +358,12 @@ end
 
 def open_tensor_gpu(device_index: I32 = -1) -> TensorGpu?
   gpu.open_tensor_gpu(device_index)
+end
+
+def parse_nemotron_config_json(src: String, max_ctx: Usize = 0) -> Result[NemotronConfig, String]
+  nemotron.parse_nemotron_config_json(src, max_ctx)
+end
+
+def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[NemotronWeights, String]
+  nemotron.load_nemotron_weights(model_path, quant_mode, threads, max_ctx)
 end

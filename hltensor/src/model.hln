@@ -8,6 +8,310 @@ import "std/time" as time
 import quant
 
 extern "C" def exp_f64(x: F64) -> F64 = "exp"
+extern "C" def tanh_f64(x: F64) -> F64 = "tanh"
+extern "C" def log_f64(x: F64) -> F64 = "log"
+
+@[nogc]
+def rmsnorm_noscale(x: Ptr[F32], out: Ptr[F32], n: Usize, eps: F32) -> Void
+  if n == 0
+    return
+  end
+  ss: F64 = 0.0
+  i: Usize = 0
+  while i < n
+    v = x[i].to_f64
+    ss += v * v
+    i += 1
+  end
+  mean_sq = (ss / n.to_f64) + eps.to_f64
+  inv_rms = (1.0 / math.sqrt(mean_sq)).to_f32
+  i = 0
+  while i < n
+    out[i] = x[i] * inv_rms
+    i += 1
+  end
+end
+
+@[nogc]
+def rmsnorm_unit_offset(x: Ptr[F32], weight: Ptr[F32], out: Ptr[F32], n: Usize, eps: F32) -> Void
+  if n == 0
+    return
+  end
+  ss: F64 = 0.0
+  i: Usize = 0
+  while i < n
+    v = x[i].to_f64
+    ss += v * v
+    i += 1
+  end
+  mean_sq = (ss / n.to_f64) + eps.to_f64
+  inv_rms = (1.0 / math.sqrt(mean_sq)).to_f32
+  i = 0
+  while i < n
+    out[i] = (1.0.to_f32 + weight[i]) * (x[i] * inv_rms)
+    i += 1
+  end
+end
+
+@[nogc]
+def relu2_inplace(x: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    v = x[i]
+    if v <= 0.0.to_f32
+      x[i] = 0.0.to_f32
+    else
+      x[i] = v * v
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def sigmoid_gate_inplace(out: Ptr[F32], gate: Ptr[F32], n_heads: Usize, head_dim: Usize, gate_len: Usize) -> Void
+  total = n_heads * head_dim
+  if gate_len == total
+    i: Usize = 0
+    while i < total
+      s = (1.0 / (1.0 + exp_f64(-gate[i].to_f64))).to_f32
+      out[i] = out[i] * s
+      i += 1
+    end
+  elsif gate_len == n_heads
+    h: Usize = 0
+    while h < n_heads
+      s = (1.0 / (1.0 + exp_f64(-gate[h].to_f64))).to_f32
+      base = h * head_dim
+      d: Usize = 0
+      while d < head_dim
+        out[base + d] = out[base + d] * s
+        d += 1
+      end
+      h += 1
+    end
+  end
+end
+
+@[nogc]
+def apply_logit_softcap_inplace(logits: Ptr[F32], n: Usize, multiplier: F64, softcap: F64) -> Void
+  if multiplier == 1.0 and softcap <= 0.0
+    return
+  end
+  i: Usize = 0
+  while i < n
+    v = logits[i].to_f64 * multiplier
+    if softcap > 0.0
+      v = softcap * tanh_f64(v / softcap)
+    end
+    logits[i] = v.to_f32
+    i += 1
+  end
+end
+
+@[nogc]
+def softplus_f64(x: F64) -> F64
+  if x > 20.0
+    return x
+  end
+  if x < -20.0
+    return exp_f64(x)
+  end
+  log_f64(1.0 + exp_f64(x))
+end
+
+# Single-token Mamba-2 SSM mixer step (after in_proj produces [z, x, B, C, dt]).
+# conv_state stores the last (conv_kernel - 1) vectors of length xbc_dim in row-major order [k, d].
+# ssm_state stores [n_heads, head_dim, state_size].
+# out_y receives [n_heads * head_dim] after RMSNormGated(y, z).
+@[nogc]
+def mamba2_step_nogc(
+  z: Ptr[F32],
+  xbc_in: Ptr[F32],
+  dt_raw: Ptr[F32],
+  conv_w: Ptr[F32],
+  conv_b: Ptr[F32],
+  has_conv_b: Bool,
+  a_log: Ptr[F32],
+  d_skip: Ptr[F32],
+  dt_bias: Ptr[F32],
+  norm_w: Ptr[F32],
+  conv_state: Ptr[F32],
+  ssm_state: Ptr[F32],
+  xbc_act: Ptr[F32],
+  out_y: Ptr[F32],
+  n_heads: Usize,
+  head_dim: Usize,
+  state_size: Usize,
+  n_groups: Usize,
+  conv_kernel: Usize,
+  rms_eps: F32
+) -> Void
+  ssm_dim = n_heads * head_dim
+  bc_dim = n_groups * state_size
+  xbc_dim = ssm_dim + bc_dim * 2
+  if conv_kernel == 0 or n_groups == 0
+    return
+  end
+  hist = conv_kernel - 1
+
+  # Shift causal conv1d ring buffer and compute depthwise conv + SiLU
+  d: Usize = 0
+  while d < xbc_dim
+    acc: F64 = 0.0
+    if has_conv_b
+      acc = conv_b[d].to_f64
+    end
+    w_row = &conv_w[d * conv_kernel]
+    k: Usize = 0
+    while k < hist
+      acc += conv_state[k * xbc_dim + d].to_f64 * w_row[k].to_f64
+      k += 1
+    end
+    cur_v = xbc_in[d]
+    acc += cur_v.to_f64 * w_row[hist].to_f64
+    # Update ring state (shift left by 1)
+    k = 0
+    while k + 1 < hist
+      conv_state[k * xbc_dim + d] = conv_state[(k + 1) * xbc_dim + d]
+      k += 1
+    end
+    if hist > 0
+      conv_state[(hist - 1) * xbc_dim + d] = cur_v
+    end
+    sig = 1.0 / (1.0 + exp_f64(-acc))
+    xbc_act[d] = (acc * sig).to_f32
+    d += 1
+  end
+
+  x_act = xbc_act
+  b_act = &xbc_act[ssm_dim]
+  c_act = &xbc_act[ssm_dim + bc_dim]
+  heads_per_group = n_heads / n_groups
+  if heads_per_group == 0
+    heads_per_group = 1
+  end
+
+  h: Usize = 0
+  while h < n_heads
+    grp = h / heads_per_group
+    if grp >= n_groups
+      grp = n_groups - 1
+    end
+    dt = softplus_f64(dt_raw[h].to_f64 + dt_bias[h].to_f64)
+    a_val = -exp_f64(a_log[h].to_f64)
+    dA = exp_f64(dt * a_val)
+    d_val = d_skip[h].to_f64
+    b_g = &b_act[grp * state_size]
+    c_g = &c_act[grp * state_size]
+    h_off = h * head_dim
+
+    p: Usize = 0
+    while p < head_dim
+      xp = x_act[h_off + p].to_f64
+      st = &ssm_state[(h_off + p) * state_size]
+      y_acc: F64 = 0.0
+      s: Usize = 0
+      while s < state_size
+        nv = st[s].to_f64 * dA + dt * b_g[s].to_f64 * xp
+        st[s] = nv.to_f32
+        y_acc += nv * c_g[s].to_f64
+        s += 1
+      end
+      y_acc += d_val * xp
+      # RMSNormGated gate multiplier: silu(z)
+      zv = z[h_off + p].to_f64
+      z_silu = zv / (1.0 + exp_f64(-zv))
+      out_y[h_off + p] = (y_acc * z_silu).to_f32
+      p += 1
+    end
+    h += 1
+  end
+
+  # Apply RMSNorm across the full ssm_dim (norm_before_gate=false order: silu(z) then RMSNorm * weight)
+  rmsnorm(out_y, norm_w, out_y, ssm_dim, rms_eps)
+end
+
+# Sigmoid + correction-bias top-k MoE routing (used by Nemotron-H / DeepSeek-style routers).
+# Selection uses (sigmoid(logit) + bias), while weights come from unbiased sigmoid(logit).
+@[nogc]
+def moe_route_sigmoid_topk(
+  logits: Ptr[F32],
+  bias: Ptr[F32],
+  has_bias: Bool,
+  probs: Ptr[F32],
+  n_experts: Usize,
+  top_k: Usize,
+  norm_topk: Bool,
+  scaling: F64,
+  out_idx: Ptr[Usize],
+  out_w: Ptr[F32]
+) -> Usize
+  if n_experts == 0 or top_k == 0
+    return 0
+  end
+  k = top_k
+  if k > n_experts
+    k = n_experts
+  end
+  i: Usize = 0
+  while i < n_experts
+    probs[i] = (1.0 / (1.0 + exp_f64(-logits[i].to_f64))).to_f32
+    i += 1
+  end
+
+  w_sum: F64 = 0.0
+  sel: Usize = 0
+  while sel < k
+    best_i: Usize = 0
+    best_s: F64 = -1000000000000000.0
+    found = false
+    j: Usize = 0
+    while j < n_experts
+      used = false
+      u: Usize = 0
+      while u < sel
+        if out_idx[u] == j
+          used = true
+          break
+        end
+        u += 1
+      end
+      if !used
+        sc = probs[j].to_f64
+        if has_bias
+          sc += bias[j].to_f64
+        end
+        if !found or sc > best_s
+          best_s = sc
+          best_i = j
+          found = true
+        end
+      end
+      j += 1
+    end
+    out_idx[sel] = best_i
+    wp = probs[best_i].to_f64
+    out_w[sel] = wp.to_f32
+    w_sum += wp
+    sel += 1
+  end
+
+  if norm_topk and w_sum > 0.0
+    inv = 1.0 / w_sum
+    s: Usize = 0
+    while s < k
+      out_w[s] = (out_w[s].to_f64 * inv * scaling).to_f32
+      s += 1
+    end
+  elsif scaling != 1.0
+    s: Usize = 0
+    while s < k
+      out_w[s] = (out_w[s].to_f64 * scaling).to_f32
+      s += 1
+    end
+  end
+  k
+end
 
 @[nogc]
 def rmsnorm(x: Ptr[F32], weight: Ptr[F32], out: Ptr[F32], n: Usize, eps: F32) -> Void
@@ -162,6 +466,80 @@ def apply_rope_neox(
 end
 
 @[nogc]
+def gqa_attention_decode_window(
+  q: Ptr[F32],
+  k_cache: Ptr[F32],
+  v_cache: Ptr[F32],
+  out: Ptr[F32],
+  n_heads: Usize,
+  n_kv_heads: Usize,
+  head_dim: Usize,
+  seq_len: Usize,
+  window_size: Usize,
+  q_scale: F32,
+  scores: Ptr[F32]
+) -> Void
+  if n_kv_heads == 0 or head_dim == 0 or seq_len == 0
+    return
+  end
+  kv_mul = n_heads / n_kv_heads
+  if kv_mul == 0
+    kv_mul = 1
+  end
+  kv_stride = n_kv_heads * head_dim
+  scale = q_scale
+  if scale <= 0.0.to_f32
+    scale = (1.0 / math.sqrt(head_dim.to_f64)).to_f32
+  end
+  start_t: Usize = 0
+  if window_size > 0 and seq_len > window_size
+    start_t = seq_len - window_size
+  end
+  eff_len = seq_len - start_t
+
+  h: Usize = 0
+  while h < n_heads
+    kv_h = h / kv_mul
+    q_h = &q[h * head_dim]
+    kv_h_off = kv_h * head_dim
+
+    t: Usize = 0
+    while t < eff_len
+      k_t = &k_cache[(start_t + t) * kv_stride + kv_h_off]
+      dot: F32 = 0.0.to_f32
+      d: Usize = 0
+      while d < head_dim
+        dot += q_h[d] * k_t[d]
+        d += 1
+      end
+      scores[t] = dot * scale
+      t += 1
+    end
+
+    softmax_inplace(scores, eff_len)
+
+    out_h = &out[h * head_dim]
+    d: Usize = 0
+    while d < head_dim
+      out_h[d] = 0.0.to_f32
+      d += 1
+    end
+    t = 0
+    while t < eff_len
+      a = scores[t]
+      v_t = &v_cache[(start_t + t) * kv_stride + kv_h_off]
+      d = 0
+      while d < head_dim
+        out_h[d] += a * v_t[d]
+        d += 1
+      end
+      t += 1
+    end
+    h += 1
+  end
+end
+
+@[nogc]
 def gqa_attention_decode(
   q: Ptr[F32],
   k_cache: Ptr[F32],
@@ -173,56 +551,7 @@ def gqa_attention_decode(
   seq_len: Usize,
   scores: Ptr[F32]
 ) -> Void
-  if n_kv_heads == 0 or head_dim == 0 or seq_len == 0
-    return
-  end
-  kv_mul = n_heads / n_kv_heads
-  if kv_mul == 0
-    kv_mul = 1
-  end
-  kv_stride = n_kv_heads * head_dim
-  inv_sqrt_hd = (1.0 / math.sqrt(head_dim.to_f64)).to_f32
-
-  h: Usize = 0
-  while h < n_heads
-    kv_h = h / kv_mul
-    q_h = &q[h * head_dim]
-    kv_h_off = kv_h * head_dim
-
-    t: Usize = 0
-    while t < seq_len
-      k_t = &k_cache[t * kv_stride + kv_h_off]
-      dot: F32 = 0.0.to_f32
-      d: Usize = 0
-      while d < head_dim
-        dot += q_h[d] * k_t[d]
-        d += 1
-      end
-      scores[t] = dot * inv_sqrt_hd
-      t += 1
-    end
-
-    softmax_inplace(scores, seq_len)
-
-    out_h = &out[h * head_dim]
-    d: Usize = 0
-    while d < head_dim
-      out_h[d] = 0.0.to_f32
-      d += 1
-    end
-    t = 0
-    while t < seq_len
-      a = scores[t]
-      v_t = &v_cache[t * kv_stride + kv_h_off]
-      d = 0
-      while d < head_dim
-        out_h[d] += a * v_t[d]
-        d += 1
-      end
-      t += 1
-    end
-    h += 1
-  end
+  gqa_attention_decode_window(q, k_cache, v_cache, out, n_heads, n_kv_heads, head_dim, seq_len, 0, 0.0.to_f32, scores)
 end
 
 @[nogc]
@@ -273,6 +602,13 @@ class TransformerConfig
   rms_norm_eps: F64
   rope_neox: Bool
   explicit_head_dim: Usize
+  sliding_window: Usize
+  qk_scale_factor: F64
+  output_multiplier: F64
+  final_logit_softcapping: F64
+  rmsnorm_unit_offset: Bool
+  use_embed_norm: Bool
+  use_weightless_qk_norm: Bool
 
   def initialize(
     @dim: Usize,
@@ -285,7 +621,14 @@ class TransformerConfig
     @rope_theta: F64 = 10000.0,
     @rms_norm_eps: F64 = 0.00001,
     @rope_neox: Bool = false,
-    @explicit_head_dim: Usize = 0
+    @explicit_head_dim: Usize = 0,
+    @sliding_window: Usize = 0,
+    @qk_scale_factor: F64 = 1.0,
+    @output_multiplier: F64 = 1.0,
+    @final_logit_softcapping: F64 = 0.0,
+    @rmsnorm_unit_offset: Bool = false,
+    @use_embed_norm: Bool = false,
+    @use_weightless_qk_norm: Bool = false
   )
   end
 
@@ -342,6 +685,9 @@ class TransformerLayerWeights
   bq: Slice[F32]
   bk: Slice[F32]
   bv: Slice[F32]
+  attn_gate: LinearStorage
+  is_sliding: Bool
+  use_rope: Bool
 
   def initialize(
     @attn_norm: Slice[F32],
@@ -357,6 +703,19 @@ class TransformerLayerWeights
     @bq = Heap.alloc_slice[F32](0)
     @bk = Heap.alloc_slice[F32](0)
     @bv = Heap.alloc_slice[F32](0)
+    @attn_gate = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @is_sliding = false
+    @use_rope = true
+  end
+
+  def set_attn_gate(wg: LinearStorage) -> Void
+    @attn_gate.free_mem()
+    @attn_gate = wg
+  end
+
+  def set_layer_attention(is_sliding: Bool, use_rope: Bool) -> Void
+    @is_sliding = is_sliding
+    @use_rope = use_rope
   end
 
   def set_qkv_bias(bq: Slice[F32], bk: Slice[F32], bv: Slice[F32]) -> Void
@@ -384,6 +743,7 @@ class TransformerLayerWeights
     @w1.free_mem()
     @w3.free_mem()
     @w2.free_mem()
+    @attn_gate.free_mem()
     if @bq.len > 0
       Heap.free_slice(@bq)
     end

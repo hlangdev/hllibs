@@ -1,8 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## 0.5.2
 
 ### Added
+- `hltensor` (`0.3.0`): Added `@[nogc]` hybrid-attention and state-space kernels (`rmsnorm_noscale`, `rmsnorm_unit_offset`, `gqa_attention_decode_window`, `sigmoid_gate_inplace`, `apply_logit_softcap_inplace`, `relu2_inplace`, `mamba2_step_nogc`, `moe_route_sigmoid_topk`), nested `text_config` parsing, multimodal prefix stripping (`model.language_model.*` / `language_model.model.*`) with vision-tower skipping, optional attention output gate (`self_attn.gate_proj.weight`), and standalone `nemotron_h` (`M`/`E`/`*` Mamba-2 + Squared-ReLU MoE + NoPE GQA) loader/forward runtime (`src/nemotron.hln`), with tests in `tests/hybrid_arch_test.hln`.
 - `hl_audio`: Added native pure-H HLAV (`.hlav`) v1 container and codec support (`src/hlav.hln`, re-exported from `src/lib.hln`) implementing Modes `0` (`HLAV-LMS`), `1` (`HLAV-MDCT`), and `2` (`HLAV-LOSSLESS`), IEEE 802.3 CRC32 verification (`hlav_crc32`, `hlav_verify`), header and `"HSKT"` seek-table parsing (`hlav_parse_header`, `hlav_parse_seek_table`), `HlavStream` chunked streaming decoder with O(log N) seek and gapless looping, `encode_hlav` / `decode_hlav` / `clip_from_hlav`, and magic-byte format auto-detection (`decode_audio_bytes`, `load_audio_file`) supporting HLAV alongside WAV, FLAC, and QOA.
 
 ## 0.5.1

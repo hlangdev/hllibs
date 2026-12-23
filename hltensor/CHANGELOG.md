@@ -1,11 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## 0.3.0
 
 ### License
 - Licensed under the Apache License, Version 2.0 (`Apache-2.0`, `Copyright (c) 2026 buntatoes`) in [LICENSE](LICENSE), [README.md](README.md), and source headers.
 
 ### Added
+- Hybrid attention, Muse-Glimmer text-only, and Nemotron-H support (`src/model.hln`, `src/weights.hln`, `src/nemotron.hln`, `src/lib.hln`): added `@[nogc]` kernels (`rmsnorm_noscale`, `rmsnorm_unit_offset`, `gqa_attention_decode_window` with sliding-window masking and custom `q_scale`, `sigmoid_gate_inplace`, `apply_logit_softcap_inplace`, `relu2_inplace`, `mamba2_step_nogc`, `moe_route_sigmoid_topk`), nested `text_config` parsing, multimodal prefix stripping (`model.language_model.*` / `language_model.model.*`) with vision-tower skipping, optional attention output gate (`self_attn.gate_proj.weight`), and standalone `nemotron_h` (`M`/`E`/`*` Mamba-2 + Squared-ReLU MoE + NoPE GQA) loader/forward runtime, with synthetic unit tests in `tests/hybrid_arch_test.hln`.
 - Byte-level GPT-2 and SentencePiece BPE tokenizer (`src/tokenizer.hln`) loading HuggingFace `tokenizer.json` (`model.vocab`, string and `[left, right]` merges, `added_tokens` special tokens, `encode`, `decode`, and `StreamingDecoder` holding incomplete UTF-8 byte tails across streamed tokens).
 - HuggingFace checkpoint loader and model runtime updates (`src/weights.hln`, `src/model.hln`, `src/safetensors.hln`): tensor `"shape"` parsing, configurable `rms_norm_eps`, optional `q_proj`/`k_proj`/`v_proj` biases, `apply_rope_neox` split-half RoPE, automatic linear fallback (`Q4_K_REP`/`Q8_K_REP` -> `Q4_0`/`Q8_0` -> `F32`) when tensor column counts are not super-block aligned, `tie_word_embeddings` support, and streaming per-tensor quantization into `TransformerWeights`.
 - Sampling and KV-cache generation loop (`src/sample.hln`): greedy argmax, temperature, min-heap Top-K, Top-P, Min-P, repetition penalty, deterministic seeded xorshift64 RNG, ChatML / LLaMA-3 prompt formatting, and `TransformerSession` multi-turn KV state re-exported via `src/lib.hln`.

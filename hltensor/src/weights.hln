@@ -27,6 +27,7 @@ const role_w2: I32 = 12
 const role_bq: I32 = 13
 const role_bk: I32 = 14
 const role_bv: I32 = 15
+const role_attn_gate: I32 = 16
 
 class CheckpointMeta
   cfg: TransformerConfig
@@ -34,13 +35,15 @@ class CheckpointMeta
   tie_word_embeddings: Bool
   bos_token_id: I64
   eos_token_ids: Array[Usize]
+  layer_types: Array[String]
 
   def initialize(
       @cfg: TransformerConfig,
       @arch_name: String,
       @tie_word_embeddings: Bool,
       @bos_token_id: I64,
-      @eos_token_ids: Array[Usize]
+      @eos_token_ids: Array[Usize],
+      @layer_types: Array[String] = Array[String].new()
     )
   end
 end
@@ -66,6 +69,7 @@ class LayerBuilder
   bq: Slice[F32]
   bk: Slice[F32]
   bv: Slice[F32]
+  attn_gate: LinearStorage
   has_attn_norm: Bool
   has_ffn_norm: Bool
   has_wq: Bool
@@ -91,6 +95,7 @@ class LayerBuilder
     @bq = Heap.alloc_slice[F32](0)
     @bk = Heap.alloc_slice[F32](0)
     @bv = Heap.alloc_slice[F32](0)
+    @attn_gate = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
     @has_attn_norm = false
     @has_ffn_norm = false
     @has_wq = false
@@ -133,6 +138,9 @@ class LayerBuilder
     if @bq.len > 0 or @bk.len > 0 or @bv.len > 0
       lw.set_qkv_bias(@bq, @bk, @bv)
     end
+    if @attn_gate.rows > 0
+      lw.set_attn_gate(@attn_gate)
+    end
     lw
   end
 
@@ -150,6 +158,7 @@ class LayerBuilder
     @w1.free_mem()
     @w3.free_mem()
     @w2.free_mem()
+    @attn_gate.free_mem()
     if @bq.len > 0
       Heap.free_slice(@bq)
     end
@@ -227,13 +236,52 @@ def push_unique_eos(out: Array[Usize], id: Usize) -> Void
   out.push(id)
 end
 
+def cfg_get_i64(cfg_obj: JsonValue, root: JsonValue, key: String) -> I64?
+  v = json.obj_get_i64(cfg_obj, key)
+  if v != nil
+    return v
+  end
+  json.obj_get_i64(root, key)
+end
+
+def cfg_get_f64(cfg_obj: JsonValue, root: JsonValue, key: String) -> F64?
+  v = obj_get_num_f64(cfg_obj, key)
+  if v != nil
+    return v
+  end
+  obj_get_num_f64(root, key)
+end
+
+def cfg_get_bool(cfg_obj: JsonValue, root: JsonValue, key: String) -> Bool?
+  v = json.obj_get_bool(cfg_obj, key)
+  if v != nil
+    return v
+  end
+  json.obj_get_bool(root, key)
+end
+
+def cfg_get_val(cfg_obj: JsonValue, root: JsonValue, key: String) -> JsonValue?
+  v = json.obj_get(cfg_obj, key)
+  if v != nil
+    return v
+  end
+  json.obj_get(root, key)
+end
+
 def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointMeta, String]
   root = json.parse(src)?
-  dim_opt = json.obj_get_i64(root, "hidden_size")
-  hidden_opt = json.obj_get_i64(root, "intermediate_size")
-  layers_opt = json.obj_get_i64(root, "num_hidden_layers")
-  heads_opt = json.obj_get_i64(root, "num_attention_heads")
-  vocab_opt = json.obj_get_i64(root, "vocab_size")
+  top_arch = json.obj_get_str(root, "model_type") ?? ""
+  tc = json.obj_get(root, "text_config")
+  cfg_obj = root
+  if tc != nil and json.as_obj(tc) != nil
+    cfg_obj = tc
+  end
+
+  dim_opt = cfg_get_i64(cfg_obj, root, "hidden_size")
+  hidden_opt = cfg_get_i64(cfg_obj, root, "intermediate_size")
+  layers_opt = cfg_get_i64(cfg_obj, root, "num_hidden_layers")
+  heads_opt = cfg_get_i64(cfg_obj, root, "num_attention_heads")
+  vocab_opt = cfg_get_i64(cfg_obj, root, "vocab_size")
 
   if dim_opt == nil or dim_opt <= 0
     return Result[CheckpointMeta, String].err("config.json missing valid 'hidden_size'")
@@ -258,13 +306,13 @@ def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointM
   vocab_size = vocab_opt.to_usize
 
   n_kv_heads = n_heads
-  kv_opt = json.obj_get_i64(root, "num_key_value_heads")
+  kv_opt = cfg_get_i64(cfg_obj, root, "num_key_value_heads")
   if kv_opt != nil and kv_opt > 0
     n_kv_heads = kv_opt.to_usize
   end
 
   explicit_hd: Usize = 0
-  hd_opt = json.obj_get_i64(root, "head_dim")
+  hd_opt = cfg_get_i64(cfg_obj, root, "head_dim")
   if hd_opt != nil and hd_opt > 0
     explicit_hd = hd_opt.to_usize
   end
@@ -273,7 +321,7 @@ def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointM
   end
 
   model_max_seq: Usize = 2048
-  ms_opt = json.obj_get_i64(root, "max_position_embeddings")
+  ms_opt = cfg_get_i64(cfg_obj, root, "max_position_embeddings")
   if ms_opt != nil and ms_opt > 0
     model_max_seq = ms_opt.to_usize
   end
@@ -287,32 +335,80 @@ def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointM
   end
 
   rope_theta = 10000.0
-  rt_opt = obj_get_num_f64(root, "rope_theta")
+  rt_opt = cfg_get_f64(cfg_obj, root, "rope_theta")
   if rt_opt != nil and rt_opt > 0.0
     rope_theta = rt_opt
   end
 
   rms_eps = 0.00001
-  eps_opt = obj_get_num_f64(root, "rms_norm_eps")
+  eps_opt = cfg_get_f64(cfg_obj, root, "rms_norm_eps")
   if eps_opt != nil and eps_opt > 0.0
     rms_eps = eps_opt
   end
 
   tied = false
-  tie_opt = json.obj_get_bool(root, "tie_word_embeddings")
+  tie_opt = cfg_get_bool(cfg_obj, root, "tie_word_embeddings")
   if tie_opt != nil
     tied = tie_opt
   end
 
-  arch = json.obj_get_str(root, "model_type") ?? "llama"
+  arch = top_arch
+  if arch.len == 0
+    arch = json.obj_get_str(cfg_obj, "model_type") ?? "llama"
+  end
+  arch_low = str.to_lower(arch)
+  is_muse_glimmer = arch_low == "muse_glimmer" or str.to_lower(json.obj_get_str(cfg_obj, "model_type") ?? "") == "muse_glimmer"
+
+  sliding_win: Usize = 0
+  sw_opt = cfg_get_i64(cfg_obj, root, "sliding_window")
+  if sw_opt != nil and sw_opt > 0
+    sliding_win = sw_opt.to_usize
+  elsif is_muse_glimmer
+    sliding_win = 2048
+  end
+
+  qk_scale = 1.0
+  qks_opt = cfg_get_f64(cfg_obj, root, "qk_scale_factor")
+  if qks_opt != nil and qks_opt > 0.0
+    qk_scale = qks_opt
+  end
+
+  out_mult = 1.0
+  om_opt = cfg_get_f64(cfg_obj, root, "output_multiplier")
+  if om_opt != nil and om_opt > 0.0
+    out_mult = om_opt
+  end
+
+  softcap = 0.0
+  sc_opt = cfg_get_f64(cfg_obj, root, "final_logit_softcapping")
+  if sc_opt != nil and sc_opt > 0.0
+    softcap = sc_opt
+  end
+
+  layer_types = Array[String].new()
+  lt_v = cfg_get_val(cfg_obj, root, "layer_types")
+  if lt_v != nil
+    lt_arr = json.as_arr(lt_v)
+    if lt_arr != nil
+      li: Usize = 0
+      while li < lt_arr.len
+        ls = json.as_str(lt_arr[li])
+        if ls != nil
+          layer_types.push(ls)
+        end
+        li += 1
+      end
+    end
+  end
+
   bos_id: I64 = -1
-  bos_opt = json.obj_get_i64(root, "bos_token_id")
+  bos_opt = cfg_get_i64(cfg_obj, root, "bos_token_id")
   if bos_opt != nil and bos_opt >= 0
     bos_id = bos_opt
   end
 
   eos_ids = Array[Usize].new()
-  eos_v = json.obj_get(root, "eos_token_id")
+  eos_v = cfg_get_val(cfg_obj, root, "eos_token_id")
   if eos_v != nil
     single_eos = json.as_i64(eos_v)
     if single_eos != nil and single_eos >= 0
@@ -343,11 +439,18 @@ def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointM
     rope_theta,
     rms_eps,
     true,
-    explicit_hd
+    explicit_hd,
+    sliding_win,
+    qk_scale,
+    out_mult,
+    softcap,
+    is_muse_glimmer,
+    is_muse_glimmer,
+    is_muse_glimmer
   )
 
   Result[CheckpointMeta, String].ok(
-    CheckpointMeta.new(cfg, arch, tied, bos_id, eos_ids)
+    CheckpointMeta.new(cfg, arch, tied, bos_id, eos_ids, layer_types)
   )
 end
 
@@ -359,14 +462,27 @@ def load_config_json(cfg_path: String, max_ctx: Usize = 0) -> Result[CheckpointM
   parse_config_json_str(txt_opt, max_ctx)
 end
 
+def is_ignored_multimodal_tensor(name: String) -> Bool
+  str.starts_with(name, "vision_tower.") or str.starts_with(name, "model.vision_tower.") or str.starts_with(name, "multi_modal_projector.") or str.starts_with(name, "model.multi_modal_projector.") or str.starts_with(name, "visual.") or str.starts_with(name, "model.visual.")
+end
+
 def strip_model_prefix(name: String) -> String
-  if str.starts_with(name, "model.")
+  if str.starts_with(name, "model.language_model.")
+    return name.slice(21, name.len).to_string
+  elsif str.starts_with(name, "language_model.model.")
+    return name.slice(21, name.len).to_string
+  elsif str.starts_with(name, "language_model.")
+    return name.slice(15, name.len).to_string
+  elsif str.starts_with(name, "model.")
     return name.slice(6, name.len).to_string
   end
   name
 end
 
 def classify_tensor_role(raw_name: String) -> TensorRole
+  if is_ignored_multimodal_tensor(raw_name)
+    return TensorRole.new(role_ignore, 0)
+  end
   s = strip_model_prefix(raw_name)
   if s == "embed_tokens.weight" or s == "tok_embeddings.weight"
     return TensorRole.new(role_embed, 0)
@@ -416,6 +532,8 @@ def classify_tensor_role(raw_name: String) -> TensorRole
     return TensorRole.new(role_bk, layer_idx)
   elsif sub == "self_attn.v_proj.bias"
     return TensorRole.new(role_bv, layer_idx)
+  elsif sub == "self_attn.gate_proj.weight"
+    return TensorRole.new(role_attn_gate, layer_idx)
   elsif sub == "mlp.gate_proj.weight"
     return TensorRole.new(role_w1, layer_idx)
   elsif sub == "mlp.up_proj.weight"
@@ -568,6 +686,14 @@ def load_layer_tensor(
   elsif rk == role_w2
     rows = dim
     cols = hidden_dim
+  elsif rk == role_attn_gate
+    if t.shape.len == 2
+      rows = t.shape[0]
+      cols = t.shape[1]
+    else
+      rows = q_dim
+      cols = dim
+    end
   else
     return nil
   end
@@ -606,6 +732,9 @@ def load_layer_tensor(
       lb.w2.free_mem()
       lb.w2 = mat
       lb.has_w2 = true
+    elsif rk == role_attn_gate
+      lb.attn_gate.free_mem()
+      lb.attn_gate = mat
     end
   end
   nil
@@ -760,12 +889,26 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
   layers = Array[TransformerLayerWeights].new()
   total_bytes: I64 = (embed_tokens.len * 4 + out_norm.len * 4).to_i64 + lm_head.byte_len()
   bi: Usize = 0
+  arch_low = str.to_lower(meta.arch_name)
+  is_muse = arch_low == "muse_glimmer"
   while bi < builders.len
     lb = builders[bi]
     lw = lb.to_layer_weights()
+    if bi < meta.layer_types.len
+      lt = str.to_lower(meta.layer_types[bi])
+      slid = (lt == "sliding_attention")
+      if is_muse
+        lw.set_layer_attention(slid, slid)
+      else
+        lw.set_layer_attention(slid, true)
+      end
+    elsif is_muse
+      slid = (bi % 4) != 3
+      lw.set_layer_attention(slid, slid)
+    end
     total_bytes += (lw.attn_norm.len * 4 + lw.ffn_norm.len * 4 + lw.bq.len * 4 + lw.bk.len * 4 + lw.bv.len * 4).to_i64
     total_bytes += lw.wq.byte_len() + lw.wk.byte_len() + lw.wv.byte_len() + lw.wo.byte_len()
-    total_bytes += lw.w1.byte_len() + lw.w3.byte_len() + lw.w2.byte_len()
+    total_bytes += lw.w1.byte_len() + lw.w3.byte_len() + lw.w2.byte_len() + lw.attn_gate.byte_len()
     layers.push(lw)
     bi += 1
   end
