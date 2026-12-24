@@ -13,6 +13,8 @@ import "../src/model" as model
 import "../src/tokenizer" as tok
 import "../src/weights" as weights
 import "../src/sample" as sample
+import "../src/gpu" as gpu_mod
+import "hlgpu/device"
 
 def next_rng(s: Ptr[U64]) -> U64
   x = s.*
@@ -1606,6 +1608,80 @@ def test_checkpoint_load_and_end_to_end_generate() -> Void
             when .ok(g4)
               test.assert(g4.token_ids.len == 5, "Q4_K_REP generated 5 tokens")
             end
+
+            # Pack checkpoint into both lossless HLT1 (.hlt) and pre-quantized Q4_K_REP (.hlt),
+            # remove the .safetensors file, and verify direct .hlt loading + --quant hlt1 + --lossless-heads.
+            hlt_lossless_path = path.join(dir_path, "model.hlt")
+            hlt_q4_path = path.join(dir_path, "model_q4.hlt")
+            match hlt.pack_safetensors_file(st_path, true, hlt_lossless_path, 2)
+            when .err(e)
+              test.fail("pack_safetensors_file HLT1 failed: #{e}")
+            when .ok(_)
+            end
+            match hlt.pack_safetensors_quant_file(st_path, false, hlt_q4_path, hlt.gemv_mode_q4k_rep, 2)
+            when .err(e)
+              test.fail("pack_safetensors_quant_file Q4_K_REP failed: #{e}")
+            when .ok(_)
+            end
+            _ = fs.remove(st_path)
+
+            # 1) Direct lossless .hlt -> gemv_mode_hlt1 (GPU-first compressed BF16) must match BF16/F32 reference
+            match hlt.load_transformer_weights(hlt_lossless_path, hlt.gemv_mode_hlt1, 4, 32, false)
+            when .err(e)
+              test.fail("direct .hlt HLT1 load failed: #{e}")
+            when .ok(wh)
+              defer wh.free_mem()
+              sh = hlt.new_transformer_session(wh, 4)
+              defer sh.free_mem()
+              match hlt.generate_from_session(sh, ltok, pids, 5, greedy, false)
+              when .err(e)
+                test.fail("direct .hlt HLT1 generate failed: #{e}")
+              when .ok(gh)
+                lm_h = hlt.compare_f32_tensors(s_f32.logits.ptr, sh.logits.ptr, vocab)
+                test.assert(lm_h.cosine_sim > 0.9999, "direct .hlt lossless HLT1 logits cosine > 0.9999 vs F32")
+                ti: Usize = 0
+                while ti < 5
+                  test.assert(gh.token_ids[ti] == g32.token_ids[ti], "direct .hlt HLT1 greedy token matches F32")
+                  ti += 1
+                end
+              end
+            end
+
+            # 2) Direct pre-quantized Q4_K_REP .hlt zero-unpack load + --lossless-heads mixed precision
+            match hlt.load_transformer_weights(hlt_q4_path, hlt.gemv_mode_q4k_rep, 4, 32, false)
+            when .err(e)
+              test.fail("direct pre-quantized .hlt load failed: #{e}")
+            when .ok(wq_dir)
+              defer wq_dir.free_mem()
+              sq_dir = hlt.new_transformer_session(wq_dir, 4)
+              defer sq_dir.free_mem()
+              match hlt.generate_from_session(sq_dir, ltok, pids, 5, greedy, false)
+              when .err(e)
+                test.fail("direct pre-quantized .hlt generate failed: #{e}")
+              when .ok(gqd)
+                test.assert(gqd.token_ids.len == 5, "direct pre-quantized .hlt generated 5 tokens")
+              end
+            end
+
+            match hlt.load_transformer_weights(hlt_lossless_path, hlt.gemv_mode_q4k_rep, 4, 32, true)
+            when .err(e)
+              test.fail("mixed --lossless-heads .hlt load failed: #{e}")
+            when .ok(w_mix)
+              defer w_mix.free_mem()
+              test.assert(w_mix.lm_head.eff_mode == hlt.gemv_mode_hlt1, "lossless_heads promotes lm_head to HLT1")
+              test.assert(w_mix.layers[0].wq.eff_mode == hlt.gemv_mode_q4k_rep, "lossless_heads keeps body layers Q4_K_REP")
+              s_mix = hlt.new_transformer_session(w_mix, 4)
+              defer s_mix.free_mem()
+              match hlt.generate_from_session(s_mix, ltok, pids, 3, greedy, false)
+              when .err(e)
+                test.fail("mixed --lossless-heads generate failed: #{e}")
+              when .ok(gm)
+                test.assert(gm.token_ids.len == 3, "mixed --lossless-heads generated 3 tokens")
+              end
+            end
+
+            _ = fs.remove(hlt_lossless_path)
+            _ = fs.remove(hlt_q4_path)
           end
         end
       end
@@ -2043,5 +2119,415 @@ def test_hlgpu_tensor_backend_parity() -> Void
     end
     test.assert(d < 0.002.to_f32, "gpu rope matches model.apply_rope")
     i += 1
+  end
+
+  # 4. K-quant (Q8_K, Q4_K, Q8_K_REP, Q4_K_REP) GEMV parity against CPU reference
+  k_rows: Usize = 24
+  k_cols: Usize = 512
+  k_blocks = k_cols / quant.super_block_size
+  kw_f32 = Heap.alloc_slice[F32](k_rows * k_cols)
+  kx_f32 = Heap.alloc_slice[F32](k_cols)
+  ky_gpu = Heap.alloc_slice[F32](k_rows)
+  kq8_buf = Heap.alloc_slice[U8](k_rows * k_blocks * quant.q8k_block_bytes)
+  kq4_buf = Heap.alloc_slice[U8](k_rows * k_blocks * quant.q4k_block_bytes)
+  kq8r_buf = Heap.alloc_slice[U8](k_rows * k_blocks * quant.rep_q8k_block_bytes)
+  kq4r_buf = Heap.alloc_slice[U8](k_rows * k_blocks * quant.rep_q4k_block_bytes)
+  kx_q8k = Heap.alloc_slice[U8](k_blocks * quant.q8k_block_bytes)
+  k_deq = Heap.alloc_slice[F32](k_cols)
+  defer Heap.free_slice(kw_f32)
+  defer Heap.free_slice(kx_f32)
+  defer Heap.free_slice(ky_gpu)
+  defer Heap.free_slice(kq8_buf)
+  defer Heap.free_slice(kq4_buf)
+  defer Heap.free_slice(kq8r_buf)
+  defer Heap.free_slice(kq4r_buf)
+  defer Heap.free_slice(kx_q8k)
+  defer Heap.free_slice(k_deq)
+
+  i = 0
+  while i < k_rows * k_cols
+    rv = next_rng(&rng)
+    kw_f32[i] = (((rv & 255).to_i32 - 128).to_f32) * 0.012.to_f32
+    i += 1
+  end
+  i = 0
+  while i < k_cols
+    rv = next_rng(&rng)
+    kx_f32[i] = (((rv & 255).to_i32 - 128).to_f32) * 0.018.to_f32
+    i += 1
+  end
+
+  quant.quantize_q8k_range(kw_f32.ptr, 0, k_rows * k_blocks, kq8_buf.ptr)
+  quant.quantize_q4k_range(kw_f32.ptr, 0, k_rows * k_blocks, kq4_buf.ptr)
+  quant.repack_q8k_range(kq8_buf.ptr, 0, k_rows * k_blocks, kq8r_buf.ptr)
+  quant.repack_q4k_range(kq4_buf.ptr, 0, k_rows * k_blocks, kq4r_buf.ptr)
+  quant.quantize_q8k_range(kx_f32.ptr, 0, k_blocks, kx_q8k.ptr)
+
+  test.assert(gpu.gemv_q8_k(kq8_buf.ptr, kx_f32.ptr, ky_gpu.ptr, k_rows, k_cols), "gpu.gemv_q8_k ok")
+  r = 0
+  while r < k_rows
+    row_q = &kq8_buf.ptr[r * k_blocks * quant.q8k_block_bytes]
+    # Exact dequantized F32 dot reference
+    quant.dequantize_q8k_rep(&kq8r_buf.ptr[r * k_blocks * quant.rep_q8k_block_bytes], k_cols, k_deq.ptr)
+    cpu_v: F32 = 0.0.to_f32
+    c: Usize = 0
+    while c < k_cols
+      cpu_v += k_deq[c] * kx_f32[c]
+      c += 1
+    end
+    diff = ky_gpu[r] - cpu_v
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.005.to_f32, "gpu Q8_K GEMV matches dequantized F32 dot")
+    # Confirm any gap vs quantized Q8_K*Q8_K CPU dot matches x-quantization error
+    cpu_q = quant.dot_q8k_q8k(row_q, kx_q8k.ptr, k_cols)
+    diff_q = ky_gpu[r] - cpu_q
+    if diff_q < 0.0.to_f32
+      diff_q = 0.0.to_f32 - diff_q
+    end
+    xq_err = cpu_v - cpu_q
+    if xq_err < 0.0.to_f32
+      xq_err = 0.0.to_f32 - xq_err
+    end
+    test.assert(diff_q <= xq_err + 0.005.to_f32, "gpu Q8_K GEMV agrees with CPU Q8_K*Q8_K dot within x-quant error")
+    r += 1
+  end
+
+  test.assert(gpu.gemv_q8_k_rep(kq8r_buf.ptr, kx_f32.ptr, ky_gpu.ptr, k_rows, k_cols), "gpu.gemv_q8_k_rep ok")
+  r = 0
+  while r < k_rows
+    quant.dequantize_q8k_rep(&kq8r_buf.ptr[r * k_blocks * quant.rep_q8k_block_bytes], k_cols, k_deq.ptr)
+    cpu_v: F32 = 0.0.to_f32
+    c: Usize = 0
+    while c < k_cols
+      cpu_v += k_deq[c] * kx_f32[c]
+      c += 1
+    end
+    diff = ky_gpu[r] - cpu_v
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.005.to_f32, "gpu Q8_K_REP GEMV matches dequantized F32 dot")
+    r += 1
+  end
+
+  test.assert(gpu.gemv_q4_k(kq4_buf.ptr, kx_f32.ptr, ky_gpu.ptr, k_rows, k_cols), "gpu.gemv_q4_k ok")
+  r = 0
+  while r < k_rows
+    row_q = &kq4_buf.ptr[r * k_blocks * quant.q4k_block_bytes]
+    cpu_v = quant.dot_q4k_f32(row_q, kx_f32.ptr, k_cols)
+    diff = ky_gpu[r] - cpu_v
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.005.to_f32, "gpu Q4_K GEMV matches CPU dot_q4k_f32")
+    r += 1
+  end
+
+  test.assert(gpu.gemv_q4_k_rep(kq4r_buf.ptr, kx_f32.ptr, ky_gpu.ptr, k_rows, k_cols), "gpu.gemv_q4_k_rep ok")
+  r = 0
+  while r < k_rows
+    row_q = &kq4_buf.ptr[r * k_blocks * quant.q4k_block_bytes]
+    cpu_v = quant.dot_q4k_f32(row_q, kx_f32.ptr, k_cols)
+    diff = ky_gpu[r] - cpu_v
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.005.to_f32, "gpu Q4_K_REP GEMV matches CPU dot_q4k_f32")
+    r += 1
+  end
+end
+
+def make_mock_gpu_info(name: String, vendor_id: U32, dtype: U32, vram_mib: U64) -> GpuDeviceInfo
+  GpuDeviceInfo.new(
+    name,
+    vendor_id,
+    0x1234,
+    dtype,
+    gpu_device_type_label(dtype),
+    1,
+    3,
+    0,
+    vram_mib * 1048576.to_u64,
+    134217728,
+    128,
+    32768,
+    65535,
+    65535,
+    65535,
+    1024,
+    1024,
+    1024,
+    64,
+    64,
+    0,
+    16,
+    1.0.to_f32,
+    64,
+    32,
+    0,
+    true,
+    true,
+    true
+  )
+end
+
+def test_gpu_vendor_detection_and_cpu_fallback() -> Void
+  # 1. Vendor identification for NVIDIA, AMD, Intel, Apple, Qualcomm, Mesa software
+  test.assert(gpu_vendor_name(0x10DE) == "NVIDIA", "detect NVIDIA vendor id")
+  test.assert(gpu_vendor_name(0x1002) == "AMD", "detect AMD ATI vendor id")
+  test.assert(gpu_vendor_name(0x1022) == "AMD", "detect AMD vendor id")
+  test.assert(gpu_vendor_name(0x8086) == "Intel", "detect Intel vendor id")
+  test.assert(gpu_vendor_name(0x106B) == "Apple", "detect Apple vendor id")
+  test.assert(gpu_vendor_name(0x5143) == "Qualcomm", "detect Qualcomm vendor id")
+  test.assert(gpu_vendor_name(0x10005) == "Mesa (Software)", "detect Mesa software vendor id")
+
+  # 2. Hardware vs software classification and auto-selection ranking
+  d_llvmpipe = make_mock_gpu_info("llvmpipe", 0x10005, 4, 65536)
+  d_virt = make_mock_gpu_info("VirtIO GPU", 0x1AF4, 3, 8192)
+  d_intel_igpu = make_mock_gpu_info("Intel Iris Xe", 0x8086, 1, 8192)
+  d_intel_arc = make_mock_gpu_info("Intel Arc A770", 0x8086, 2, 16384)
+  d_amd_8g = make_mock_gpu_info("AMD Radeon RX 7600", 0x1002, 2, 8192)
+  d_amd_20g = make_mock_gpu_info("AMD Radeon RX 7900 XT", 0x1002, 2, 20480)
+  d_nvidia_24g = make_mock_gpu_info("NVIDIA GeForce RTX 4090", 0x10DE, 2, 24576)
+
+  test.assert(!gpu_is_hardware_device(d_llvmpipe.device_type, d_llvmpipe.vendor_id), "llvmpipe is not hardware GPU")
+  test.assert(!gpu_is_hardware_device(d_virt.device_type, d_virt.vendor_id), "virtual GPU is not hardware GPU")
+  test.assert(gpu_is_hardware_device(d_intel_igpu.device_type, d_intel_igpu.vendor_id), "Intel iGPU is hardware GPU")
+  test.assert(gpu_is_hardware_device(d_intel_arc.device_type, d_intel_arc.vendor_id), "Intel Arc is hardware GPU")
+  test.assert(gpu_is_hardware_device(d_amd_20g.device_type, d_amd_20g.vendor_id), "AMD dGPU is hardware GPU")
+  test.assert(gpu_is_hardware_device(d_nvidia_24g.device_type, d_nvidia_24g.vendor_id), "NVIDIA dGPU is hardware GPU")
+
+  only_sw: Array[GpuDeviceInfo] = [d_llvmpipe, d_virt]
+  test.assert(gpu_mod.select_best_tensor_gpu_index(only_sw) == -1, "all-software list falls back to CPU (-1)")
+
+  intel_mix: Array[GpuDeviceInfo] = [d_llvmpipe, d_intel_igpu, d_intel_arc]
+  test.assert(gpu_mod.select_best_tensor_gpu_index(intel_mix) == 2, "Intel Arc discrete beats Intel iGPU and llvmpipe")
+
+  amd_vs_intel: Array[GpuDeviceInfo] = [d_intel_igpu, d_amd_8g, d_intel_arc]
+  test.assert(gpu_mod.select_best_tensor_gpu_index(amd_vs_intel) == 2, "16GB Intel Arc beats 8GB AMD dGPU and Intel iGPU")
+
+  full_mix: Array[GpuDeviceInfo] = [d_llvmpipe, d_intel_igpu, d_amd_8g, d_intel_arc, d_amd_20g, d_nvidia_24g]
+  test.assert(gpu_mod.select_best_tensor_gpu_index(full_mix) == 5, "24GB NVIDIA dGPU beats 20GB AMD, 16GB Intel Arc, 8GB AMD, iGPU, llvmpipe")
+
+  # 3. Live enumeration & GPU-first / CPU-backup execution parity
+  live_devs = gpu_mod.list_tensor_gpus()
+  hw_count: Usize = 0
+  li: Usize = 0
+  while li < live_devs.len
+    if live_devs[li].is_hardware_gpu
+      hw_count += 1
+    else
+      test.assert(live_devs[li].score == -1, "non-hardware live device excluded from auto-select")
+    end
+    li += 1
+  end
+
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if hw_count == 0
+    test.assert(tgpu_opt == nil, "no hardware GPU -> open_tensor_gpu returns nil for CPU fallback")
+    return
+  end
+  test.assert(tgpu_opt != nil, "hardware GPU present -> open_tensor_gpu selects it")
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+  test.assert(tgpu.is_hardware_gpu(), "auto-selected GPU is a hardware GPU")
+
+  # Verify run_linear GPU-first resident path matches CPU backup path
+  rows: Usize = 16
+  cols: Usize = 256
+  wf = Heap.alloc_slice[F32](rows * cols)
+  xv = Heap.alloc_slice[F32](cols)
+  y_gpu = Heap.alloc_slice[F32](rows)
+  y_cpu = Heap.alloc_slice[F32](rows)
+  empty_q = Heap.alloc_slice[U8](0)
+  defer Heap.free_slice(wf)
+  defer Heap.free_slice(xv)
+  defer Heap.free_slice(y_gpu)
+  defer Heap.free_slice(y_cpu)
+  defer Heap.free_slice(empty_q)
+
+  rng: U64 = 0xCAFEBABE12345678.to_u64
+  i: Usize = 0
+  while i < rows * cols
+    wf[i] = (((next_rng(&rng) & 255).to_i32 - 128).to_f32) * 0.01.to_f32
+    i += 1
+  end
+  i = 0
+  while i < cols
+    xv[i] = (((next_rng(&rng) & 255).to_i32 - 128).to_f32) * 0.02.to_f32
+    i += 1
+  end
+
+  mat = model.LinearStorage.new(wf, empty_q, rows, cols, quant.gemv_mode_f32)
+  qpool = quant.QuantPool.new(4)
+  defer qpool.shutdown()
+
+  model.run_linear(qpool, quant.gemv_mode_f32, mat, xv.ptr, y_gpu.ptr, tgpu)
+  test.assert(mat.gpu_buf != nil, "run_linear auto-uploaded weight matrix to GPU")
+  model.run_linear(qpool, quant.gemv_mode_f32, mat, xv.ptr, y_cpu.ptr, nil)
+  r: Usize = 0
+  while r < rows
+    diff = y_gpu[r] - y_cpu[r]
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.002.to_f32, "run_linear GPU-first matches CPU backup")
+    r += 1
+  end
+  mat.detach_gpu(tgpu)
+end
+
+def test_hlg1_lossless_cpu_and_gpu_gemv() -> Void
+  rows: Usize = 16
+  cols: Usize = 512 # 2 super-blocks per row = 32 super-blocks total
+  n_elems = rows * cols
+  raw_bf16 = Heap.alloc_slice[U8](n_elems * 2)
+  rebuilt_bf16 = Heap.alloc_slice[U8](n_elems * 2)
+  ref_f32 = Heap.alloc_slice[F32](n_elems)
+  deq_f32 = Heap.alloc_slice[F32](n_elems)
+  xv = Heap.alloc_slice[F32](cols)
+  y_cpu = Heap.alloc_slice[F32](rows)
+  y_gpu = Heap.alloc_slice[F32](rows)
+  defer Heap.free_slice(raw_bf16)
+  defer Heap.free_slice(rebuilt_bf16)
+  defer Heap.free_slice(ref_f32)
+  defer Heap.free_slice(deq_f32)
+  defer Heap.free_slice(xv)
+  defer Heap.free_slice(y_cpu)
+  defer Heap.free_slice(y_gpu)
+
+  # Populate super-blocks exercising all 4 modes:
+  # - rows 0..1: all +0.0 (sb_zero)
+  # - rows 2..5: tight 2-exponent cluster (sb_pal2) + -0.0 and subnormal edge values
+  # - rows 6..13: Gaussian-like 6-octave distribution (sb_pal3)
+  # - rows 14..15: high-entropy uniform random exponents across 0..240 (sb_raw fallback)
+  rng: U64 = 0x71F2E3D4C5B6A798.to_u64
+  r: Usize = 0
+  while r < rows
+    c: Usize = 0
+    while c < cols
+      idx = r * cols + c
+      u16_v: U16 = 0
+      if r < 2
+        u16_v = 0
+      elsif r < 6
+        rv = next_rng(&rng)
+        sign = ((rv >> 15) & 1).to_u32
+        exp = (123 + (rv & 1)).to_u32
+        mant = ((rv >> 16) & 0x7F).to_u32
+        u16_v = ((sign << 15) | (exp << 7) | mant).to_u16
+        if c == 7
+          u16_v = 0x8000.to_u16 # -0.0 must not collapse to +0.0
+        elsif c == 19
+          u16_v = 0x003A.to_u16 # BF16 subnormal
+        end
+      elsif r < 14
+        acc = 0.0
+        k: I32 = 0
+        while k < 4
+          rv = next_rng(&rng)
+          acc += (((rv >> 11).to_f64 / 9007199254740992.0) - 0.5)
+          k += 1
+        end
+        u16_v = plane.f32_to_bf16((acc * 0.25).to_f32)
+      else
+        rv = next_rng(&rng)
+        sign = ((rv >> 15) & 1).to_u32
+        exp = ((rv >> 4) % 240).to_u32
+        mant = ((rv >> 17) & 0x7F).to_u32
+        u16_v = ((sign << 15) | (exp << 7) | mant).to_u16
+      end
+      plane.write_u16_le(raw_bf16.ptr, idx * 2, u16_v)
+      ref_f32[idx] = plane.bf16_to_f32(u16_v)
+      c += 1
+    end
+    r += 1
+  end
+
+  c: Usize = 0
+  while c < cols
+    rv = next_rng(&rng)
+    xv[c] = (((rv & 255).to_i32 - 128).to_f32) * 0.015.to_f32
+    c += 1
+  end
+
+  hlg = hlt.pack_hlg1_from_bf16(raw_bf16.ptr, rows, cols)
+  defer Heap.free_slice(hlg)
+  test.assert(hlg.len > 32 and hlg.len < raw_bf16.len, "HLG1 compresses mixed BF16 matrix below raw BF16 size")
+
+  # Also check compression ratio on pure Gaussian BF16 matrix (16x512 = 16,384 B raw BF16)
+  gauss_bf16 = Heap.alloc_slice[U8](n_elems * 2)
+  defer Heap.free_slice(gauss_bf16)
+  gi: Usize = 0
+  while gi < n_elems
+    acc = 0.0
+    k: I32 = 0
+    while k < 4
+      rv = next_rng(&rng)
+      acc += (((rv >> 11).to_f64 / 9007199254740992.0) - 0.5)
+      k += 1
+    end
+    plane.write_u16_le(gauss_bf16.ptr, gi * 2, plane.f32_to_bf16((acc * 0.1).to_f32))
+    gi += 1
+  end
+  hlg_gauss = hlt.pack_hlg1_from_bf16(gauss_bf16.ptr, rows, cols)
+  defer Heap.free_slice(hlg_gauss)
+  test.assert(hlg_gauss.len * 100 <= gauss_bf16.len * 73, "HLG1 dense Gaussian ratio <= 73% of BF16")
+
+  # 100% bit-exact BF16 and F32 round-trip verification
+  test.assert(hlt.unpack_hlg1_to_bf16(hlg.ptr, n_elems, rebuilt_bf16.ptr), "unpack_hlg1_to_bf16 ok")
+  bi: Usize = 0
+  while bi < raw_bf16.len
+    test.assert(rebuilt_bf16[bi] == raw_bf16[bi], "HLG1 BF16 byte-for-byte bit-exact roundtrip")
+    bi += 1
+  end
+  test.assert(hlt.dequantize_hlg1(hlg.ptr, n_elems, deq_f32.ptr), "dequantize_hlg1 ok")
+  ei: Usize = 0
+  while ei < n_elems
+    test.assert(bitcast[U32](deq_f32[ei]) == bitcast[U32](ref_f32[ei]), "dequantize_hlg1 bit-exact F32")
+    ei += 1
+  end
+
+  # CPU compressed-domain GEMV parity against exact BF16->F32 dot reference
+  empty_f = Heap.alloc_slice[F32](0)
+  defer Heap.free_slice(empty_f)
+  hlt.gemv_dispatch(hlt.gemv_mode_hlt1, empty_f.ptr, hlg.ptr, xv.ptr, y_cpu.ptr, rows, cols, 4)
+  r = 0
+  while r < rows
+    ref_dot: F32 = 0.0.to_f32
+    c = 0
+    while c < cols
+      ref_dot += ref_f32[r * cols + c] * xv[c]
+      c += 1
+    end
+    diff = y_cpu[r] - ref_dot
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff <= ( quant.fabs_f32(ref_dot) * 0.0001.to_f32 + 0.0005.to_f32 ), "CPU HLG1 GEMV matches exact BF16 reference")
+    r += 1
+  end
+
+  # Live Vulkan GPU compressed-domain GEMV parity (when hardware GPU is available)
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+  test.assert(tgpu.gemv_hlt1(hlg.ptr, hlg.len, xv.ptr, y_gpu.ptr, rows, cols), "GPU gemv_hlt1 ok")
+  r = 0
+  while r < rows
+    diff = y_gpu[r] - y_cpu[r]
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff <= ( quant.fabs_f32(y_cpu[r]) * 0.0002.to_f32 + 0.0005.to_f32 ), "GPU HLG1 GEMV matches CPU HLG1 GEMV across zero/pal2/pal3/raw blocks")
+    r += 1
   end
 end

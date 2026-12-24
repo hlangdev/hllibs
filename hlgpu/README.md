@@ -6,11 +6,11 @@ GPU compute runtime and SPIR-V kernel builder for the H programming language.
 
 ## Current Status
 
-`hlgpu` is heavily in development (`0.1.0`). APIs, kernel builders, and runtime interfaces will change as GPU support matures.
+`hlgpu` is still in active development. APIs, kernel builders, and runtime interfaces may change. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## Project Scope
 
-`hlgpu` exists to build native, first-class GPU compute support for H in a single standalone repository that anyone can fork, study, or contribute to. The long-term goal is to grow a practical GPU compute stack for H that can compete with established GPU compute ecosystems.
+`hlgpu` provides GPU compute support for H in a standalone repository that anyone can fork, study, or contribute to.
 
 The library has no external dependencies and compiles directly with `hlc`. It can be built and tested on its own, or linked into `hllibs` and other H projects through `h.toml`.
 

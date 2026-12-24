@@ -1419,6 +1419,21 @@ def test_spirv_disassembler_and_advanced_kernels() -> Void
   spv_q4 = kernel_gemv_q4_0_f32(64)
   t.assert(verify_spirv(spv_q4.as_slice).valid, "gemv_q4_0_f32 SPIR-V valid")
 
+  spv_q8k = kernel_gemv_q8_k_f32(64)
+  t.assert(verify_spirv(spv_q8k.as_slice).valid, "gemv_q8_k_f32 SPIR-V valid")
+
+  spv_q4k = kernel_gemv_q4_k_f32(64)
+  t.assert(verify_spirv(spv_q4k.as_slice).valid, "gemv_q4_k_f32 SPIR-V valid")
+
+  spv_q8kr = kernel_gemv_q8_k_rep_f32(64)
+  t.assert(verify_spirv(spv_q8kr.as_slice).valid, "gemv_q8_k_rep_f32 SPIR-V valid")
+
+  spv_q4kr = kernel_gemv_q4_k_rep_f32(64)
+  t.assert(verify_spirv(spv_q4kr.as_slice).valid, "gemv_q4_k_rep_f32 SPIR-V valid")
+
+  spv_hlt1 = kernel_gemv_hlt1_f32(64)
+  t.assert(verify_spirv(spv_hlt1.as_slice).valid, "gemv_hlt1_f32 SPIR-V valid")
+
   # Pure-H SPIR-V disassembler checks
   dis_swg = disassemble_spirv(spv_swg.as_slice)
   t.assert(str_contains(dis_swg, "; SPIR-V"), "disassembler emits header")

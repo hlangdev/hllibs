@@ -1,0 +1,485 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/math" as math
+import "std/path" as path
+import "std/result" as result
+import "std/test" as test
+import "../src/plane" as plane
+import "../src/quant" as quant
+import "../src/model" as model
+import "../src/safetensors" as st
+import "../src/gpu" as gpu
+import "../src/qwen3_moe" as qm
+
+def approx_f64(a: F64, b: F64, tol: F64) -> Bool
+  (a - b).abs() <= tol
+end
+
+def test_qwen3_moe_config_parsing() -> Void
+  cfg_json = "{\"model_type\":\"qwen3_moe\",\"hidden_size\":2048,\"num_hidden_layers\":48,\"num_attention_heads\":32,\"num_key_value_heads\":4,\"head_dim\":128,\"vocab_size\":151936,\"max_position_embeddings\":262144,\"rms_norm_eps\":0.000001,\"rope_theta\":10000000.0,\"num_experts\":128,\"num_experts_per_tok\":8,\"moe_intermediate_size\":768,\"norm_topk_prob\":true,\"decoder_sparse_step\":1,\"mlp_only_layers\":[],\"tie_word_embeddings\":false,\"bos_token_id\":151643,\"eos_token_id\":[151645,151643]}"
+  cfg = match qm.parse_qwen3_moe_config_json(cfg_json, 4096)
+  when .ok(c)
+    c
+  when .err(e)
+    test.fail("parse qwen3_moe config failed: #{e}")
+    return
+  end
+  test.assert(cfg.dim == 2048, "hidden_size")
+  test.assert(cfg.n_layers == 48, "num_hidden_layers")
+  test.assert(cfg.n_heads == 32, "num_attention_heads")
+  test.assert(cfg.n_kv_heads == 4, "num_key_value_heads")
+  test.assert(cfg.head_dim == 128, "head_dim")
+  test.assert(cfg.q_dim() == 4096, "q_dim")
+  test.assert(cfg.kv_dim() == 512, "kv_dim")
+  test.assert(cfg.vocab_size == 151936, "vocab_size")
+  test.assert(cfg.max_seq == 4096, "max_seq clamped by max_ctx")
+  test.assert(approx_f64(cfg.rms_norm_eps, 0.000001, 0.00000001), "rms_norm_eps")
+  test.assert(approx_f64(cfg.rope_theta, 10000000.0, 0.1), "rope_theta")
+  test.assert(cfg.num_experts == 128, "num_experts")
+  test.assert(cfg.num_experts_per_tok == 8, "num_experts_per_tok")
+  test.assert(cfg.moe_intermediate_size == 768, "moe_intermediate_size")
+  test.assert(cfg.norm_topk_prob, "norm_topk_prob")
+  test.assert(cfg.decoder_sparse_step == 1, "decoder_sparse_step")
+  test.assert(cfg.moe_layer_count() == 48, "all 48 layers sparse MoE")
+  test.assert(!cfg.tie_word_embeddings, "tie_word_embeddings")
+  test.assert(cfg.bos_token_id == 151643, "bos_token_id")
+  test.assert(cfg.eos_token_ids.len == 2, "eos_token_ids len")
+  test.assert(cfg.eos_token_ids[0] == 151645, "eos_token_ids[0]")
+  test.assert(cfg.eos_token_ids[1] == 151643, "eos_token_ids[1]")
+
+  sparse_json = "{\"model_type\":\"qwen3_moe\",\"hidden_size\":1024,\"num_hidden_layers\":6,\"num_attention_heads\":8,\"num_key_value_heads\":2,\"vocab_size\":4096,\"intermediate_size\":2048,\"num_experts\":16,\"num_experts_per_tok\":4,\"moe_intermediate_size\":512,\"norm_topk_prob\":false,\"decoder_sparse_step\":2,\"mlp_only_layers\":[3]}"
+  scfg = match qm.parse_qwen3_moe_config_json(sparse_json, 0)
+  when .ok(c)
+    c
+  when .err(e)
+    test.fail("parse sparse qwen3_moe config failed: #{e}")
+    return
+  end
+  test.assert(scfg.head_dim == 128, "derived head_dim")
+  test.assert(!scfg.norm_topk_prob, "norm_topk_prob false")
+  test.assert(!scfg.is_moe_layer(0), "layer 0 dense (step=2)")
+  test.assert(scfg.is_moe_layer(1), "layer 1 moe (step=2)")
+  test.assert(!scfg.is_moe_layer(2), "layer 2 dense (step=2)")
+  test.assert(!scfg.is_moe_layer(3), "layer 3 dense (mlp_only_layers)")
+  test.assert(!scfg.is_moe_layer(4), "layer 4 dense (step=2)")
+  test.assert(scfg.is_moe_layer(5), "layer 5 moe (step=2)")
+  test.assert(scfg.moe_layer_count() == 2, "sparse moe_layer_count == 2")
+end
+
+def test_moe_route_softmax_topk() -> Void
+  logits = [0.5.to_f32, 3.0.to_f32, -1.0.to_f32, 2.0.to_f32, 1.5.to_f32, 0.0.to_f32].as_slice
+  probs = Heap.alloc_slice[F32](6)
+  idx1 = Heap.alloc_slice[Usize](3)
+  w1 = Heap.alloc_slice[F32](3)
+  idx2 = Heap.alloc_slice[Usize](3)
+  w2 = Heap.alloc_slice[F32](3)
+  defer Heap.free_slice(probs)
+  defer Heap.free_slice(idx1)
+  defer Heap.free_slice(w1)
+  defer Heap.free_slice(idx2)
+  defer Heap.free_slice(w2)
+
+  n1 = qm.moe_route_softmax_topk(logits.ptr, probs.ptr, 6, 3, true, idx1.ptr, w1.ptr)
+  n2 = qm.moe_route_softmax_topk(logits.ptr, probs.ptr, 6, 3, true, idx2.ptr, w2.ptr)
+  test.assert(n1 == 3 and n2 == 3, "top_k count == 3")
+  test.assert(idx1[0] == 1 and idx1[1] == 3 and idx1[2] == 4, "top_k descending expert order")
+  for i in 0..3
+    test.assert(idx1[i] == idx2[i], "deterministic top_k index")
+    test.assert(approx_f64(w1[i].to_f64, w2[i].to_f64, 0.000001), "deterministic top_k weight")
+  end
+  test.assert(w1[0] > w1[1] and w1[1] > w1[2], "weights strictly descending")
+  wsum = (w1[0] + w1[1] + w1[2]).to_f64
+  test.assert(approx_f64(wsum, 1.0, 0.00001), "renormalized weights sum to 1.0")
+
+  n_un = qm.moe_route_softmax_topk(logits.ptr, probs.ptr, 6, 3, false, idx2.ptr, w2.ptr)
+  test.assert(n_un == 3, "unnormalized count == 3")
+  usum = (w2[0] + w2[1] + w2[2]).to_f64
+  test.assert(usum > 0.0 and usum < 0.999, "unnormalized top-k weights sum < 1.0")
+  test.assert(approx_f64(w1[0].to_f64, w2[0].to_f64 / usum, 0.00001), "renorm matches ratio")
+
+  # Large magnitude logits must remain finite and ordered
+  big = [1000.0.to_f32, 999.0.to_f32, 998.0.to_f32, -500.0.to_f32].as_slice
+  big_p = Heap.alloc_slice[F32](4)
+  big_i = Heap.alloc_slice[Usize](2)
+  big_w = Heap.alloc_slice[F32](2)
+  defer Heap.free_slice(big_p)
+  defer Heap.free_slice(big_i)
+  defer Heap.free_slice(big_w)
+  nb = qm.moe_route_softmax_topk(big.ptr, big_p.ptr, 4, 2, true, big_i.ptr, big_w.ptr)
+  test.assert(nb == 2 and big_i[0] == 0 and big_i[1] == 1, "extreme logits top-k stable")
+  test.assert(approx_f64((big_w[0] + big_w[1]).to_f64, 1.0, 0.00001), "extreme logits sum == 1.0")
+
+  # Deterministic tie-breaking toward lower expert index
+  ties = [1.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32].as_slice
+  _ = qm.moe_route_softmax_topk(ties.ptr, big_p.ptr, 4, 2, true, big_i.ptr, big_w.ptr)
+  test.assert(big_i[0] == 0 and big_i[1] == 1, "tie-break prefers lower index")
+  test.assert(approx_f64(big_w[0].to_f64, 0.5, 0.00001), "tie weights equal 0.5")
+end
+
+def test_moe_expert_cache_lru_metadata() -> Void
+  tr = qm.MoeLruTracker.new(300)
+  ev = Array[qm.MoeLruEntry].new()
+
+  # Fill 3 slots of 100 bytes each
+  test.assert(tr.admit_metadata(0, 0, 100, ev), "admit (0,0)")
+  test.assert(tr.admit_metadata(0, 1, 100, ev), "admit (0,1)")
+  test.assert(tr.admit_metadata(0, 2, 100, ev), "admit (0,2)")
+  test.assert(tr.vram_used_bytes == 300, "used == 300")
+  test.assert(tr.misses == 3 and tr.promotions == 3 and tr.evictions == 0, "initial stats")
+
+  # Hit (0,0) so (0,1) becomes the LRU victim
+  test.assert(tr.admit_metadata(0, 0, 100, ev), "hit (0,0)")
+  test.assert(tr.hits == 1 and tr.misses == 3 and tr.evictions == 0, "hit stats")
+
+  # Admit (0,3) -> must evict (0,1)
+  test.assert(tr.admit_metadata(0, 3, 100, ev), "admit (0,3)")
+  test.assert(ev.len == 1, "1 eviction")
+  test.assert(ev[0].layer_idx == 0 and ev[0].expert_idx == 1, "evicted (0,1)")
+  test.assert(tr.contains(0, 0) and !tr.contains(0, 1) and tr.contains(0, 2) and tr.contains(0, 3), "post-eviction residency")
+  test.assert(tr.vram_used_bytes == 300 and tr.evictions == 1 and tr.promotions == 4, "eviction stats")
+
+  # Re-promote (0,1) -> must evict (0,2)
+  test.assert(tr.admit_metadata(0, 1, 100, ev), "re-promote (0,1)")
+  test.assert(ev.len == 2, "2 evictions")
+  test.assert(ev[1].layer_idx == 0 and ev[1].expert_idx == 2, "evicted (0,2)")
+  test.assert(tr.contains(0, 0) and tr.contains(0, 1) and !tr.contains(0, 2) and tr.contains(0, 3), "post-repromotion residency")
+  test.assert(tr.misses == 5 and tr.evictions == 2 and tr.promotions == 5, "re-promotion stats")
+
+  # Oversized expert (> budget) rejected without evicting resident slots
+  test.assert(!tr.admit_metadata(1, 0, 400, ev), "reject oversized expert")
+  test.assert(tr.evictions == 2 and tr.vram_used_bytes == 300, "no eviction on oversized reject")
+  test.assert(tr.misses == 6, "oversized counts as miss")
+  test.assert(tr.contains(0, 0) and tr.contains(0, 1) and tr.contains(0, 3), "residents preserved")
+
+  puts("  [lru-meta] hits=#{tr.hits} misses=#{tr.misses} evictions=#{tr.evictions} promotions=#{tr.promotions} used=#{tr.vram_used_bytes}/#{tr.budget_bytes}")
+end
+
+class SyntheticTensor
+  name: String
+  shape: Array[Usize]
+  data: Slice[F32]
+
+  def initialize(@name: String, @shape: Array[Usize], @data: Slice[F32])
+  end
+end
+
+def mk_shape1(d0: Usize) -> Array[Usize]
+  s = Array[Usize].new()
+  s.push(d0)
+  s
+end
+
+def mk_shape2(d0: Usize, d1: Usize) -> Array[Usize]
+  s = Array[Usize].new()
+  s.push(d0)
+  s.push(d1)
+  s
+end
+
+def mk_synth_f32(n: Usize, rng: Ptr[U64], scale: F32, base: F32) -> Slice[F32]
+  sl = Heap.alloc_slice[F32](n)
+  i: Usize = 0
+  while i < n
+    r = model.next_model_rng(rng)
+    v = ((((r >> 11).to_f64 / 9007199254740992.0) - 0.5) * 2.0).to_f32
+    sl[i] = base + v * scale
+    i += 1
+  end
+  sl
+end
+
+def write_synthetic_safetensors(out_path: String, tensors: Array[SyntheticTensor]) -> Bool
+  hdr = "{"
+  off: U64 = 0
+  i: Usize = 0
+  while i < tensors.len
+    t = tensors[i]
+    blen = (t.data.len * 4).to_u64
+    if i > 0
+      hdr = hdr + ","
+    end
+    sh_str = "["
+    si: Usize = 0
+    while si < t.shape.len
+      if si > 0
+        sh_str = sh_str + ","
+      end
+      sh_str = sh_str + "#{t.shape[si]}"
+      si += 1
+    end
+    sh_str = sh_str + "]"
+    hdr = hdr + "\"#{t.name}\":{\"dtype\":\"F32\",\"shape\":#{sh_str},\"data_offsets\":[#{off},#{off + blen}]}"
+    off += blen
+    i += 1
+  end
+  hdr = hdr + "}"
+
+  f = match fs.open_create(out_path)
+  when .ok(fh)
+    fh
+  when .err(e)
+    test.fail("open_create #{out_path} failed: #{e}")
+    return false
+  end
+  defer f.close()
+
+  len_buf = Heap.alloc_slice[U8](8)
+  defer Heap.free_slice(len_buf)
+  plane.write_u64_le(len_buf.ptr, 0, hdr.len.to_u64)
+  _ = f.write_all(len_buf)
+  _ = f.write_str(hdr)
+
+  i = 0
+  while i < tensors.len
+    t = tensors[i]
+    blen = t.data.len * 4
+    raw = Heap.alloc_slice[U8](blen)
+    _ = plane.hlt_memcpy(raw.ptr, bitcast[Ptr[U8]](t.data.ptr), blen)
+    _ = f.write_all(raw)
+    Heap.free_slice(raw)
+    i += 1
+  end
+  true
+end
+
+def free_synth_tensors(tensors: Array[SyntheticTensor]) -> Void
+  for t in tensors
+    if t.data.len > 0
+      Heap.free_slice(t.data)
+    end
+  end
+end
+
+def build_synthetic_qwen3_moe_checkpoint(dir_st: String, dir_hlt: String) -> Bool
+  _ = fs.remove_all(dir_st)
+  _ = fs.remove_all(dir_hlt)
+  if !fs.mkdir_all(dir_st) or !fs.mkdir_all(dir_hlt)
+    test.fail("mkdir_all failed for synthetic checkpoints")
+    return false
+  end
+
+  dim: Usize = 256
+  n_layers: Usize = 3
+  n_heads: Usize = 4
+  n_kv_heads: Usize = 2
+  head_dim: Usize = 64
+  q_dim = n_heads * head_dim
+  kv_dim = n_kv_heads * head_dim
+  vocab_size: Usize = 64
+  inter_sz: Usize = 256
+  n_exp: Usize = 4
+  top_k: Usize = 2
+
+  cfg_json = "{\"model_type\":\"qwen3_moe\",\"hidden_size\":#{dim},\"num_hidden_layers\":#{n_layers},\"num_attention_heads\":#{n_heads},\"num_key_value_heads\":#{n_kv_heads},\"head_dim\":#{head_dim},\"vocab_size\":#{vocab_size},\"max_position_embeddings\":32,\"rms_norm_eps\":0.000001,\"rope_theta\":1000000.0,\"intermediate_size\":#{inter_sz},\"num_experts\":#{n_exp},\"num_experts_per_tok\":#{top_k},\"moe_intermediate_size\":#{inter_sz},\"norm_topk_prob\":true,\"decoder_sparse_step\":1,\"mlp_only_layers\":[0],\"tie_word_embeddings\":false}"
+
+  if !fs.write_file(path.join(dir_st, "config.json"), cfg_json) or !fs.write_file(path.join(dir_hlt, "config.json"), cfg_json)
+    test.fail("failed writing config.json")
+    return false
+  end
+
+  rng: U64 = 0xC0DEFACE12345678.to_u64
+  proj_s = (0.5 / math.sqrt(dim.to_f64)).to_f32
+  down_s = (0.4 / math.sqrt(inter_sz.to_f64)).to_f32
+  tensors = Array[SyntheticTensor].new()
+  tensors.push(SyntheticTensor.new("model.embed_tokens.weight", mk_shape2(vocab_size, dim), mk_synth_f32(vocab_size * dim, &rng, 0.25.to_f32, 0.0.to_f32)))
+  tensors.push(SyntheticTensor.new("model.norm.weight", mk_shape1(dim), mk_synth_f32(dim, &rng, 0.05.to_f32, 1.0.to_f32)))
+  tensors.push(SyntheticTensor.new("lm_head.weight", mk_shape2(vocab_size, dim), mk_synth_f32(vocab_size * dim, &rng, proj_s, 0.0.to_f32)))
+
+  for li in 0..n_layers
+    pfx = "model.layers.#{li}"
+    tensors.push(SyntheticTensor.new("#{pfx}.input_layernorm.weight", mk_shape1(dim), mk_synth_f32(dim, &rng, 0.05.to_f32, 1.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.post_attention_layernorm.weight", mk_shape1(dim), mk_synth_f32(dim, &rng, 0.05.to_f32, 1.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.self_attn.q_norm.weight", mk_shape1(head_dim), mk_synth_f32(head_dim, &rng, 0.05.to_f32, 1.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.self_attn.k_norm.weight", mk_shape1(head_dim), mk_synth_f32(head_dim, &rng, 0.05.to_f32, 1.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.self_attn.q_proj.weight", mk_shape2(q_dim, dim), mk_synth_f32(q_dim * dim, &rng, proj_s, 0.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.self_attn.k_proj.weight", mk_shape2(kv_dim, dim), mk_synth_f32(kv_dim * dim, &rng, proj_s, 0.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.self_attn.v_proj.weight", mk_shape2(kv_dim, dim), mk_synth_f32(kv_dim * dim, &rng, proj_s, 0.0.to_f32)))
+    tensors.push(SyntheticTensor.new("#{pfx}.self_attn.o_proj.weight", mk_shape2(dim, q_dim), mk_synth_f32(dim * q_dim, &rng, proj_s, 0.0.to_f32)))
+    if li == 0
+      tensors.push(SyntheticTensor.new("#{pfx}.mlp.gate_proj.weight", mk_shape2(inter_sz, dim), mk_synth_f32(inter_sz * dim, &rng, proj_s, 0.0.to_f32)))
+      tensors.push(SyntheticTensor.new("#{pfx}.mlp.up_proj.weight", mk_shape2(inter_sz, dim), mk_synth_f32(inter_sz * dim, &rng, proj_s, 0.0.to_f32)))
+      tensors.push(SyntheticTensor.new("#{pfx}.mlp.down_proj.weight", mk_shape2(dim, inter_sz), mk_synth_f32(dim * inter_sz, &rng, down_s, 0.0.to_f32)))
+    else
+      tensors.push(SyntheticTensor.new("#{pfx}.mlp.gate.weight", mk_shape2(n_exp, dim), mk_synth_f32(n_exp * dim, &rng, proj_s, 0.0.to_f32)))
+      for ei in 0..n_exp
+        ep = "#{pfx}.mlp.experts.#{ei}"
+        tensors.push(SyntheticTensor.new("#{ep}.gate_proj.weight", mk_shape2(inter_sz, dim), mk_synth_f32(inter_sz * dim, &rng, proj_s, 0.0.to_f32)))
+        tensors.push(SyntheticTensor.new("#{ep}.up_proj.weight", mk_shape2(inter_sz, dim), mk_synth_f32(inter_sz * dim, &rng, proj_s, 0.0.to_f32)))
+        tensors.push(SyntheticTensor.new("#{ep}.down_proj.weight", mk_shape2(dim, inter_sz), mk_synth_f32(dim * inter_sz, &rng, down_s, 0.0.to_f32)))
+      end
+    end
+  end
+
+  st_file = path.join(dir_st, "model.safetensors")
+  ok = write_synthetic_safetensors(st_file, tensors)
+  free_synth_tensors(tensors)
+  if !ok
+    return false
+  end
+
+  hlt_file = path.join(dir_hlt, "model.hlt")
+  match st.pack_safetensors_quant_file(st_file, true, hlt_file, quant.gemv_mode_q4k_rep, 4)
+  when .ok(_)
+    true
+  when .err(e)
+    test.fail("pack_safetensors_quant_file failed: #{e}")
+    false
+  end
+end
+
+def run_tokens(w: qm.Qwen3MoeWeights, sc: qm.Qwen3MoeState, toks: Slice[Usize]) -> Bool
+  for i in 0..toks.len
+    match qm.qwen3_moe_forward_token(w, sc, toks[i])
+    when .ok(_)
+    when .err(e)
+      test.fail("qwen3_moe_forward_token(#{toks[i]}) failed: #{e}")
+      return false
+    end
+  end
+  true
+end
+
+def test_qwen3_moe_roundtrip_and_hybrid_parity() -> Void
+  tmp_root = path.join(fs.temp_dir(), "hltensor_qwen3_moe_test")
+  dir_st = path.join(tmp_root, "st")
+  dir_hlt = path.join(tmp_root, "hlt")
+  defer fs.remove_all(tmp_root)
+
+  if !build_synthetic_qwen3_moe_checkpoint(dir_st, dir_hlt)
+    return
+  end
+
+  w_f32 = match qm.load_qwen3_moe_weights(dir_st, quant.gemv_mode_f32, 4, 16, false)
+  when .ok(w)
+    w
+  when .err(e)
+    test.fail("load .safetensors f32 failed: #{e}")
+    return
+  end
+  defer w_f32.free_mem()
+
+  test.assert(!w_f32.layers[0].is_moe, "layer 0 is dense MLP")
+  test.assert(w_f32.layers[1].is_moe, "layer 1 is sparse MoE")
+  test.assert(w_f32.layers[2].is_moe, "layer 2 is sparse MoE")
+  test.assert(w_f32.layers[1].q_norm.len == 64 and w_f32.layers[1].k_norm.len == 64, "QK-norm loaded")
+
+  toks = [1.to_usize, 5.to_usize, 12.to_usize, 3.to_usize].as_slice
+
+  # 1. CPU-only F32 reference from .safetensors
+  st_cpu = qm.Qwen3MoeState.new(w_f32.cfg, 4, -1, true, 0)
+  defer st_cpu.free_mem()
+  if !run_tokens(w_f32, st_cpu, toks)
+    return
+  end
+  ref_top1 = model.argmax_f32(st_cpu.logits.ptr, w_f32.cfg.vocab_size)
+  test.assert(st_cpu.pos == toks.len, "cpu pos advanced")
+  test.assert(st_cpu.logits[ref_top1] == st_cpu.logits[ref_top1], "cpu logits finite")
+
+  # 2. GPU-first hybrid F32 with tight expert cache budget (fits 2 experts out of 8 total -> forces LRU evictions)
+  one_exp_f32 = w_f32.layers[1].experts[0].gpu_byte_estimate(quant.gemv_mode_f32)
+  tight_budget_f32 = one_exp_f32 * 2
+  st_hyb = qm.Qwen3MoeState.new(w_f32.cfg, 4, -1, false, tight_budget_f32)
+  defer st_hyb.free_mem()
+  pin_f32 = model.GpuAttachStats.new(0, 0)
+  g_opt = st_hyb.tgpu
+  if g_opt != nil
+    pin_f32 = qm.pin_non_expert_weights(w_f32, g_opt)
+  end
+  if !run_tokens(w_f32, st_hyb, toks)
+    return
+  end
+  hyb_top1 = model.argmax_f32(st_hyb.logits.ptr, w_f32.cfg.vocab_size)
+  m_f32 = quant.compare_f32_tensors(st_cpu.logits.ptr, st_hyb.logits.ptr, w_f32.cfg.vocab_size)
+  test.assert(m_f32.cosine_sim > 0.999, "f32 hybrid vs cpu logits_cos > 0.999")
+  test.assert(hyb_top1 == ref_top1, "f32 hybrid top1 matches cpu")
+  test.assert(st_hyb.expert_cache.vram_used_bytes() <= tight_budget_f32, "f32 cache respects budget")
+  if st_hyb.using_gpu()
+    test.assert(st_hyb.expert_cache.promotions() > 0, "f32 live GPU promoted experts")
+    test.assert(st_hyb.expert_cache.evictions() > 0, "f32 tight budget triggered LRU evictions")
+  end
+  puts("  [f32-hybrid] backend=#{st_hyb.backend_name()} pinned=#{pin_f32.gpu_mats}/#{pin_f32.gpu_mats + pin_f32.cpu_mats} cos=#{m_f32.cosine_sim} top1=#{hyb_top1}==#{ref_top1} hits=#{st_hyb.expert_cache.hits()} misses=#{st_hyb.expert_cache.misses()} evictions=#{st_hyb.expert_cache.evictions()} promotions=#{st_hyb.expert_cache.promotions()} vram=#{st_hyb.expert_cache.vram_used_bytes()}/#{tight_budget_f32}")
+
+  # 3. Load .hlt Q4_K_REP with lossless_heads=true (promotes lm_head and router_gate to HLT1)
+  w_hlt = match qm.load_qwen3_moe_weights(dir_hlt, quant.gemv_mode_q4k_rep, 4, 16, true)
+  when .ok(w)
+    w
+  when .err(e)
+    test.fail("load .hlt q4k_rep failed: #{e}")
+    return
+  end
+  defer w_hlt.free_mem()
+  test.assert(w_hlt.lm_head.eff_mode == quant.gemv_mode_hlt1, "lossless_heads promotes lm_head to HLT1")
+  test.assert(w_hlt.layers[1].router_gate.eff_mode == quant.gemv_mode_hlt1, "lossless_heads promotes router gate to HLT1")
+  test.assert(w_hlt.layers[1].experts[0].gate_proj.eff_mode == quant.gemv_mode_q4k_rep, "experts stay Q4_K_REP")
+
+  st_qcpu = qm.Qwen3MoeState.new(w_hlt.cfg, 4, -1, true, 0)
+  defer st_qcpu.free_mem()
+  if !run_tokens(w_hlt, st_qcpu, toks)
+    return
+  end
+  qcpu_top1 = model.argmax_f32(st_qcpu.logits.ptr, w_hlt.cfg.vocab_size)
+  m_q_vs_f32 = quant.compare_f32_tensors(st_cpu.logits.ptr, st_qcpu.logits.ptr, w_hlt.cfg.vocab_size)
+  test.assert(m_q_vs_f32.cosine_sim > 0.90, "hlt q4k_rep vs f32 logits finite & correlated")
+
+  one_exp_q = w_hlt.layers[1].experts[0].gpu_byte_estimate(quant.gemv_mode_q4k_rep)
+  tight_budget_q = one_exp_q * 2
+  st_qhyb = qm.Qwen3MoeState.new(w_hlt.cfg, 4, -1, false, tight_budget_q)
+  defer st_qhyb.free_mem()
+  pin_q = model.GpuAttachStats.new(0, 0)
+  gq_opt = st_qhyb.tgpu
+  if gq_opt != nil
+    pin_q = qm.pin_non_expert_weights(w_hlt, gq_opt)
+  end
+  if !run_tokens(w_hlt, st_qhyb, toks)
+    return
+  end
+  qhyb_top1 = model.argmax_f32(st_qhyb.logits.ptr, w_hlt.cfg.vocab_size)
+  m_qhyb = quant.compare_f32_tensors(st_qcpu.logits.ptr, st_qhyb.logits.ptr, w_hlt.cfg.vocab_size)
+  test.assert(m_qhyb.cosine_sim > 0.999, "hlt hybrid vs cpu logits_cos > 0.999")
+  test.assert(qhyb_top1 == qcpu_top1, "hlt hybrid top1 matches cpu")
+  test.assert(st_qhyb.expert_cache.vram_used_bytes() <= tight_budget_q, "hlt cache respects budget")
+  if st_qhyb.using_gpu()
+    test.assert(st_qhyb.expert_cache.promotions() > 0, "hlt live GPU promoted experts")
+    test.assert(st_qhyb.expert_cache.evictions() > 0, "hlt tight budget triggered LRU evictions")
+  end
+  puts("  [hlt-hybrid] backend=#{st_qhyb.backend_name()} pinned=#{pin_q.gpu_mats}/#{pin_q.gpu_mats + pin_q.cpu_mats} cos_vs_qcpu=#{m_qhyb.cosine_sim} cos_vs_f32=#{m_q_vs_f32.cosine_sim} top1=#{qhyb_top1}==#{qcpu_top1} hits=#{st_qhyb.expert_cache.hits()} misses=#{st_qhyb.expert_cache.misses()} evictions=#{st_qhyb.expert_cache.evictions()} promotions=#{st_qhyb.expert_cache.promotions()} vram=#{st_qhyb.expert_cache.vram_used_bytes()}/#{tight_budget_q}")
+
+  # Verify clear() releases all VRAM slots cleanly
+  st_qhyb.expert_cache.clear(st_qhyb.tgpu)
+  test.assert(st_qhyb.expert_cache.resident_count() == 0, "clear empties slots")
+  test.assert(st_qhyb.expert_cache.vram_used_bytes() == 0, "clear zeroes vram_used_bytes")
+
+  # 4. Live warm-hit verification (budget fits 4 experts across 2 MoE layers -> repeated token hits VRAM)
+  warm_budget_q = one_exp_q * 4
+  st_qwarm = qm.Qwen3MoeState.new(w_hlt.cfg, 4, -1, false, warm_budget_q)
+  defer st_qwarm.free_mem()
+  rep_toks = [1.to_usize, 1.to_usize].as_slice
+  if !run_tokens(w_hlt, st_qwarm, rep_toks)
+    return
+  end
+  if st_qwarm.using_gpu()
+    test.assert(st_qwarm.expert_cache.hits() > 0 or st_qwarm.expert_cache.evictions() > 0, "warm cache serves hits or evicts")
+    test.assert(st_qwarm.expert_cache.vram_used_bytes() <= warm_budget_q, "warm cache respects budget")
+  end
+  puts("  [hlt-warm] hits=#{st_qwarm.expert_cache.hits()} misses=#{st_qwarm.expert_cache.misses()} evictions=#{st_qwarm.expert_cache.evictions()} promotions=#{st_qwarm.expert_cache.promotions()} vram=#{st_qwarm.expert_cache.vram_used_bytes()}/#{warm_budget_q}")
+
+  # 5. Live sub-expert budget (forces cold-miss CPU QuantPool fallback without OOM or error)
+  tiny_budget_q = one_exp_q / 2
+  st_qtiny = qm.Qwen3MoeState.new(w_hlt.cfg, 4, -1, false, tiny_budget_q)
+  defer st_qtiny.free_mem()
+  if !run_tokens(w_hlt, st_qtiny, toks)
+    return
+  end
+  qtiny_top1 = model.argmax_f32(st_qtiny.logits.ptr, w_hlt.cfg.vocab_size)
+  m_qtiny = quant.compare_f32_tensors(st_qcpu.logits.ptr, st_qtiny.logits.ptr, w_hlt.cfg.vocab_size)
+  test.assert(m_qtiny.cosine_sim > 0.999, "sub-expert budget fallback logits_cos > 0.999")
+  test.assert(qtiny_top1 == qcpu_top1, "sub-expert budget fallback top1 matches cpu")
+  test.assert(st_qtiny.expert_cache.promotions() == 0, "sub-expert budget promotes 0 experts")
+  test.assert(st_qtiny.expert_cache.vram_used_bytes() == 0, "sub-expert budget uses 0 expert VRAM")
+  if st_qtiny.using_gpu()
+    test.assert(st_qtiny.expert_cache.misses() > 0, "sub-expert budget tracks cold misses")
+  end
+  puts("  [hlt-cold-fallback] cos_vs_qcpu=#{m_qtiny.cosine_sim} top1=#{qtiny_top1}==#{qcpu_top1} hits=#{st_qtiny.expert_cache.hits()} misses=#{st_qtiny.expert_cache.misses()} promotions=#{st_qtiny.expert_cache.promotions()} vram=#{st_qtiny.expert_cache.vram_used_bytes()}/#{tiny_budget_q}")
+end

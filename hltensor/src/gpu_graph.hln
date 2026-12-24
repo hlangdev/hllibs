@@ -1,0 +1,1388 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Single-submit Vulkan compute forward graph for Transformer token decode.
+# Keeps weights, activations, and per-layer KV caches resident in VRAM and
+# records RMSNorm, projections, RoPE + KV write, online-softmax GQA decode,
+# SwiGLU, residual adds, and optional argmax into a single command buffer
+# submission (flushing only when a pipeline's 64-set descriptor pool fills
+# on deeper models).
+
+import "hlgpu/device"
+import "hlgpu/kernel"
+import "hlgpu/kernels"
+import gpu
+import model
+import quant
+
+const graph_desc_pool_limit: U32 = 64
+const graph_max_attn_head_dim: Usize = 512
+
+# Single-vector RMSNorm: out[i] = (x[i] * rsqrt(mean(x^2) + eps)) * weight[i].
+# Bindings: 0=x (F32), 1=weight (F32), 2=out (F32, may alias x).
+# Push constants: n (U32), eps (F32). Dispatch: (1, 1, 1).
+def kernel_graph_rmsnorm_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_x = kb.storage_buffer_f32(0)
+  buf_w = kb.storage_buffer_f32(1)
+  buf_out = kb.storage_buffer_f32(2)
+  p_n = kb.push_u32()
+  p_eps = kb.push_f32()
+
+  sdata = kb.shared_array_f32(eff_lx)
+
+  n = kb.load_push(p_n)
+  eps = kb.load_push(p_eps)
+  lid = kb.local_id_x()
+  c_lx = kb.const_u32(eff_lx)
+  c_zero_u = kb.const_u32(0)
+  c_one_u = kb.const_u32(1)
+
+  kb.begin_if(kb.gt(n, c_zero_u))
+  ss = kb.local_f32(0.0.to_f32)
+  c_var = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(c_var)
+  kb.loop_break_if(kb.ge(c, n))
+  v = kb.load_buffer(buf_x, c)
+  kb.store_local(ss, kb.fma(v, v, kb.load_local(ss)))
+  kb.store_local(c_var, kb.add(c, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(ss))
+  kb.barrier()
+
+  s_var = kb.local_u32(eff_lx >> 1)
+  kb.begin_loop()
+  stride = kb.load_local(s_var)
+  kb.loop_break_if(kb.eq(stride, c_zero_u))
+  kb.begin_if(kb.lt(lid, stride))
+  v0 = kb.load_shared(sdata, lid)
+  v1 = kb.load_shared(sdata, kb.add(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(v0, v1))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(s_var, kb.shr(stride, c_one_u))
+  kb.end_loop()
+
+  mean_sq = kb.div(kb.load_shared(sdata, c_zero_u), kb.cast_u32_to_f32(n))
+  inv_rms = kb.inv_sqrt(kb.add(mean_sq, eps))
+
+  kb.store_local(c_var, lid)
+  kb.begin_loop()
+  c = kb.load_local(c_var)
+  kb.loop_break_if(kb.ge(c, n))
+  v = kb.load_buffer(buf_x, c)
+  w = kb.load_buffer(buf_w, c)
+  kb.store_buffer(buf_out, c, kb.mul(kb.mul(v, inv_rms), w))
+  kb.store_local(c_var, kb.add(c, c_lx))
+  kb.end_loop()
+  kb.end_if()
+  kb
+end
+
+# In-place RoPE (standard paired or NeoX split-half) on q and k plus KV cache write at slot pos.
+# Bindings: 0=q (F32), 1=k (F32), 2=v (F32), 3=k_cache (F32), 4=v_cache (F32).
+# Push constants: n_heads (U32), n_kv_heads (U32), head_dim (U32), pos (U32), theta (F32), neox_flag (U32).
+# Dispatch: (ceil((n_heads + n_kv_heads) * (head_dim / 2) / local_x), 1, 1).
+def kernel_graph_rope_kv_write_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 64
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_k = kb.storage_buffer_f32(1)
+  buf_v = kb.storage_buffer_f32(2)
+  buf_k_cache = kb.storage_buffer_f32(3)
+  buf_v_cache = kb.storage_buffer_f32(4)
+
+  p_n_heads = kb.push_u32()
+  p_n_kv_heads = kb.push_u32()
+  p_head_dim = kb.push_u32()
+  p_pos = kb.push_u32()
+  p_theta = kb.push_f32()
+  p_neox = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n_heads = kb.load_push(p_n_heads)
+  n_kv_heads = kb.load_push(p_n_kv_heads)
+  head_dim = kb.load_push(p_head_dim)
+  pos = kb.load_push(p_pos)
+  theta = kb.load_push(p_theta)
+  neox_flag = kb.load_push(p_neox)
+
+  c_zero = kb.const_u32(0)
+  c_one = kb.const_u32(1)
+
+  half_dim = kb.shr(head_dim, c_one)
+  kb.begin_if(kb.gt(half_dim, c_zero))
+  q_pairs = kb.mul(n_heads, half_dim)
+  k_pairs = kb.mul(n_kv_heads, half_dim)
+  total_pairs = kb.add(q_pairs, k_pairs)
+  is_neox = kb.ne(neox_flag, c_zero)
+
+  kb.begin_if(kb.lt(gid, total_pairs))
+  is_q = kb.lt(gid, q_pairs)
+  eff_gid = kb.select(is_q, gid, kb.sub(gid, q_pairs))
+  head = kb.div(eff_gid, half_dim)
+  p = kb.rem(eff_gid, half_dim)
+  pair = kb.shl(p, c_one)
+
+  exp_val = kb.neg(kb.div(kb.cast_u32_to_f32(pair), kb.cast_u32_to_f32(head_dim)))
+  freq = kb.pow(theta, exp_val)
+  ang = kb.mul(kb.cast_u32_to_f32(pos), freq)
+  cs = kb.cos(ang)
+  sn = kb.sin(ang)
+
+  local_off0 = kb.select(is_neox, p, pair)
+  local_off1 = kb.select(is_neox, kb.add(p, half_dim), kb.add(local_off0, c_one))
+  off0 = kb.add(kb.mul(head, head_dim), local_off0)
+  off1 = kb.add(kb.mul(head, head_dim), local_off1)
+
+  kb.begin_if(is_q)
+  qv0 = kb.load_buffer(buf_q, off0)
+  qv1 = kb.load_buffer(buf_q, off1)
+  kb.store_buffer(buf_q, off0, kb.sub(kb.mul(qv0, cs), kb.mul(qv1, sn)))
+  kb.store_buffer(buf_q, off1, kb.add(kb.mul(qv0, sn), kb.mul(qv1, cs)))
+  kb.begin_else()
+  kv0 = kb.load_buffer(buf_k, off0)
+  kv1 = kb.load_buffer(buf_k, off1)
+  rk0 = kb.sub(kb.mul(kv0, cs), kb.mul(kv1, sn))
+  rk1 = kb.add(kb.mul(kv0, sn), kb.mul(kv1, cs))
+  kb.store_buffer(buf_k, off0, rk0)
+  kb.store_buffer(buf_k, off1, rk1)
+
+  kv_dim = kb.mul(n_kv_heads, head_dim)
+  cache_base = kb.mul(pos, kv_dim)
+  c_off0 = kb.add(cache_base, off0)
+  c_off1 = kb.add(cache_base, off1)
+  kb.store_buffer(buf_k_cache, c_off0, rk0)
+  kb.store_buffer(buf_k_cache, c_off1, rk1)
+  kb.store_buffer(buf_v_cache, c_off0, kb.load_buffer(buf_v, off0))
+  kb.store_buffer(buf_v_cache, c_off1, kb.load_buffer(buf_v, off1))
+  kb.end_if()
+  kb.end_if()
+  kb.end_if()
+  kb
+end
+
+# Copy k, v into layer KV cache slot pos without applying RoPE (for no-RoPE attention layers).
+# Bindings: 0=k (F32), 1=v (F32), 2=k_cache (F32), 3=v_cache (F32).
+# Push constants: kv_dim (U32), pos (U32).
+# Dispatch: (ceil(kv_dim / local_x), 1, 1).
+def kernel_graph_kv_write_only_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_k = kb.storage_buffer_f32(0)
+  buf_v = kb.storage_buffer_f32(1)
+  buf_k_cache = kb.storage_buffer_f32(2)
+  buf_v_cache = kb.storage_buffer_f32(3)
+  p_kv_dim = kb.push_u32()
+  p_pos = kb.push_u32()
+
+  gid = kb.global_id_x()
+  kv_dim = kb.load_push(p_kv_dim)
+  pos = kb.load_push(p_pos)
+  kb.begin_if(kb.lt(gid, kv_dim))
+  dst_idx = kb.add(kb.mul(pos, kv_dim), gid)
+  kb.store_buffer(buf_k_cache, dst_idx, kb.load_buffer(buf_k, gid))
+  kb.store_buffer(buf_v_cache, dst_idx, kb.load_buffer(buf_v, gid))
+  kb.end_if()
+  kb
+end
+
+# Grouped-query attention decode with single-pass online softmax (supports head_dim <= 512,
+# arbitrary seq_len, and optional sliding window).
+# Bindings: 0=q (F32), 1=k_cache (F32), 2=v_cache (F32), 3=out (F32).
+# Push constants: n_heads (U32), n_kv_heads (U32), head_dim (U32), seq_len (U32), window_size (U32), scale (F32).
+# Dispatch: (n_heads, 1, 1).
+def kernel_graph_gqa_attn_decode_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 64
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_q = kb.storage_buffer_f32(0)
+  buf_k_cache = kb.storage_buffer_f32(1)
+  buf_v_cache = kb.storage_buffer_f32(2)
+  buf_out = kb.storage_buffer_f32(3)
+
+  p_n_heads = kb.push_u32()
+  p_n_kv_heads = kb.push_u32()
+  p_head_dim = kb.push_u32()
+  p_seq_len = kb.push_u32()
+  p_window_size = kb.push_u32()
+  p_scale = kb.push_f32()
+
+  s_q = kb.shared_array_f32(graph_max_attn_head_dim.to_u32)
+  s_acc = kb.shared_array_f32(graph_max_attn_head_dim.to_u32)
+  s_red = kb.shared_array_f32(eff_lx)
+
+  n_heads = kb.load_push(p_n_heads)
+  n_kv_heads = kb.load_push(p_n_kv_heads)
+  head_dim = kb.load_push(p_head_dim)
+  seq_len = kb.load_push(p_seq_len)
+  window_size = kb.load_push(p_window_size)
+  scale_in = kb.load_push(p_scale)
+
+  h = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+  c_lx = kb.const_u32(eff_lx)
+  c_zero_u = kb.const_u32(0)
+  c_one_u = kb.const_u32(1)
+  c_zero_f = kb.const_f32(0.0.to_f32)
+  c_one_f = kb.const_f32(1.0.to_f32)
+  c_max_hd = kb.const_u32(graph_max_attn_head_dim.to_u32)
+
+  valid_args = kb.log_and(
+    kb.lt(h, n_heads),
+    kb.log_and(
+      kb.gt(n_kv_heads, c_zero_u),
+      kb.log_and(
+        kb.gt(head_dim, c_zero_u),
+        kb.log_and(kb.le(head_dim, c_max_hd), kb.gt(seq_len, c_zero_u))
+      )
+    )
+  )
+  kb.begin_if(valid_args)
+
+  raw_kv_mul = kb.div(n_heads, n_kv_heads)
+  kv_mul = kb.select(kb.gt(raw_kv_mul, c_zero_u), raw_kv_mul, c_one_u)
+  kv_h = kb.div(h, kv_mul)
+  kv_stride = kb.mul(n_kv_heads, head_dim)
+  q_h_off = kb.mul(h, head_dim)
+  kv_h_off = kb.mul(kv_h, head_dim)
+
+  has_scale = kb.gt(scale_in, c_zero_f)
+  eff_scale = kb.select(has_scale, scale_in, kb.inv_sqrt(kb.cast_u32_to_f32(head_dim)))
+
+  use_win = kb.log_and(kb.gt(window_size, c_zero_u), kb.gt(seq_len, window_size))
+  start_t = kb.select(use_win, kb.sub(seq_len, window_size), c_zero_u)
+
+  # Load query head into shared memory and zero output accumulator
+  d_var = kb.local_var(lid)
+  kb.begin_loop()
+  d = kb.load_local(d_var)
+  kb.loop_break_if(kb.ge(d, head_dim))
+  kb.store_shared(s_q, d, kb.load_buffer(buf_q, kb.add(q_h_off, d)))
+  kb.store_shared(s_acc, d, c_zero_f)
+  kb.store_local(d_var, kb.add(d, c_lx))
+  kb.end_loop()
+  kb.barrier()
+
+  m_var = kb.local_f32(0.0.to_f32)
+  l_var = kb.local_f32(0.0.to_f32)
+  alpha_var = kb.local_f32(0.0.to_f32)
+  wt_var = kb.local_f32(0.0.to_f32)
+  t_var = kb.local_var(start_t)
+  s_var = kb.local_u32(eff_lx >> 1)
+
+  kb.begin_loop()
+  t = kb.load_local(t_var)
+  kb.loop_break_if(kb.ge(t, seq_len))
+
+  kv_base = kb.add(kb.mul(t, kv_stride), kv_h_off)
+
+  # Dot product q . k[t]
+  dot_var = kb.local_f32(0.0.to_f32)
+  kb.store_local(d_var, lid)
+  kb.begin_loop()
+  d = kb.load_local(d_var)
+  kb.loop_break_if(kb.ge(d, head_dim))
+  qv = kb.load_shared(s_q, d)
+  kv = kb.load_buffer(buf_k_cache, kb.add(kv_base, d))
+  kb.store_local(dot_var, kb.fma(qv, kv, kb.load_local(dot_var)))
+  kb.store_local(d_var, kb.add(d, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(s_red, lid, kb.load_local(dot_var))
+  kb.barrier()
+
+  kb.store_local(s_var, kb.const_u32(eff_lx >> 1))
+  kb.begin_loop()
+  stride = kb.load_local(s_var)
+  kb.loop_break_if(kb.eq(stride, c_zero_u))
+  kb.begin_if(kb.lt(lid, stride))
+  r0 = kb.load_shared(s_red, lid)
+  r1 = kb.load_shared(s_red, kb.add(lid, stride))
+  kb.store_shared(s_red, lid, kb.add(r0, r1))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(s_var, kb.shr(stride, c_one_u))
+  kb.end_loop()
+
+  score = kb.mul(kb.load_shared(s_red, c_zero_u), eff_scale)
+  kb.barrier()
+
+  # Online softmax update (branch on first step to avoid exp overflow/NaN)
+  is_first = kb.eq(t, start_t)
+  kb.begin_if(is_first)
+  kb.store_local(m_var, score)
+  kb.store_local(l_var, c_one_f)
+  kb.store_local(alpha_var, c_zero_f)
+  kb.store_local(wt_var, c_one_f)
+  kb.begin_else()
+  cur_m = kb.load_local(m_var)
+  cur_l = kb.load_local(l_var)
+  m_new = kb.fmax(cur_m, score)
+  a_val = kb.exp(kb.sub(cur_m, m_new))
+  w_val = kb.exp(kb.sub(score, m_new))
+  kb.store_local(m_var, m_new)
+  kb.store_local(l_var, kb.fma(cur_l, a_val, w_val))
+  kb.store_local(alpha_var, a_val)
+  kb.store_local(wt_var, w_val)
+  kb.end_if()
+
+  alpha = kb.load_local(alpha_var)
+  wt = kb.load_local(wt_var)
+
+  kb.store_local(d_var, lid)
+  kb.begin_loop()
+  d = kb.load_local(d_var)
+  kb.loop_break_if(kb.ge(d, head_dim))
+  vv = kb.load_buffer(buf_v_cache, kb.add(kv_base, d))
+  acc_prev = kb.load_shared(s_acc, d)
+  kb.store_shared(s_acc, d, kb.fma(wt, vv, kb.mul(acc_prev, alpha)))
+  kb.store_local(d_var, kb.add(d, c_lx))
+  kb.end_loop()
+
+  kb.store_local(t_var, kb.add(t, c_one_u))
+  kb.end_loop()
+
+  inv_l = kb.div(c_one_f, kb.load_local(l_var))
+  kb.store_local(d_var, lid)
+  kb.begin_loop()
+  d = kb.load_local(d_var)
+  kb.loop_break_if(kb.ge(d, head_dim))
+  kb.store_buffer(buf_out, kb.add(q_h_off, d), kb.mul(kb.load_shared(s_acc, d), inv_l))
+  kb.store_local(d_var, kb.add(d, c_lx))
+  kb.end_loop()
+
+  kb.end_if()
+  kb
+end
+
+# In-place vector add: dst[i] += src[i].
+# Bindings: 0=dst (F32, in-place), 1=src (F32). Push constants: n (U32).
+# Dispatch: (ceil(n / local_x), 1, 1).
+def kernel_graph_vec_add_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_dst = kb.storage_buffer_f32(0)
+  buf_src = kb.storage_buffer_f32(1)
+  p_n = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  kb.begin_if(kb.lt(gid, n))
+  vd = kb.load_buffer(buf_dst, gid)
+  vs = kb.load_buffer(buf_src, gid)
+  kb.store_buffer(buf_dst, gid, kb.add(vd, vs))
+  kb.end_if()
+  kb
+end
+
+# In-place SwiGLU activation: gate[i] = silu(gate[i]) * up[i].
+# Bindings: 0=gate (F32, in-place), 1=up (F32). Push constants: n (U32).
+# Dispatch: (ceil(n / local_x), 1, 1).
+def kernel_graph_swiglu_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_gate = kb.storage_buffer_f32(0)
+  buf_up = kb.storage_buffer_f32(1)
+  p_n = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  c_one = kb.const_f32(1.0.to_f32)
+  kb.begin_if(kb.lt(gid, n))
+  g = kb.load_buffer(buf_gate, gid)
+  u = kb.load_buffer(buf_up, gid)
+  silu = kb.div(g, kb.add(c_one, kb.exp(kb.neg(g))))
+  kb.store_buffer(buf_gate, gid, kb.mul(silu, u))
+  kb.end_if()
+  kb
+end
+
+# Single-workgroup parallel argmax writing winning token index (U32) to out_idx[0].
+# Ties break toward the smaller index to match CPU argmax_f32.
+# Bindings: 0=logits (F32), 1=out_idx (U32). Push constants: n (U32).
+# Dispatch: (1, 1, 1).
+def kernel_graph_argmax_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_logits = kb.storage_buffer_f32(0)
+  buf_out = kb.storage_buffer_u32(1)
+  p_n = kb.push_u32()
+
+  s_val = kb.shared_array_f32(eff_lx)
+  s_idx = kb.shared_array_u32(eff_lx)
+
+  n = kb.load_push(p_n)
+  lid = kb.local_id_x()
+  c_lx = kb.const_u32(eff_lx)
+  c_zero_u = kb.const_u32(0)
+  c_one_u = kb.const_u32(1)
+  c_sentinel_idx = kb.const_u32(0xFFFFFFFF.to_u32)
+  neg_inf_f: F32 = bitcast[F32](0xFF800000.to_u32)
+  c_neg_inf = kb.const_f32(neg_inf_f)
+
+  best_v = kb.local_f32(neg_inf_f)
+  best_i = kb.local_u32(0xFFFFFFFF.to_u32)
+
+  i_var = kb.local_var(lid)
+  kb.begin_loop()
+  idx = kb.load_local(i_var)
+  kb.loop_break_if(kb.ge(idx, n))
+  v = kb.load_buffer(buf_logits, idx)
+  bv = kb.load_local(best_v)
+  bi = kb.load_local(best_i)
+  better = kb.log_or(kb.gt(v, bv), kb.log_and(kb.eq(v, bv), kb.lt(idx, bi)))
+  kb.begin_if(better)
+  kb.store_local(best_v, v)
+  kb.store_local(best_i, idx)
+  kb.end_if()
+  kb.store_local(i_var, kb.add(idx, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(s_val, lid, kb.load_local(best_v))
+  kb.store_shared(s_idx, lid, kb.load_local(best_i))
+  kb.barrier()
+
+  s_var = kb.local_u32(eff_lx >> 1)
+  kb.begin_loop()
+  stride = kb.load_local(s_var)
+  kb.loop_break_if(kb.eq(stride, c_zero_u))
+  kb.begin_if(kb.lt(lid, stride))
+  other = kb.add(lid, stride)
+  v0 = kb.load_shared(s_val, lid)
+  i0 = kb.load_shared(s_idx, lid)
+  v1 = kb.load_shared(s_val, other)
+  i1 = kb.load_shared(s_idx, other)
+  take_other = kb.log_or(kb.gt(v1, v0), kb.log_and(kb.eq(v1, v0), kb.lt(i1, i0)))
+  kb.store_shared(s_val, lid, kb.select(take_other, v1, v0))
+  kb.store_shared(s_idx, lid, kb.select(take_other, i1, i0))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(s_var, kb.shr(stride, c_one_u))
+  kb.end_loop()
+
+  kb.begin_if(kb.eq(lid, c_zero_u))
+  win = kb.load_shared(s_idx, c_zero_u)
+  is_empty = kb.eq(win, c_sentinel_idx)
+  kb.store_buffer(buf_out, c_zero_u, kb.select(is_empty, c_zero_u, win))
+  kb.end_if()
+  kb
+end
+
+struct GpuGraphConfig
+  dim: Usize
+  hidden_dim: Usize
+  n_layers: Usize
+  n_heads: Usize
+  n_kv_heads: Usize
+  head_dim: Usize
+  q_dim: Usize
+  kv_dim: Usize
+  max_seq: Usize
+  vocab_size: Usize
+  rope_theta: F64
+  rms_norm_eps: F64
+  rope_neox: Bool
+  sliding_window: Usize
+  qk_scale_factor: F64
+  mode: I32
+end
+
+def gpu_graph_config_from_transformer(cfg: TransformerConfig, mode: I32) -> GpuGraphConfig
+  GpuGraphConfig.new(
+    cfg.dim,
+    cfg.hidden_dim,
+    cfg.n_layers,
+    cfg.n_heads,
+    cfg.n_kv_heads,
+    cfg.head_dim(),
+    cfg.q_dim(),
+    cfg.kv_dim(),
+    cfg.max_seq,
+    cfg.vocab_size,
+    cfg.rope_theta,
+    cfg.rms_norm_eps,
+    cfg.rope_neox,
+    cfg.sliding_window,
+    cfg.qk_scale_factor,
+    mode
+  )
+end
+
+def upload_f32_device_buf(dev: GpuDevice, src: Slice[F32]) -> GpuBuffer?
+  if src.len == 0
+    return nil
+  end
+  bytes = (src.len * 4).to_u64
+  b_opt = dev.create_storage_buffer(bytes, false)
+  if b_opt == nil
+    return nil
+  end
+  b = b_opt
+  if !b.upload_raw(bitcast[Ptr[U8]](src.ptr), bytes, 0)
+    b.destroy()
+    return nil
+  end
+  b
+end
+
+class GpuGraphWeight
+  wb: GpuWeightBuffer
+  owned: Bool
+
+  def initialize(@wb: GpuWeightBuffer, @owned: Bool)
+  end
+
+  def release(tgpu: TensorGpu) -> Void
+    if @owned and @wb.is_valid()
+      tgpu.release_weight_buffer(@wb)
+    end
+  end
+end
+
+class GpuGraphLayer
+  attn_norm: GpuBuffer
+  ffn_norm: GpuBuffer
+  wq: GpuGraphWeight
+  wk: GpuGraphWeight
+  wv: GpuGraphWeight
+  wo: GpuGraphWeight
+  w1: GpuGraphWeight
+  w3: GpuGraphWeight
+  w2: GpuGraphWeight
+  bq: GpuBuffer?
+  bk: GpuBuffer?
+  bv: GpuBuffer?
+  k_cache: GpuBuffer
+  v_cache: GpuBuffer
+  window_size: Usize
+  use_rope: Bool
+
+  def initialize(
+    @attn_norm: GpuBuffer,
+    @ffn_norm: GpuBuffer,
+    @wq: GpuGraphWeight,
+    @wk: GpuGraphWeight,
+    @wv: GpuGraphWeight,
+    @wo: GpuGraphWeight,
+    @w1: GpuGraphWeight,
+    @w3: GpuGraphWeight,
+    @w2: GpuGraphWeight,
+    @bq: GpuBuffer?,
+    @bk: GpuBuffer?,
+    @bv: GpuBuffer?,
+    @k_cache: GpuBuffer,
+    @v_cache: GpuBuffer,
+    @window_size: Usize,
+    @use_rope: Bool
+  )
+  end
+
+  def destroy(tgpu: TensorGpu) -> Void
+    @attn_norm.destroy()
+    @ffn_norm.destroy()
+    @wq.release(tgpu)
+    @wk.release(tgpu)
+    @wv.release(tgpu)
+    @wo.release(tgpu)
+    @w1.release(tgpu)
+    @w3.release(tgpu)
+    @w2.release(tgpu)
+    bq = @bq
+    if bq != nil
+      bq.destroy()
+      @bq = nil
+    end
+    bk = @bk
+    if bk != nil
+      bk.destroy()
+      @bk = nil
+    end
+    bv = @bv
+    if bv != nil
+      bv.destroy()
+      @bv = nil
+    end
+    @k_cache.destroy()
+    @v_cache.destroy()
+  end
+end
+
+def acquire_graph_weight(tgpu: TensorGpu, mat: LinearStorage, fallback_mode: I32) -> GpuGraphWeight?
+  gb = mat.gpu_buf
+  if gb != nil and gb.is_valid()
+    return GpuGraphWeight.new(gb, false)
+  end
+  eff = fallback_mode
+  if mat.eff_mode >= 0
+    eff = mat.eff_mode
+  end
+  wb_opt = tgpu.upload_weights_mode(mat.f32_data.ptr, mat.q_data.ptr, mat.rows, mat.cols, eff, mat.q_data.len)
+  if wb_opt == nil
+    return nil
+  end
+  GpuGraphWeight.new(wb_opt, true)
+end
+
+class GpuGraph
+  tgpu: TensorGpu
+  cfg: GpuGraphConfig
+  layers: Array[GpuGraphLayer]
+  out_norm: GpuBuffer
+  lm_head: GpuGraphWeight
+
+  x_stage: GpuBuffer
+  x_buf: GpuBuffer
+  xb_buf: GpuBuffer
+  xb2_buf: GpuBuffer
+  hb_buf: GpuBuffer
+  hb2_buf: GpuBuffer
+  q_buf: GpuBuffer
+  k_cur_buf: GpuBuffer
+  v_cur_buf: GpuBuffer
+  logits_buf: GpuBuffer
+  logits_stage: GpuBuffer
+  argmax_out_buf: GpuBuffer
+
+  pipe_rmsnorm: ComputePipeline
+  pipe_rope_kv: ComputePipeline
+  pipe_kv_only: ComputePipeline
+  pipe_gqa_attn: ComputePipeline
+  pipe_vec_add: ComputePipeline
+  pipe_swiglu: ComputePipeline
+  pipe_argmax: ComputePipeline
+  gemv_pipes: Array[ComputePipeline?]
+
+  submit_count_last_token: U32
+  valid: Bool
+
+  def initialize(
+    @tgpu: TensorGpu,
+    @cfg: GpuGraphConfig,
+    @layers: Array[GpuGraphLayer],
+    @out_norm: GpuBuffer,
+    @lm_head: GpuGraphWeight,
+    @x_stage: GpuBuffer,
+    @x_buf: GpuBuffer,
+    @xb_buf: GpuBuffer,
+    @xb2_buf: GpuBuffer,
+    @hb_buf: GpuBuffer,
+    @hb2_buf: GpuBuffer,
+    @q_buf: GpuBuffer,
+    @k_cur_buf: GpuBuffer,
+    @v_cur_buf: GpuBuffer,
+    @logits_buf: GpuBuffer,
+    @logits_stage: GpuBuffer,
+    @argmax_out_buf: GpuBuffer,
+    @pipe_rmsnorm: ComputePipeline,
+    @pipe_rope_kv: ComputePipeline,
+    @pipe_kv_only: ComputePipeline,
+    @pipe_gqa_attn: ComputePipeline,
+    @pipe_vec_add: ComputePipeline,
+    @pipe_swiglu: ComputePipeline,
+    @pipe_argmax: ComputePipeline,
+    @gemv_pipes: Array[ComputePipeline?]
+  )
+    @submit_count_last_token = 0
+    @valid = true
+  end
+
+  def is_valid() -> Bool
+    @valid and @tgpu.is_valid()
+  end
+
+  def gemv_pipe_for(mode: I32) -> ComputePipeline?
+    if mode < 0 or mode.to_usize >= @gemv_pipes.len
+      return nil
+    end
+    @gemv_pipes[mode.to_usize]
+  end
+
+  def encode_gemv(enc: ComputeEncoder, gw: GpuGraphWeight, x_b: GpuBuffer, y_b: GpuBuffer) -> Bool
+    pipe_opt = self.gemv_pipe_for(gw.wb.mode)
+    if pipe_opt == nil
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(gw.wb.rows.to_u32).push_u32(gw.wb.cols.to_u32)
+    bufs: Array[GpuBuffer] = [gw.wb.buf, x_b, y_b]
+    enc.dispatch(pipe_opt, bufs.as_slice, pk.as_slice(), gw.wb.rows.to_u32)
+  end
+
+  def run_forward(x_embed: Ptr[F32], pos: Usize, compute_argmax: Bool, out_logits: Ptr[F32]?) -> Bool
+    if !self.is_valid() or pos >= @cfg.max_seq
+      return false
+    end
+    dim = @cfg.dim
+    hidden_dim = @cfg.hidden_dim
+    q_dim = @cfg.q_dim
+    kv_dim = @cfg.kv_dim
+    head_dim = @cfg.head_dim
+    vocab_size = @cfg.vocab_size
+    eps = @cfg.rms_norm_eps.to_f32
+    theta = @cfg.rope_theta.to_f32
+    neox_flag: U32 = 0
+    if @cfg.rope_neox
+      neox_flag = 1
+    end
+
+    dim_bytes = (dim * 4).to_u64
+    if !@x_stage.upload_raw(bitcast[Ptr[U8]](x_embed), dim_bytes, 0)
+      return false
+    end
+
+    dev = @tgpu.raw_device()
+    enc_opt = dev.begin_compute()
+    if enc_opt == nil
+      return false
+    end
+    enc = enc_opt
+    submits: U32 = 0
+
+    if !enc.copy_buffer(@x_stage, @x_buf, dim_bytes, 0, 0)
+      enc.release_sets()
+      return false
+    end
+    if !enc.transfer_to_compute_barrier()
+      enc.release_sets()
+      return false
+    end
+
+    # Track per-pipeline descriptor allocations in the active encoder so no 64-set pool overflows.
+    gemv_used = StaticArray[U32, 8].zero()
+    norm_used: U32 = 0
+    add_used: U32 = 0
+    rope_used: U32 = 0
+    kv_only_used: U32 = 0
+    attn_used: U32 = 0
+    swiglu_used: U32 = 0
+
+    pk_norm = PushPacker.new()
+    _ = pk_norm.push_u32(dim.to_u32).push_f32(eps)
+    pk_add_dim = PushPacker.new()
+    _ = pk_add_dim.push_u32(dim.to_u32)
+    pk_add_q = PushPacker.new()
+    _ = pk_add_q.push_u32(q_dim.to_u32)
+    pk_add_kv = PushPacker.new()
+    _ = pk_add_kv.push_u32(kv_dim.to_u32)
+    pk_swiglu = PushPacker.new()
+    _ = pk_swiglu.push_u32(hidden_dim.to_u32)
+    pk_rope = PushPacker.new()
+    _ = pk_rope.push_u32(@cfg.n_heads.to_u32).push_u32(@cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32(pos.to_u32).push_f32(theta).push_u32(neox_flag)
+    pk_kv_only = PushPacker.new()
+    _ = pk_kv_only.push_u32(kv_dim.to_u32).push_u32(pos.to_u32)
+
+    q_pairs = @cfg.n_heads * (head_dim >> 1)
+    k_pairs = @cfg.n_kv_heads * (head_dim >> 1)
+    rope_gx = div_ceil_u32((q_pairs + k_pairs).to_u32, 64)
+    kv_only_gx = div_ceil_u32(kv_dim.to_u32, 256)
+    add_dim_gx = div_ceil_u32(dim.to_u32, 256)
+    add_q_gx = div_ceil_u32(q_dim.to_u32, 256)
+    add_kv_gx = div_ceil_u32(kv_dim.to_u32, 256)
+    swiglu_gx = div_ceil_u32(hidden_dim.to_u32, 256)
+
+    li: Usize = 0
+    while li < @layers.len
+      lw = @layers[li]
+
+      # Flush before a layer if any pipeline pool could exceed 64 sets during this layer.
+      need_flush = norm_used + 2 > graph_desc_pool_limit or \
+                   add_used + 5 > graph_desc_pool_limit or \
+                   rope_used + 1 > graph_desc_pool_limit or \
+                   kv_only_used + 1 > graph_desc_pool_limit or \
+                   attn_used + 1 > graph_desc_pool_limit or \
+                   swiglu_used + 1 > graph_desc_pool_limit
+      if !need_flush
+        mi: Usize = 0
+        while mi < 8
+          if gemv_used[mi] + 7 > graph_desc_pool_limit
+            need_flush = true
+            break
+          end
+          mi += 1
+        end
+      end
+      if need_flush
+        if !enc.submit()
+          return false
+        end
+        submits += 1
+        enc_next = dev.begin_compute()
+        if enc_next == nil
+          return false
+        end
+        enc = enc_next
+        mi: Usize = 0
+        while mi < 8
+          gemv_used[mi] = 0
+          mi += 1
+        end
+        norm_used = 0
+        add_used = 0
+        rope_used = 0
+        kv_only_used = 0
+        attn_used = 0
+        swiglu_used = 0
+      end
+
+      # 1. Attention RMSNorm: xb = rmsnorm(x, attn_norm)
+      bufs_an: Array[GpuBuffer] = [@x_buf, lw.attn_norm, @xb_buf]
+      if !enc.dispatch(@pipe_rmsnorm, bufs_an.as_slice, pk_norm.as_slice(), 1)
+        enc.release_sets()
+        return false
+      end
+      norm_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 2. Q, K, V projections (independent, run without inter-projection barriers)
+      if !self.encode_gemv(enc, lw.wq, @xb_buf, @q_buf) or \
+         !self.encode_gemv(enc, lw.wk, @xb_buf, @k_cur_buf) or \
+         !self.encode_gemv(enc, lw.wv, @xb_buf, @v_cur_buf)
+        enc.release_sets()
+        return false
+      end
+      gemv_used[lw.wq.wb.mode.to_usize] += 1
+      gemv_used[lw.wk.wb.mode.to_usize] += 1
+      gemv_used[lw.wv.wb.mode.to_usize] += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 3. Optional QKV biases
+      has_bias = false
+      bq = lw.bq
+      if bq != nil
+        bufs_bq: Array[GpuBuffer] = [@q_buf, bq]
+        if !enc.dispatch(@pipe_vec_add, bufs_bq.as_slice, pk_add_q.as_slice(), add_q_gx)
+          enc.release_sets()
+          return false
+        end
+        add_used += 1
+        has_bias = true
+      end
+      bk = lw.bk
+      if bk != nil
+        bufs_bk: Array[GpuBuffer] = [@k_cur_buf, bk]
+        if !enc.dispatch(@pipe_vec_add, bufs_bk.as_slice, pk_add_kv.as_slice(), add_kv_gx)
+          enc.release_sets()
+          return false
+        end
+        add_used += 1
+        has_bias = true
+      end
+      bv = lw.bv
+      if bv != nil
+        bufs_bv: Array[GpuBuffer] = [@v_cur_buf, bv]
+        if !enc.dispatch(@pipe_vec_add, bufs_bv.as_slice, pk_add_kv.as_slice(), add_kv_gx)
+          enc.release_sets()
+          return false
+        end
+        add_used += 1
+        has_bias = true
+      end
+      if has_bias
+        if !enc.barrier()
+          enc.release_sets()
+          return false
+        end
+      end
+
+      # 4. RoPE + KV cache write
+      if lw.use_rope
+        bufs_rk: Array[GpuBuffer] = [@q_buf, @k_cur_buf, @v_cur_buf, lw.k_cache, lw.v_cache]
+        if !enc.dispatch(@pipe_rope_kv, bufs_rk.as_slice, pk_rope.as_slice(), rope_gx)
+          enc.release_sets()
+          return false
+        end
+        rope_used += 1
+      else
+        bufs_kv: Array[GpuBuffer] = [@k_cur_buf, @v_cur_buf, lw.k_cache, lw.v_cache]
+        if !enc.dispatch(@pipe_kv_only, bufs_kv.as_slice, pk_kv_only.as_slice(), kv_only_gx)
+          enc.release_sets()
+          return false
+        end
+        kv_only_used += 1
+      end
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 5. GQA attention decode -> xb[0..q_dim]
+      pk_attn = PushPacker.new()
+      _ = pk_attn.push_u32(@cfg.n_heads.to_u32).push_u32(@cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32((pos + 1).to_u32).push_u32(lw.window_size.to_u32).push_f32(0.0.to_f32)
+      bufs_at: Array[GpuBuffer] = [@q_buf, lw.k_cache, lw.v_cache, @xb_buf]
+      if !enc.dispatch(@pipe_gqa_attn, bufs_at.as_slice, pk_attn.as_slice(), @cfg.n_heads.to_u32)
+        enc.release_sets()
+        return false
+      end
+      attn_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 6. Output projection + residual add: x += wo * xb
+      if !self.encode_gemv(enc, lw.wo, @xb_buf, @xb2_buf)
+        enc.release_sets()
+        return false
+      end
+      gemv_used[lw.wo.wb.mode.to_usize] += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      bufs_ar: Array[GpuBuffer] = [@x_buf, @xb2_buf]
+      if !enc.dispatch(@pipe_vec_add, bufs_ar.as_slice, pk_add_dim.as_slice(), add_dim_gx)
+        enc.release_sets()
+        return false
+      end
+      add_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 7. FFN RMSNorm: xb = rmsnorm(x, ffn_norm)
+      bufs_fn: Array[GpuBuffer] = [@x_buf, lw.ffn_norm, @xb_buf]
+      if !enc.dispatch(@pipe_rmsnorm, bufs_fn.as_slice, pk_norm.as_slice(), 1)
+        enc.release_sets()
+        return false
+      end
+      norm_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 8. Gate (w1) and Up (w3) projections (independent)
+      if !self.encode_gemv(enc, lw.w1, @xb_buf, @hb_buf) or \
+         !self.encode_gemv(enc, lw.w3, @xb_buf, @hb2_buf)
+        enc.release_sets()
+        return false
+      end
+      gemv_used[lw.w1.wb.mode.to_usize] += 1
+      gemv_used[lw.w3.wb.mode.to_usize] += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 9. In-place SwiGLU: hb = silu(hb) * hb2
+      bufs_sw: Array[GpuBuffer] = [@hb_buf, @hb2_buf]
+      if !enc.dispatch(@pipe_swiglu, bufs_sw.as_slice, pk_swiglu.as_slice(), swiglu_gx)
+        enc.release_sets()
+        return false
+      end
+      swiglu_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      # 10. Down projection (w2) + residual add: x += w2 * hb
+      if !self.encode_gemv(enc, lw.w2, @hb_buf, @xb2_buf)
+        enc.release_sets()
+        return false
+      end
+      gemv_used[lw.w2.wb.mode.to_usize] += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      bufs_fr: Array[GpuBuffer] = [@x_buf, @xb2_buf]
+      if !enc.dispatch(@pipe_vec_add, bufs_fr.as_slice, pk_add_dim.as_slice(), add_dim_gx)
+        enc.release_sets()
+        return false
+      end
+      add_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+
+      li += 1
+    end
+
+    # Flush if final norm or lm_head would exceed any pipeline pool limit
+    head_mode = @lm_head.wb.mode.to_usize
+    if norm_used + 1 > graph_desc_pool_limit or gemv_used[head_mode] + 1 > graph_desc_pool_limit
+      if !enc.submit()
+        return false
+      end
+      submits += 1
+      enc_next = dev.begin_compute()
+      if enc_next == nil
+        return false
+      end
+      enc = enc_next
+    end
+
+    # 11. Final RMSNorm: xb = rmsnorm(x, out_norm)
+    bufs_on: Array[GpuBuffer] = [@x_buf, @out_norm, @xb_buf]
+    if !enc.dispatch(@pipe_rmsnorm, bufs_on.as_slice, pk_norm.as_slice(), 1)
+      enc.release_sets()
+      return false
+    end
+    if !enc.barrier()
+      enc.release_sets()
+      return false
+    end
+
+    # 12. LM head projection: logits = lm_head * xb
+    if !self.encode_gemv(enc, @lm_head, @xb_buf, @logits_buf)
+      enc.release_sets()
+      return false
+    end
+
+    logits_bytes = (vocab_size * 4).to_u64
+    if compute_argmax
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      pk_am = PushPacker.new()
+      _ = pk_am.push_u32(vocab_size.to_u32)
+      bufs_am: Array[GpuBuffer] = [@logits_buf, @argmax_out_buf]
+      if !enc.dispatch(@pipe_argmax, bufs_am.as_slice, pk_am.as_slice(), 1)
+        enc.release_sets()
+        return false
+      end
+    end
+
+    if out_logits != nil
+      if !enc.compute_to_transfer_barrier()
+        enc.release_sets()
+        return false
+      end
+      if !enc.copy_buffer(@logits_buf, @logits_stage, logits_bytes, 0, 0)
+        enc.release_sets()
+        return false
+      end
+    end
+
+    if !enc.submit()
+      return false
+    end
+    submits += 1
+    @submit_count_last_token = submits
+
+    if out_logits != nil
+      if !@logits_stage.download_raw(bitcast[Ptr[U8]](out_logits), logits_bytes, 0)
+        return false
+      end
+    end
+    true
+  end
+
+  def forward_token_logits(x_embed: Ptr[F32], pos: Usize, out_logits: Ptr[F32]) -> Bool
+    self.run_forward(x_embed, pos, false, out_logits)
+  end
+
+  def forward_token_argmax(x_embed: Ptr[F32], pos: Usize) -> Usize?
+    if !self.run_forward(x_embed, pos, true, nil)
+      return nil
+    end
+    win: U32 = 0
+    if !@argmax_out_buf.download_raw(bitcast[Ptr[U8]](&win), 4, 0)
+      return nil
+    end
+    win.to_usize
+  end
+
+  def download_hidden(out_hidden: Ptr[F32]) -> Bool
+    if !self.is_valid()
+      return false
+    end
+    @x_buf.download_raw(bitcast[Ptr[U8]](out_hidden), (@cfg.dim * 4).to_u64, 0)
+  end
+
+  def destroy() -> Void
+    if !@valid
+      return
+    end
+    i: Usize = 0
+    while i < @layers.len
+      @layers[i].destroy(@tgpu)
+      i += 1
+    end
+    @out_norm.destroy()
+    @lm_head.release(@tgpu)
+    @x_stage.destroy()
+    @x_buf.destroy()
+    @xb_buf.destroy()
+    @xb2_buf.destroy()
+    @hb_buf.destroy()
+    @hb2_buf.destroy()
+    @q_buf.destroy()
+    @k_cur_buf.destroy()
+    @v_cur_buf.destroy()
+    @logits_buf.destroy()
+    @logits_stage.destroy()
+    @argmax_out_buf.destroy()
+    @valid = false
+  end
+end
+
+def open_gpu_graph(
+  cfg: TransformerConfig,
+  layers: Array[TransformerLayerWeights],
+  out_norm: Slice[F32],
+  lm_head: LinearStorage,
+  mode: I32,
+  tgpu: TensorGpu
+) -> GpuGraph?
+  if !tgpu.is_valid() or layers.len == 0
+    return nil
+  end
+  head_dim = cfg.head_dim()
+  if head_dim == 0 or head_dim > graph_max_attn_head_dim or (head_dim & 1) != 0
+    return nil
+  end
+  if cfg.dim == 0 or cfg.hidden_dim == 0 or cfg.vocab_size == 0 or cfg.max_seq == 0 or cfg.n_kv_heads == 0
+    return nil
+  end
+
+  dev = tgpu.raw_device()
+  p_rms = dev.get_or_create_pipeline("hlt_graph_rmsnorm_256", kernel_graph_rmsnorm_f32_builder(256))
+  p_rope = dev.get_or_create_pipeline("hlt_graph_rope_kv_64", kernel_graph_rope_kv_write_f32_builder(64))
+  p_kv = dev.get_or_create_pipeline("hlt_graph_kv_only_256", kernel_graph_kv_write_only_f32_builder(256))
+  p_attn = dev.get_or_create_pipeline("hlt_graph_gqa_attn_64", kernel_graph_gqa_attn_decode_f32_builder(64))
+  p_add = dev.get_or_create_pipeline("hlt_graph_vec_add_in_256", kernel_graph_vec_add_inplace_f32_builder(256))
+  p_sw = dev.get_or_create_pipeline("hlt_graph_swiglu_in_256", kernel_graph_swiglu_inplace_f32_builder(256))
+  p_am = dev.get_or_create_pipeline("hlt_graph_argmax_256", kernel_graph_argmax_f32_builder(256))
+  if p_rms == nil or p_rope == nil or p_kv == nil or p_attn == nil or p_add == nil or p_sw == nil or p_am == nil
+    return nil
+  end
+
+  gemv_pipes = Array[ComputePipeline?].new()
+  mi: Usize = 0
+  while mi < 8
+    gemv_pipes.push(nil)
+    mi += 1
+  end
+
+  gcfg = gpu_graph_config_from_transformer(cfg, mode)
+  dim = gcfg.dim
+  q_dim = gcfg.q_dim
+  kv_dim = gcfg.kv_dim
+  hidden_dim = gcfg.hidden_dim
+  vocab_size = gcfg.vocab_size
+  xb_dim = dim
+  if q_dim > xb_dim
+    xb_dim = q_dim
+  end
+  kv_cache_bytes = (gcfg.max_seq * kv_dim * 4).to_u64
+
+  gpu_layers = Array[GpuGraphLayer].new()
+  li: Usize = 0
+  while li < layers.len
+    lw = layers[li]
+    an_opt = upload_f32_device_buf(dev, lw.attn_norm)
+    fn_opt = upload_f32_device_buf(dev, lw.ffn_norm)
+    wq_opt = acquire_graph_weight(tgpu, lw.wq, mode)
+    wk_opt = acquire_graph_weight(tgpu, lw.wk, mode)
+    wv_opt = acquire_graph_weight(tgpu, lw.wv, mode)
+    wo_opt = acquire_graph_weight(tgpu, lw.wo, mode)
+    w1_opt = acquire_graph_weight(tgpu, lw.w1, mode)
+    w3_opt = acquire_graph_weight(tgpu, lw.w3, mode)
+    w2_opt = acquire_graph_weight(tgpu, lw.w2, mode)
+    kc_opt = dev.create_storage_buffer(kv_cache_bytes, false)
+    vc_opt = dev.create_storage_buffer(kv_cache_bytes, false)
+    if an_opt == nil or fn_opt == nil or wq_opt == nil or wk_opt == nil or wv_opt == nil or \
+       wo_opt == nil or w1_opt == nil or w3_opt == nil or w2_opt == nil or kc_opt == nil or vc_opt == nil
+      if an_opt != nil
+        an_opt.destroy()
+      end
+      if fn_opt != nil
+        fn_opt.destroy()
+      end
+      if wq_opt != nil
+        wq_opt.release(tgpu)
+      end
+      if wk_opt != nil
+        wk_opt.release(tgpu)
+      end
+      if wv_opt != nil
+        wv_opt.release(tgpu)
+      end
+      if wo_opt != nil
+        wo_opt.release(tgpu)
+      end
+      if w1_opt != nil
+        w1_opt.release(tgpu)
+      end
+      if w3_opt != nil
+        w3_opt.release(tgpu)
+      end
+      if w2_opt != nil
+        w2_opt.release(tgpu)
+      end
+      if kc_opt != nil
+        kc_opt.destroy()
+      end
+      if vc_opt != nil
+        vc_opt.destroy()
+      end
+      ci: Usize = 0
+      while ci < gpu_layers.len
+        gpu_layers[ci].destroy(tgpu)
+        ci += 1
+      end
+      return nil
+    end
+
+    bq_opt: GpuBuffer? = nil
+    if lw.bq.len == q_dim
+      bq_opt = upload_f32_device_buf(dev, lw.bq)
+    end
+    bk_opt: GpuBuffer? = nil
+    if lw.bk.len == kv_dim
+      bk_opt = upload_f32_device_buf(dev, lw.bk)
+    end
+    bv_opt: GpuBuffer? = nil
+    if lw.bv.len == kv_dim
+      bv_opt = upload_f32_device_buf(dev, lw.bv)
+    end
+
+    win: Usize = 0
+    if lw.is_sliding and gcfg.sliding_window > 0
+      win = gcfg.sliding_window
+    end
+
+    layer_weights: Array[GpuGraphWeight] = [wq_opt, wk_opt, wv_opt, wo_opt, w1_opt, w3_opt, w2_opt]
+    wi: Usize = 0
+    while wi < layer_weights.len
+      wm = layer_weights[wi].wb.mode
+      if wm >= 0 and wm.to_usize < gemv_pipes.len and gemv_pipes[wm.to_usize] == nil
+        gp_opt = tgpu.get_gemv_pipeline(wm)
+        if gp_opt != nil
+          gemv_pipes[wm.to_usize] = gp_opt
+        end
+      end
+      wi += 1
+    end
+
+    gpu_layers.push(GpuGraphLayer.new(
+      an_opt, fn_opt,
+      wq_opt, wk_opt, wv_opt, wo_opt,
+      w1_opt, w3_opt, w2_opt,
+      bq_opt, bk_opt, bv_opt,
+      kc_opt, vc_opt,
+      win, lw.use_rope
+    ))
+    li += 1
+  end
+
+  on_opt = upload_f32_device_buf(dev, out_norm)
+  lh_opt = acquire_graph_weight(tgpu, lm_head, mode)
+  if lh_opt != nil
+    lm_m = lh_opt.wb.mode
+    if lm_m >= 0 and lm_m.to_usize < gemv_pipes.len and gemv_pipes[lm_m.to_usize] == nil
+      gemv_pipes[lm_m.to_usize] = tgpu.get_gemv_pipeline(lm_m)
+    end
+  end
+
+  x_stage = dev.create_storage_buffer((dim * 4).to_u64, true)
+  x_buf = dev.create_storage_buffer((dim * 4).to_u64, false)
+  xb_buf = dev.create_storage_buffer((xb_dim * 4).to_u64, false)
+  xb2_buf = dev.create_storage_buffer((dim * 4).to_u64, false)
+  hb_buf = dev.create_storage_buffer((hidden_dim * 4).to_u64, false)
+  hb2_buf = dev.create_storage_buffer((hidden_dim * 4).to_u64, false)
+  q_buf = dev.create_storage_buffer((q_dim * 4).to_u64, false)
+  k_cur_buf = dev.create_storage_buffer((kv_dim * 4).to_u64, false)
+  v_cur_buf = dev.create_storage_buffer((kv_dim * 4).to_u64, false)
+  logits_buf = dev.create_storage_buffer((vocab_size * 4).to_u64, false)
+  logits_stage = dev.create_storage_buffer((vocab_size * 4).to_u64, true)
+  argmax_out_buf = dev.create_storage_buffer(4, true)
+
+  if on_opt == nil or lh_opt == nil or \
+     x_stage == nil or x_buf == nil or xb_buf == nil or xb2_buf == nil or \
+     hb_buf == nil or hb2_buf == nil or q_buf == nil or k_cur_buf == nil or v_cur_buf == nil or \
+     logits_buf == nil or logits_stage == nil or argmax_out_buf == nil
+    ci: Usize = 0
+    while ci < gpu_layers.len
+      gpu_layers[ci].destroy(tgpu)
+      ci += 1
+    end
+    if on_opt != nil
+      on_opt.destroy()
+    end
+    if lh_opt != nil
+      lh_opt.release(tgpu)
+    end
+    if x_stage != nil
+      x_stage.destroy()
+    end
+    if x_buf != nil
+      x_buf.destroy()
+    end
+    if xb_buf != nil
+      xb_buf.destroy()
+    end
+    if xb2_buf != nil
+      xb2_buf.destroy()
+    end
+    if hb_buf != nil
+      hb_buf.destroy()
+    end
+    if hb2_buf != nil
+      hb2_buf.destroy()
+    end
+    if q_buf != nil
+      q_buf.destroy()
+    end
+    if k_cur_buf != nil
+      k_cur_buf.destroy()
+    end
+    if v_cur_buf != nil
+      v_cur_buf.destroy()
+    end
+    if logits_buf != nil
+      logits_buf.destroy()
+    end
+    if logits_stage != nil
+      logits_stage.destroy()
+    end
+    if argmax_out_buf != nil
+      argmax_out_buf.destroy()
+    end
+    return nil
+  end
+
+  GpuGraph.new(
+    tgpu, gcfg, gpu_layers, on_opt, lh_opt,
+    x_stage, x_buf, xb_buf, xb2_buf, hb_buf, hb2_buf,
+    q_buf, k_cur_buf, v_cur_buf,
+    logits_buf, logits_stage, argmax_out_buf,
+    p_rms, p_rope, p_kv, p_attn, p_add, p_sw, p_am,
+    gemv_pipes
+  )
+end

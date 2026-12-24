@@ -82,12 +82,19 @@ class SafetensorsSummary
   end
 end
 
+struct HltsRecordRef
+  kind: U8
+  payload_off: I64
+  payload_len: U64
+end
+
 class HeaderReadResult
   summary: SafetensorsSummary
   hdr_len_u64: U64
   hdr_buf: Slice[U8]
+  is_hlts: Bool
 
-  def initialize(@summary: SafetensorsSummary, @hdr_len_u64: U64, @hdr_buf: Slice[U8])
+  def initialize(@summary: SafetensorsSummary, @hdr_len_u64: U64, @hdr_buf: Slice[U8], @is_hlts: Bool = false)
   end
 end
 
@@ -307,9 +314,37 @@ def read_header_from_file_opts(f: File, allow_hlts: Bool) -> Result[HeaderReadRe
           ti += 1
         end
       end
-      return Result[HeaderReadResult, String].ok(HeaderReadResult.new(summary, hdr_len_u64, hdr_buf))
+      return Result[HeaderReadResult, String].ok(HeaderReadResult.new(summary, hdr_len_u64, hdr_buf, is_hlts))
     end
   end
+end
+
+# Index the 9-byte per-tensor record headers of an HLTS (.hlt) archive without reading payloads.
+def scan_hlts_records(f: File, summary: SafetensorsSummary) -> Result[Array[HltsRecordRef], String]
+  in_sz = f.size()?
+  cur_off = summary.data_offset
+  rec_hdr = Heap.alloc_slice[U8](9)
+  defer Heap.free_slice(rec_hdr)
+  out = Array[HltsRecordRef].new()
+  ti: Usize = 0
+  while ti < summary.tensors.len
+    t = summary.tensors[ti]
+    if cur_off < 0 or in_sz - cur_off < 9
+      return Result[Array[HltsRecordRef], String].err("truncated HLTS tensor record for #{t.name}")
+    end
+    _ = f.read_exact_at(rec_hdr, cur_off)?
+    cur_off += 9
+    kind = rec_hdr[0]
+    plen_u64 = plane.read_u64_le(rec_hdr.ptr, 1)
+    plen_i64 = plen_u64.to_i64
+    if plen_i64 < 0 or plen_i64 > in_sz - cur_off
+      return Result[Array[HltsRecordRef], String].err("invalid HLTS payload length for #{t.name}")
+    end
+    out.push(HltsRecordRef.new(kind, cur_off, plen_u64))
+    cur_off += plen_i64
+    ti += 1
+  end
+  Result[Array[HltsRecordRef], String].ok(out)
 end
 
 def read_safetensors_header_from_file(f: File) -> Result[HeaderReadResult, String]
@@ -416,7 +451,33 @@ def resolve_safetensors_shards(in_path: String) -> Result[Array[String], String]
   if fs.is_dir(in_path)
     idx_cand = path.join(in_path, "model.safetensors.index.json")
     if fs.exists(idx_cand)
-      return parse_index_json_shards(idx_cand, in_path)
+      idx_res = parse_index_json_shards(idx_cand, in_path)
+      match idx_res
+      when .ok(idx_shards)
+        all_exist = true
+        remapped = Array[String].new()
+        si: Usize = 0
+        while si < idx_shards.len
+          sp = idx_shards[si]
+          if fs.exists(sp)
+            remapped.push(sp)
+          else
+            hlt_alt = path.join(in_path, "#{path.stem(sp)}.hlt")
+            if fs.exists(hlt_alt)
+              remapped.push(hlt_alt)
+            else
+              all_exist = false
+              break
+            end
+          end
+          si += 1
+        end
+        if all_exist and remapped.len > 0
+          return Result[Array[String], String].ok(remapped)
+        end
+      when .err(e)
+        return Result[Array[String], String].err(e)
+      end
     end
     names = fs.list_names(in_path)?
     found = Array[String].new()
@@ -428,7 +489,16 @@ def resolve_safetensors_shards(in_path: String) -> Result[Array[String], String]
       i += 1
     end
     if found.len == 0
-      return Result[Array[String], String].err("no .safetensors files found in directory: #{in_path}")
+      i = 0
+      while i < names.len
+        if str_has_suffix(names[i], ".hlt")
+          found.push(names[i])
+        end
+        i += 1
+      end
+    end
+    if found.len == 0
+      return Result[Array[String], String].err("no .safetensors or .hlt files found in directory: #{in_path}")
     end
     sort_strings_lex(found)
     shards = Array[String].new()

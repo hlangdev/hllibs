@@ -11,6 +11,7 @@ import "hltensor" as hlt
 import "hltensor/plane" as plane
 import "hltensor/quant" as quant
 import "hltensor/safetensors" as st
+import "hltensor/gpu"
 import fmt
 
 struct TensorCompStats
@@ -644,11 +645,52 @@ struct GpuBenchRow
   bytes: Usize
   avg_ms: F64
   gbs: F64
+  e2e_ms: F64
+  e2e_gbs: F64
   gflops: F64
+  y_cos: F64
 end
 
-# Run VRAM-resident hlgpu compute benchmarks (FP32/Q8_0/Q4_0 GEMV + FP32 register-tiled GEMM)
-# through hltensor's TensorGpu backend for direct comparison with CPU QuantPool.
+struct GpuSweepRow
+  label: String
+  device_name: String
+  n_layers: Usize
+  layer_bytes: Usize
+  total_bytes: Usize
+  kernel_per_layer_ms: F64
+  kernel_gbs: F64
+  e2e_per_layer_ms: F64
+  e2e_gbs: F64
+end
+
+def record_gpu_gemv_row(
+  out: Array[GpuBenchRow],
+  gpu: TensorGpu,
+  wb: GpuWeightBuffer,
+  label: String,
+  dev_name: String,
+  bytes: Usize,
+  rows: Usize,
+  cols: Usize,
+  x_ptr: Ptr[F32],
+  y_gpu: Slice[F32],
+  y_ref: Slice[F32],
+  warmup: U32,
+  runs: U32
+) -> Void
+  kms = gpu.gemv_resident_bench_ms(wb, x_ptr, warmup, runs)
+  ems = gpu.gemv_resident_e2e_bench_ms(wb, x_ptr, y_gpu.ptr, warmup, runs)
+  if kms > 0.0 and ems > 0.0
+    kgbs = (bytes.to_f64 / 1000000000.0) / (kms / 1000.0)
+    egbs = (bytes.to_f64 / 1000000000.0) / (ems / 1000.0)
+    gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (kms / 1000.0)
+    ym = hlt.compare_f32_tensors(y_ref.ptr, y_gpu.ptr, rows)
+    out.push(GpuBenchRow.new(label, dev_name, bytes, kms, kgbs, ems, egbs, gflops, ym.cosine_sim))
+  end
+end
+
+# Run VRAM-resident single-matrix hlgpu compute benchmarks (reporting BOTH pure-shader
+# VkQueryPool timings AND host-synchronized upload+submit+readback E2E timings + y_cos vs FP32).
 def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBenchRow]
   out = Array[GpuBenchRow].new()
   gpu_opt = hlt.open_tensor_gpu()
@@ -662,8 +704,12 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
   aligned = rows * cols
   f32_w = Heap.alloc_slice[F32](aligned)
   x_vec = Heap.alloc_slice[F32](cols)
+  y_ref = Heap.alloc_slice[F32](rows)
+  y_gpu = Heap.alloc_slice[F32](rows)
   defer Heap.free_slice(f32_w)
   defer Heap.free_slice(x_vec)
+  defer Heap.free_slice(y_ref)
+  defer Heap.free_slice(y_gpu)
 
   fill_f32_synthetic(f32_w, aligned, 0x243F6A8885A308D3.to_u64)
   st_rng: U64 = 0x13198A2E03707344.to_u64
@@ -674,6 +720,9 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
     i += 1
   end
 
+  # Compute exact CPU FP32 reference y_ref for GPU output verification
+  hlt.gemv_dispatch(hlt.gemv_mode_f32, f32_w.ptr, bitcast[Ptr[U8]](f32_w.ptr), x_vec.ptr, y_ref.ptr, rows, cols, 8)
+
   warmup: U32 = 3
   runs: U32 = 10
 
@@ -681,17 +730,24 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
   wf_opt = gpu.upload_weights_f32(f32_w.ptr, rows, cols)
   if wf_opt != nil
     wf = wf_opt
-    ms = gpu.gemv_resident_bench_ms(wf, x_vec.ptr, warmup, runs)
-    wf.destroy()
-    if ms > 0.0
-      bytes = aligned * 4
-      gbs = (bytes.to_f64 / 1000000000.0) / (ms / 1000.0)
-      gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (ms / 1000.0)
-      out.push(GpuBenchRow.new("GPU FP32 GEMV", dev_name, bytes, ms, gbs, gflops))
+    record_gpu_gemv_row(out, gpu, wf, "GPU FP32 GEMV", dev_name, aligned * 4, rows, cols, x_vec.ptr, y_gpu, y_ref, warmup, runs)
+    gpu.release_weight_buffer(wf)
+  end
+
+  # 2. HLT1 / HLG1 lossless BF16 GEMV (compressed-domain VRAM resident)
+  if (cols & 255) == 0
+    hlg_sl = hlt.pack_hlg1_from_f32(f32_w.ptr, rows, cols)
+    hlg_bytes = hlg_sl.len
+    wh_opt = gpu.upload_weights_hlt1(hlg_sl.ptr, hlg_bytes, rows, cols)
+    Heap.free_slice(hlg_sl)
+    if wh_opt != nil
+      wh = wh_opt
+      record_gpu_gemv_row(out, gpu, wh, "GPU HLT1 GEMV", dev_name, hlg_bytes, rows, cols, x_vec.ptr, y_gpu, y_ref, warmup, runs)
+      gpu.release_weight_buffer(wh)
     end
   end
 
-  # 2. Q8_0 GEMV (direct hltensor 36-byte block ABI, VRAM resident)
+  # 3. Q8_0 / Q4_0 / Q8_K_REP / Q4_K_REP GEMV (VRAM resident)
   if (cols & 31) == 0
     q8_bytes = quant.quant_byte_count(hlt.gemv_mode_q8, aligned)
     q8_buf = Heap.alloc_slice[U8](q8_bytes)
@@ -700,16 +756,10 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
     Heap.free_slice(q8_buf)
     if wq8_opt != nil
       wq8 = wq8_opt
-      ms = gpu.gemv_resident_bench_ms(wq8, x_vec.ptr, warmup, runs)
-      wq8.destroy()
-      if ms > 0.0
-        gbs = (q8_bytes.to_f64 / 1000000000.0) / (ms / 1000.0)
-        gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (ms / 1000.0)
-        out.push(GpuBenchRow.new("GPU Q8_0 GEMV", dev_name, q8_bytes, ms, gbs, gflops))
-      end
+      record_gpu_gemv_row(out, gpu, wq8, "GPU Q8_0 GEMV", dev_name, q8_bytes, rows, cols, x_vec.ptr, y_gpu, y_ref, warmup, runs)
+      gpu.release_weight_buffer(wq8)
     end
 
-    # 3. Q4_0 GEMV (direct hltensor 20-byte block ABI, VRAM resident)
     q4_bytes = quant.quant_byte_count(hlt.gemv_mode_q4, aligned)
     q4_buf = Heap.alloc_slice[U8](q4_bytes)
     _ = quant.quantize_q4(f32_w.ptr, aligned, q4_buf.ptr)
@@ -717,13 +767,40 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
     Heap.free_slice(q4_buf)
     if wq4_opt != nil
       wq4 = wq4_opt
-      ms = gpu.gemv_resident_bench_ms(wq4, x_vec.ptr, warmup, runs)
-      wq4.destroy()
-      if ms > 0.0
-        gbs = (q4_bytes.to_f64 / 1000000000.0) / (ms / 1000.0)
-        gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (ms / 1000.0)
-        out.push(GpuBenchRow.new("GPU Q4_0 GEMV", dev_name, q4_bytes, ms, gbs, gflops))
-      end
+      record_gpu_gemv_row(out, gpu, wq4, "GPU Q4_0 GEMV", dev_name, q4_bytes, rows, cols, x_vec.ptr, y_gpu, y_ref, warmup, runs)
+      gpu.release_weight_buffer(wq4)
+    end
+  end
+
+  if (cols & 255) == 0
+    q8k_bytes = quant.quant_byte_count(hlt.gemv_mode_q8k, aligned)
+    q8kr_bytes = quant.quant_byte_count(hlt.gemv_mode_q8k_rep, aligned)
+    q8k_tmp = Heap.alloc_slice[U8](q8k_bytes)
+    q8kr_buf = Heap.alloc_slice[U8](q8kr_bytes)
+    _ = quant.quantize_q8_k(f32_w.ptr, aligned, q8k_tmp.ptr)
+    _ = quant.repack_q8_k(q8k_tmp.ptr, aligned, q8kr_buf.ptr)
+    Heap.free_slice(q8k_tmp)
+    wq8kr_opt = gpu.upload_weights_q8_k_rep(q8kr_buf.ptr, rows, cols)
+    Heap.free_slice(q8kr_buf)
+    if wq8kr_opt != nil
+      wq8kr = wq8kr_opt
+      record_gpu_gemv_row(out, gpu, wq8kr, "GPU Q8_K_REP GEMV", dev_name, q8kr_bytes, rows, cols, x_vec.ptr, y_gpu, y_ref, warmup, runs)
+      gpu.release_weight_buffer(wq8kr)
+    end
+
+    q4k_bytes = quant.quant_byte_count(hlt.gemv_mode_q4k, aligned)
+    q4kr_bytes = quant.quant_byte_count(hlt.gemv_mode_q4k_rep, aligned)
+    q4k_tmp = Heap.alloc_slice[U8](q4k_bytes)
+    q4kr_buf = Heap.alloc_slice[U8](q4kr_bytes)
+    _ = quant.quantize_q4_k(f32_w.ptr, aligned, q4k_tmp.ptr)
+    _ = quant.repack_q4_k(q4k_tmp.ptr, aligned, q4kr_buf.ptr)
+    Heap.free_slice(q4k_tmp)
+    wq4kr_opt = gpu.upload_weights_q4_k_rep(q4kr_buf.ptr, rows, cols)
+    Heap.free_slice(q4kr_buf)
+    if wq4kr_opt != nil
+      wq4kr = wq4kr_opt
+      record_gpu_gemv_row(out, gpu, wq4kr, "GPU Q4_K_REP GEMV", dev_name, q4kr_bytes, rows, cols, x_vec.ptr, y_gpu, y_ref, warmup, runs)
+      gpu.release_weight_buffer(wq4kr)
     end
   end
 
@@ -754,7 +831,137 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
     bytes_mm = (mm_m * mm_k + mm_k * mm_n + mm_m * mm_n) * 4
     gbs = (bytes_mm.to_f64 / 1000000000.0) / (ms_mm / 1000.0)
     gflops = (2.0 * mm_m.to_f64 * mm_n.to_f64 * mm_k.to_f64 / 1000000000.0) / (ms_mm / 1000.0)
-    out.push(GpuBenchRow.new("GPU FP32 GEMM #{mm_m}x#{mm_n}x#{mm_k}", dev_name, bytes_mm, ms_mm, gbs, gflops))
+    out.push(GpuBenchRow.new("GPU FP32 GEMM #{mm_m}x#{mm_n}x#{mm_k}", dev_name, bytes_mm, ms_mm, gbs, ms_mm, gbs, gflops, 1.0))
+  end
+
+  out
+end
+
+def run_one_vram_sweep(
+  out: Array[GpuSweepRow],
+  gpu: TensorGpu,
+  label: String,
+  dev_name: String,
+  mode: I32,
+  f32_w: Ptr[F32],
+  q_w: Ptr[U8],
+  q_len: Usize,
+  layer_bytes: Usize,
+  rows: Usize,
+  cols: Usize,
+  min_vram_bytes: Usize,
+  x_ptr: Ptr[F32],
+  y_ptr: Ptr[F32]
+) -> Void
+  if layer_bytes == 0
+    return
+  end
+  n_layers = (min_vram_bytes / layer_bytes) + 1
+  if n_layers < 2
+    n_layers = 2
+  end
+  if n_layers > 48
+    n_layers = 48
+  end
+  layers = Array[GpuWeightBuffer].new()
+  li: Usize = 0
+  while li < n_layers
+    wb_opt = gpu.upload_weights_mode(f32_w, q_w, rows, cols, mode, q_len)
+    if wb_opt == nil
+      break
+    end
+    layers.push(wb_opt)
+    li += 1
+  end
+  if layers.len >= 2
+    tot_b = layers.len * layer_bytes
+    kms = gpu.gemv_sweep_kernel_bench_ms(layers, x_ptr, 1, 3)
+    ems = gpu.gemv_sweep_e2e_bench_ms(layers, x_ptr, y_ptr, 1, 3)
+    if kms > 0.0 and ems > 0.0
+      kgbs = (layer_bytes.to_f64 / 1000000000.0) / (kms / 1000.0)
+      egbs = (layer_bytes.to_f64 / 1000000000.0) / (ems / 1000.0)
+      out.push(GpuSweepRow.new(label, dev_name, layers.len, layer_bytes, tot_b, kms, kgbs, ems, egbs))
+    end
+  end
+  ri: Usize = 0
+  while ri < layers.len
+    gpu.release_weight_buffer(layers[ri])
+    ri += 1
+  end
+end
+
+# Multi-layer cold-VRAM sweep allocating >256 MiB of distinct weight buffers per format
+# so GPU L2 / Infinity Cache (72-96 MB) is completely busted on every pass.
+def run_gpu_vram_sweep_suite(rows: Usize, cols: Usize, min_vram_bytes: Usize = 268435456) -> Array[GpuSweepRow]
+  out = Array[GpuSweepRow].new()
+  gpu_opt = hlt.open_tensor_gpu()
+  if gpu_opt == nil
+    return out
+  end
+  gpu = gpu_opt
+  defer gpu.destroy()
+
+  dev_name = gpu.device_name()
+  aligned = rows * cols
+  f32_w = Heap.alloc_slice[F32](aligned)
+  x_vec = Heap.alloc_slice[F32](cols)
+  y_gpu = Heap.alloc_slice[F32](rows)
+  defer Heap.free_slice(f32_w)
+  defer Heap.free_slice(x_vec)
+  defer Heap.free_slice(y_gpu)
+
+  fill_f32_synthetic(f32_w, aligned, 0x243F6A8885A308D3.to_u64)
+  st_rng: U64 = 0x13198A2E03707344.to_u64
+  i: Usize = 0
+  while i < cols
+    r = fmt.next_xorshift64(&st_rng)
+    x_vec[i] = ((((r >> 11).to_f64 / 9007199254740992.0) - 0.5) * 2.0).to_f32
+    i += 1
+  end
+
+  dummy_q = bitcast[Ptr[U8]](f32_w.ptr)
+  run_one_vram_sweep(out, gpu, "FP32", dev_name, hlt.gemv_mode_f32, f32_w.ptr, dummy_q, 0, aligned * 4, rows, cols, min_vram_bytes, x_vec.ptr, y_gpu.ptr)
+
+  if (cols & 255) == 0
+    hlg_sl = hlt.pack_hlg1_from_f32(f32_w.ptr, rows, cols)
+    run_one_vram_sweep(out, gpu, "HLT1", dev_name, hlt.gemv_mode_hlt1, f32_w.ptr, hlg_sl.ptr, hlg_sl.len, hlg_sl.len, rows, cols, min_vram_bytes, x_vec.ptr, y_gpu.ptr)
+    Heap.free_slice(hlg_sl)
+  end
+
+  if (cols & 31) == 0
+    q8_bytes = quant.quant_byte_count(hlt.gemv_mode_q8, aligned)
+    q8_buf = Heap.alloc_slice[U8](q8_bytes)
+    _ = quant.quantize_q8(f32_w.ptr, aligned, q8_buf.ptr)
+    run_one_vram_sweep(out, gpu, "Q8_0", dev_name, hlt.gemv_mode_q8, f32_w.ptr, q8_buf.ptr, q8_bytes, q8_bytes, rows, cols, min_vram_bytes, x_vec.ptr, y_gpu.ptr)
+    Heap.free_slice(q8_buf)
+
+    q4_bytes = quant.quant_byte_count(hlt.gemv_mode_q4, aligned)
+    q4_buf = Heap.alloc_slice[U8](q4_bytes)
+    _ = quant.quantize_q4(f32_w.ptr, aligned, q4_buf.ptr)
+    run_one_vram_sweep(out, gpu, "Q4_0", dev_name, hlt.gemv_mode_q4, f32_w.ptr, q4_buf.ptr, q4_bytes, q4_bytes, rows, cols, min_vram_bytes, x_vec.ptr, y_gpu.ptr)
+    Heap.free_slice(q4_buf)
+  end
+
+  if (cols & 255) == 0
+    q8k_bytes = quant.quant_byte_count(hlt.gemv_mode_q8k, aligned)
+    q8kr_bytes = quant.quant_byte_count(hlt.gemv_mode_q8k_rep, aligned)
+    q8k_tmp = Heap.alloc_slice[U8](q8k_bytes)
+    q8kr_buf = Heap.alloc_slice[U8](q8kr_bytes)
+    _ = quant.quantize_q8_k(f32_w.ptr, aligned, q8k_tmp.ptr)
+    _ = quant.repack_q8_k(q8k_tmp.ptr, aligned, q8kr_buf.ptr)
+    Heap.free_slice(q8k_tmp)
+    run_one_vram_sweep(out, gpu, "Q8_K_REP", dev_name, hlt.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, q8kr_bytes, q8kr_bytes, rows, cols, min_vram_bytes, x_vec.ptr, y_gpu.ptr)
+    Heap.free_slice(q8kr_buf)
+
+    q4k_bytes = quant.quant_byte_count(hlt.gemv_mode_q4k, aligned)
+    q4kr_bytes = quant.quant_byte_count(hlt.gemv_mode_q4k_rep, aligned)
+    q4k_tmp = Heap.alloc_slice[U8](q4k_bytes)
+    q4kr_buf = Heap.alloc_slice[U8](q4kr_bytes)
+    _ = quant.quantize_q4_k(f32_w.ptr, aligned, q4k_tmp.ptr)
+    _ = quant.repack_q4_k(q4k_tmp.ptr, aligned, q4kr_buf.ptr)
+    Heap.free_slice(q4k_tmp)
+    run_one_vram_sweep(out, gpu, "Q4_K_REP", dev_name, hlt.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, q4kr_bytes, q4kr_bytes, rows, cols, min_vram_bytes, x_vec.ptr, y_gpu.ptr)
+    Heap.free_slice(q4kr_buf)
   end
 
   out

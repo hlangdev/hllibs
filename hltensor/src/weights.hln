@@ -7,6 +7,7 @@ import "std/path" as path
 import "std/json" as json
 import "std/str" as str
 import "std/result" as result
+import plane
 import quant
 import safetensors
 import model
@@ -580,6 +581,203 @@ def build_and_free_temp(f32_sl: Slice[F32], rows: Usize, cols: Usize, mode: I32,
   mat
 end
 
+# Unified F32 tensor reader supporting both raw .safetensors shards and compressed/quantized .hlt (HLTS) shards.
+def read_shard_tensor_f32(
+    f: File,
+    is_hlts: Bool,
+    records: Array[HltsRecordRef],
+    ti: Usize,
+    data_off: I64,
+    total_sz: I64,
+    t: TensorEntry,
+    expected_elems: Usize,
+    ppool: PlanePool
+  ) -> Result[Slice[F32], String]
+  if !is_hlts
+    return read_tensor_f32(f, data_off, total_sz, t, expected_elems)
+  end
+  if ti >= records.len
+    return Result[Slice[F32], String].err("HLTS record index out of range for '#{t.name}'")
+  end
+  elem_bytes = safetensors.float_dtype_elem_bytes(t.dtype)
+  if elem_bytes <= 0
+    return Result[Slice[F32], String].err("unsupported dtype '#{t.dtype}' for tensor '#{t.name}'")
+  end
+  blen = t.byte_len()
+  if blen <= 0 or (blen % elem_bytes) != 0
+    return Result[Slice[F32], String].err("invalid tensor byte length for '#{t.name}'")
+  end
+  n_elems = (blen / elem_bytes).to_usize
+  if expected_elems > 0 and n_elems != expected_elems
+    return Result[Slice[F32], String].err("tensor '#{t.name}' element count #{n_elems} != expected #{expected_elems}")
+  end
+  rec = records[ti]
+  if rec.kind == safetensors.hlts_kind_raw
+    if rec.payload_len != blen.to_u64
+      return Result[Slice[F32], String].err("HLTS raw length mismatch for '#{t.name}'")
+    end
+    raw_sl = Heap.alloc_slice[U8](blen.to_usize)
+    rres = f.read_exact_at(raw_sl, rec.payload_off)
+    match rres
+    when .err(e)
+      Heap.free_slice(raw_sl)
+      return Result[Slice[F32], String].err(e)
+    when .ok(_)
+    end
+    f32_sl = Heap.alloc_slice[F32](n_elems)
+    safetensors.float_raw_to_f32(t.dtype, raw_sl.ptr, n_elems, f32_sl.ptr)
+    Heap.free_slice(raw_sl)
+    return Result[Slice[F32], String].ok(f32_sl)
+  elsif rec.kind == safetensors.hlts_kind_hlt1
+    p_sl = Heap.alloc_slice[U8](rec.payload_len.to_usize)
+    rres = f.read_exact_at(p_sl, rec.payload_off)
+    match rres
+    when .err(e)
+      Heap.free_slice(p_sl)
+      return Result[Slice[F32], String].err(e)
+    when .ok(_)
+    end
+    dec_res = ppool.hlt1_unpack_slice(p_sl)
+    Heap.free_slice(p_sl)
+    match dec_res
+    when .err(e)
+      return Result[Slice[F32], String].err("HLT1 unpack failed on '#{t.name}': #{e}")
+    when .ok(dec)
+      if dec.len.to_i64 != blen
+        Heap.free_slice(dec)
+        return Result[Slice[F32], String].err("HLT1 unpacked length mismatch on '#{t.name}'")
+      end
+      f32_sl = Heap.alloc_slice[F32](n_elems)
+      safetensors.float_raw_to_f32(t.dtype, dec.ptr, n_elems, f32_sl.ptr)
+      Heap.free_slice(dec)
+      return Result[Slice[F32], String].ok(f32_sl)
+    end
+  elsif rec.kind >= safetensors.hlts_kind_q8_0 and rec.kind <= safetensors.hlts_kind_q4_k_rep
+    rec_qm = (rec.kind - 1).to_i32
+    exp_qb = safetensors.quant_byte_len(rec_qm, n_elems)
+    if rec.payload_len != exp_qb.to_u64
+      return Result[Slice[F32], String].err("HLTS quantized payload size mismatch on '#{t.name}'")
+    end
+    q_sl = Heap.alloc_slice[U8](exp_qb)
+    rres = f.read_exact_at(q_sl, rec.payload_off)
+    match rres
+    when .err(e)
+      Heap.free_slice(q_sl)
+      return Result[Slice[F32], String].err(e)
+    when .ok(_)
+    end
+    f32_sl = Heap.alloc_slice[F32](n_elems)
+    safetensors.dequantize_by_mode(rec_qm, q_sl.ptr, n_elems, f32_sl.ptr)
+    Heap.free_slice(q_sl)
+    return Result[Slice[F32], String].ok(f32_sl)
+  end
+  Result[Slice[F32], String].err("unknown HLTS record kind #{rec.kind} on '#{t.name}'")
+end
+
+# Unified 2D linear matrix loader supporting zero-unpack quantized .hlt loading,
+# direct BF16 -> lossless HLG1 packing without F32 round-trip, and general fallback.
+def read_shard_linear(
+    f: File,
+    is_hlts: Bool,
+    records: Array[HltsRecordRef],
+    ti: Usize,
+    data_off: I64,
+    total_sz: I64,
+    t: TensorEntry,
+    rows: Usize,
+    cols: Usize,
+    target_mode: I32,
+    qpool: QuantPool,
+    ppool: PlanePool
+  ) -> Result[LinearStorage, String]
+  n_elems = rows * cols
+  eff = model.resolve_linear_mode(target_mode, cols)
+
+  # Fast path 1: pre-quantized .hlt record matching target mode (or Q4_K/Q8_K -> *_REP repack)
+  if is_hlts and ti < records.len
+    rec = records[ti]
+    if rec.kind >= safetensors.hlts_kind_q8_0 and rec.kind <= safetensors.hlts_kind_q4_k_rep
+      rec_qm = (rec.kind - 1).to_i32
+      exp_qb = safetensors.quant_byte_len(rec_qm, n_elems)
+      if rec.payload_len == exp_qb.to_u64
+        if rec_qm == eff
+          q_sl = Heap.alloc_slice[U8](exp_qb)
+          rres = f.read_exact_at(q_sl, rec.payload_off)
+          match rres
+          when .err(e)
+            Heap.free_slice(q_sl)
+            return Result[LinearStorage, String].err(e)
+          when .ok(_)
+            empty_f = Heap.alloc_slice[F32](0)
+            return Result[LinearStorage, String].ok(LinearStorage.new(empty_f, q_sl, rows, cols, eff))
+          end
+        elsif (rec_qm == quant.gemv_mode_q4k and eff == quant.gemv_mode_q4k_rep) or (rec_qm == quant.gemv_mode_q8k and eff == quant.gemv_mode_q8k_rep)
+          raw_q = Heap.alloc_slice[U8](exp_qb)
+          rres = f.read_exact_at(raw_q, rec.payload_off)
+          match rres
+          when .err(e)
+            Heap.free_slice(raw_q)
+            return Result[LinearStorage, String].err(e)
+          when .ok(_)
+            rep_qb = safetensors.quant_byte_len(eff, n_elems)
+            rep_q = Heap.alloc_slice[U8](rep_qb)
+            _ = qpool.repack(eff, raw_q.ptr, n_elems, rep_q.ptr)
+            Heap.free_slice(raw_q)
+            empty_f = Heap.alloc_slice[F32](0)
+            return Result[LinearStorage, String].ok(LinearStorage.new(empty_f, rep_q, rows, cols, eff))
+          end
+        end
+      end
+    end
+  end
+
+  # Fast path 2: bit-exact BF16 -> HLG1 super-blocks without F32 conversion
+  if eff == quant.gemv_mode_hlt1 and t.dtype == "BF16" and t.byte_len() == (n_elems * 2).to_i64
+    if !is_hlts
+      if data_off >= 0 and t.start_off >= 0 and t.end_off > t.start_off and total_sz >= data_off and t.end_off <= total_sz - data_off
+        raw_bf16 = Heap.alloc_slice[U8](n_elems * 2)
+        rres = f.read_exact_at(raw_bf16, data_off + t.start_off)
+        match rres
+        when .err(e)
+          Heap.free_slice(raw_bf16)
+          return Result[LinearStorage, String].err(e)
+        when .ok(_)
+          mat = model.build_linear_from_bf16_for_mode(raw_bf16, rows, cols, eff, qpool)
+          Heap.free_slice(raw_bf16)
+          return Result[LinearStorage, String].ok(mat)
+        end
+      end
+    elsif ti < records.len and records[ti].kind == safetensors.hlts_kind_hlt1
+      rec = records[ti]
+      p_sl = Heap.alloc_slice[U8](rec.payload_len.to_usize)
+      rres = f.read_exact_at(p_sl, rec.payload_off)
+      match rres
+      when .err(e)
+        Heap.free_slice(p_sl)
+        return Result[LinearStorage, String].err(e)
+      when .ok(_)
+        dec_res = ppool.hlt1_unpack_slice(p_sl)
+        Heap.free_slice(p_sl)
+        match dec_res
+        when .err(e)
+          return Result[LinearStorage, String].err("HLT1 unpack failed on '#{t.name}': #{e}")
+        when .ok(dec)
+          if dec.len != n_elems * 2
+            Heap.free_slice(dec)
+            return Result[LinearStorage, String].err("HLT1 unpacked length mismatch on '#{t.name}'")
+          end
+          mat = model.build_linear_from_bf16_for_mode(dec, rows, cols, eff, qpool)
+          Heap.free_slice(dec)
+          return Result[LinearStorage, String].ok(mat)
+        end
+      end
+    end
+  end
+
+  f32_sl = read_shard_tensor_f32(f, is_hlts, records, ti, data_off, total_sz, t, n_elems, ppool)?
+  Result[LinearStorage, String].ok(build_and_free_temp(f32_sl, rows, cols, target_mode, qpool))
+end
+
 def free_partial_load(
     embed_tokens: Slice[F32],
     out_norm: Slice[F32],
@@ -604,12 +802,16 @@ def load_layer_tensor(
     lb: LayerBuilder,
     rk: I32,
     f: File,
+    is_hlts: Bool,
+    records: Array[HltsRecordRef],
+    ti: Usize,
     data_off: I64,
     total_sz: I64,
     t: TensorEntry,
     cfg: TransformerConfig,
     quant_mode: I32,
-    qpool: QuantPool
+    qpool: QuantPool,
+    ppool: PlanePool
   ) -> String?
   dim = cfg.dim
   q_dim = cfg.q_dim()
@@ -617,7 +819,7 @@ def load_layer_tensor(
   hidden_dim = cfg.hidden_dim
 
   if rk == role_attn_norm or rk == role_ffn_norm
-    r = read_tensor_f32(f, data_off, total_sz, t, dim)
+    r = read_shard_tensor_f32(f, is_hlts, records, ti, data_off, total_sz, t, dim, ppool)
     match r
     when .err(e)
       return e
@@ -644,7 +846,7 @@ def load_layer_tensor(
     if rk == role_bq
       exp = q_dim
     end
-    r = read_tensor_f32(f, data_off, total_sz, t, exp)
+    r = read_shard_tensor_f32(f, is_hlts, records, ti, data_off, total_sz, t, exp, ppool)
     match r
     when .err(e)
       return e
@@ -698,12 +900,11 @@ def load_layer_tensor(
     return nil
   end
 
-  r = read_tensor_f32(f, data_off, total_sz, t, rows * cols)
+  r = read_shard_linear(f, is_hlts, records, ti, data_off, total_sz, t, rows, cols, quant_mode, qpool, ppool)
   match r
   when .err(e)
     return e
-  when .ok(sl)
-    mat = build_and_free_temp(sl, rows, cols, quant_mode, qpool)
+  when .ok(mat)
     if rk == role_wq
       lb.wq.free_mem()
       lb.wq = mat
@@ -740,7 +941,13 @@ def load_layer_tensor(
   nil
 end
 
-def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[TransformerWeights, String]
+def load_transformer_weights(
+  model_path: String,
+  quant_mode: I32 = quant.gemv_mode_q4k_rep,
+  threads: I32 = 16,
+  max_ctx: Usize = 0,
+  lossless_heads: Bool = false
+) -> Result[TransformerWeights, String]
   model_dir = model_path
   if !fs.is_dir(model_path)
     model_dir = path.dirname(model_path)
@@ -752,10 +959,16 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
   cfg = meta.cfg
   dim = cfg.dim
   vocab_size = cfg.vocab_size
+  head_mode = quant_mode
+  if lossless_heads and quant_mode != quant.gemv_mode_f32
+    head_mode = quant.gemv_mode_hlt1
+  end
 
   nw = safetensors.normalize_threads(threads)
   qpool = QuantPool.new(nw)
   defer qpool.shutdown()
+  ppool = PlanePool.new(nw)
+  defer ppool.shutdown()
 
   builders = Array[LayerBuilder].new()
   li: Usize = 0
@@ -780,7 +993,7 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
       free_partial_load(embed_tokens, out_norm, lm_head, builders)
       return Result[TransformerWeights, String].err(e)
     when .ok(f)
-      hdr_res = safetensors.read_safetensors_header_from_file(f)
+      hdr_res = safetensors.read_header_from_file_opts(f, true)
       match hdr_res
       when .err(e)
         f.close()
@@ -789,6 +1002,19 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
       when .ok(hdr)
         summary = hdr.summary
         total_sz = summary.file_bytes
+        records = Array[HltsRecordRef].new()
+        if hdr.is_hlts
+          rec_res = safetensors.scan_hlts_records(f, summary)
+          match rec_res
+          when .err(e)
+            Heap.free_slice(hdr.hdr_buf)
+            f.close()
+            free_partial_load(embed_tokens, out_norm, lm_head, builders)
+            return Result[TransformerWeights, String].err("#{shard_path}: #{e}")
+          when .ok(recs)
+            records = recs
+          end
+        end
         ti: Usize = 0
         load_err: String? = nil
         while ti < summary.tensors.len
@@ -797,7 +1023,7 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
           rk = role.kind
           rl = role.layer_idx
           if rk == role_embed
-            r = read_tensor_f32(f, summary.data_offset, total_sz, t, vocab_size * dim)
+            r = read_shard_tensor_f32(f, hdr.is_hlts, records, ti, summary.data_offset, total_sz, t, vocab_size * dim, ppool)
             match r
             when .err(e)
               load_err = e
@@ -810,7 +1036,7 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
               has_embed = true
             end
           elsif rk == role_out_norm
-            r = read_tensor_f32(f, summary.data_offset, total_sz, t, dim)
+            r = read_shard_tensor_f32(f, hdr.is_hlts, records, ti, summary.data_offset, total_sz, t, dim, ppool)
             match r
             when .err(e)
               load_err = e
@@ -823,18 +1049,18 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
               has_out_norm = true
             end
           elsif rk == role_lm_head
-            r = read_tensor_f32(f, summary.data_offset, total_sz, t, vocab_size * dim)
+            r = read_shard_linear(f, hdr.is_hlts, records, ti, summary.data_offset, total_sz, t, vocab_size, dim, head_mode, qpool, ppool)
             match r
             when .err(e)
               load_err = e
               break
-            when .ok(sl)
+            when .ok(mat)
               lm_head.free_mem()
-              lm_head = build_and_free_temp(sl, vocab_size, dim, quant_mode, qpool)
+              lm_head = mat
               has_lm_head = true
             end
           elsif rk != role_ignore and rl < cfg.n_layers
-            le = load_layer_tensor(builders[rl], rk, f, summary.data_offset, total_sz, t, cfg, quant_mode, qpool)
+            le = load_layer_tensor(builders[rl], rk, f, hdr.is_hlts, records, ti, summary.data_offset, total_sz, t, cfg, quant_mode, qpool, ppool)
             if le != nil
               load_err = le
               break
@@ -854,7 +1080,7 @@ def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mo
   end
 
   if !has_lm_head and has_embed
-    lm_head = model.build_linear_for_mode(embed_tokens, vocab_size, dim, quant_mode, qpool)
+    lm_head = model.build_linear_for_mode(embed_tokens, vocab_size, dim, head_mode, qpool)
     has_lm_head = true
   end
 

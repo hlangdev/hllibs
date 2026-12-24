@@ -8,6 +8,7 @@ import "hltensor" as hlt
 import fmt
 import lib
 import tensor_bench
+import ext_codecs
 
 def print_help() -> Void
   puts("hl-zbench #{lib.zbench_version} — benchmark suite for hl-zip (hlz) and hltensor")
@@ -64,6 +65,15 @@ def print_tcomp_row(label: String, st: TensorCompStats) -> Void
   puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (x#{st.comp_iters}/x#{st.dec_iters})")
 end
 
+def print_ext_inmem_row(st: ExtCodecStats) -> Void
+  lbl = lib.pad_right(st.label, 20)
+  sz_s = lib.pad_left("#{st.comp_len}", 11)
+  pct_s = lib.pad_left(lib.fmt_pct(st.comp_len, st.raw_len), 8)
+  cs_s = lib.pad_left(lib.fmt_mbs(st.raw_len, st.comp_ns, st.comp_iters), 13)
+  ds_s = lib.pad_left(lib.fmt_mbs(st.raw_len, st.dec_ns, st.dec_iters), 13)
+  puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (x#{st.comp_iters}/x#{st.dec_iters} in-mem)")
+end
+
 def bench_external_tool(tool: String, flag: String, raw_path: String, out_path: String, dec_path: String, threads: I32, raw_len: Usize, use_threads: Bool) -> Void
   tflag = ""
   if use_threads
@@ -113,10 +123,27 @@ def bench_external_tool(tool: String, flag: String, raw_path: String, out_path: 
   pct_s = lib.pad_left(lib.fmt_pct(csize, raw_len), 8)
   cs_s = lib.pad_left(lib.fmt_mbs(raw_len, t1 - t0, 1), 13)
   ds_s = lib.pad_left(lib.fmt_mbs(raw_len, t3 - t2, 1), 13)
-  puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (external CLI)")
+  puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (CLI + tmpfs I/O)")
 end
 
 def run_vs_tools(buf: BenchBuffer, threads: I32) -> Void
+  inmem_rows = Array[ExtCodecStats].new()
+  did_zstd = ext_codecs.bench_zstd_inmem(buf.data, threads, inmem_rows)
+  did_lz4 = ext_codecs.bench_lz4_inmem(buf.data, inmem_rows)
+  did_zlib = ext_codecs.bench_zlib_inmem(buf.data, inmem_rows)
+  did_bz2 = ext_codecs.bench_bz2_inmem(buf.data, inmem_rows)
+  did_lzma = ext_codecs.bench_lzma_inmem(buf.data, inmem_rows)
+
+  ri: Usize = 0
+  while ri < inmem_rows.len
+    print_ext_inmem_row(inmem_rows[ri])
+    ri += 1
+  end
+
+  if did_zstd and did_lz4 and did_zlib and did_bz2 and did_lzma
+    return
+  end
+
   pid = proc.pid()
   raw_p = "/tmp/hlz_zb_in_#{pid}.bin"
   out_p = "/tmp/hlz_zb_out_#{pid}.bin"
@@ -124,23 +151,23 @@ def run_vs_tools(buf: BenchBuffer, threads: I32) -> Void
   if !fs.write_bytes(raw_p, buf.data)
     return
   end
-  if proc.look_path("zstd") != nil
+  if !did_zstd and proc.look_path("zstd") != nil
     bench_external_tool("zstd", "-1", raw_p, out_p, dec_p, threads, buf.data.len, true)
     bench_external_tool("zstd", "-3", raw_p, out_p, dec_p, threads, buf.data.len, true)
     bench_external_tool("zstd", "-9", raw_p, out_p, dec_p, threads, buf.data.len, true)
   end
-  if proc.look_path("lz4") != nil
+  if !did_lz4 and proc.look_path("lz4") != nil
     bench_external_tool("lz4", "-1", raw_p, out_p, dec_p, threads, buf.data.len, false)
     bench_external_tool("lz4", "-9", raw_p, out_p, dec_p, threads, buf.data.len, false)
   end
-  if proc.look_path("gzip") != nil
+  if !did_zlib and proc.look_path("gzip") != nil
     bench_external_tool("gzip", "-1", raw_p, out_p, dec_p, threads, buf.data.len, false)
     bench_external_tool("gzip", "-6", raw_p, out_p, dec_p, threads, buf.data.len, false)
   end
-  if proc.look_path("bzip2") != nil
+  if !did_bz2 and proc.look_path("bzip2") != nil
     bench_external_tool("bzip2", "-9", raw_p, out_p, dec_p, threads, buf.data.len, false)
   end
-  if proc.look_path("xz") != nil
+  if !did_lzma and proc.look_path("xz") != nil
     bench_external_tool("xz", "-6", raw_p, out_p, dec_p, threads, buf.data.len, true)
   end
   _ = fs.remove(raw_p)
@@ -431,19 +458,41 @@ def run_tensor_suite(sz_bytes: Usize, rows: Usize, cols: Usize, batch: Usize, th
   gpu_rows = tensor_bench.run_gpu_tensor_suite(rows, cols, batch)
   if gpu_rows.len > 0
     puts("")
-    puts("GPU compute (hlgpu / #{gpu_rows[0].device_name}, #{rows}x#{cols}, warmup=3, runs=10):")
-    puts("Kernel                        Bytes       Time (ms)    Eff. BW       Compute")
-    puts("-------------------------------------------------------------------------------")
+    puts("=== Single-Matrix GPU Compute (#{gpu_rows[0].device_name}, #{rows}x#{cols}, cache-warm | warmup=3, runs=10) ===")
+    puts("Kernel                        Bytes   Shader ms (Eff BW)         Host-E2E ms (E2E BW)       Shader GF/s    y_cos")
+    puts("-------------------------------------------------------------------------------------------------------------------")
     gi: Usize = 0
     while gi < gpu_rows.len
       gr = gpu_rows[gi]
       glbl = lib.pad_right(gr.label, 26)
       gsz = lib.pad_left("#{gr.bytes}", 10)
-      gms = lib.pad_left("#{lib.fmt_fixed2(gr.avg_ms)} ms", 12)
-      gbw = lib.pad_left("#{lib.fmt_fixed2(gr.gbs)} GB/s", 13)
+      kms = lib.pad_left("#{lib.fmt_fixed2(gr.avg_ms)} ms (#{lib.fmt_fixed2(gr.gbs)} GB/s)", 25)
+      ems = lib.pad_left("#{lib.fmt_fixed2(gr.e2e_ms)} ms (#{lib.fmt_fixed2(gr.e2e_gbs)} GB/s)", 26)
       ggf = lib.pad_left("#{lib.fmt_fixed2(gr.gflops)} GF/s", 13)
-      puts("#{glbl} #{gsz} #{gms} #{gbw} #{ggf}")
+      ycs = lib.pad_left(lib.fmt_fixed4(gr.y_cos), 8)
+      puts("#{glbl} #{gsz} #{kms} #{ems} #{ggf} #{ycs}")
       gi += 1
+    end
+  end
+
+  vram_rows = tensor_bench.run_gpu_vram_sweep_suite(rows, cols, 268435456)
+  if vram_rows.len > 0
+    puts("")
+    puts("=== Cold-VRAM GPU GEMV Sweep (#{vram_rows[0].device_name}, #{rows}x#{cols}, >256 MiB Infinity/L2 cache bust | warmup=1, passes=3) ===")
+    puts("Format   Layers    Layer (B)   Total VRAM      Shader/Layer (VRAM BW)         Host-E2E/Layer (E2E BW)")
+    puts("--------------------------------------------------------------------------------------------------------")
+    vi: Usize = 0
+    while vi < vram_rows.len
+      vr = vram_rows[vi]
+      fnm = lib.pad_right(vr.label, 8)
+      lcnt = lib.pad_left("#{vr.n_layers}", 6)
+      lsz = lib.pad_left("#{vr.layer_bytes}", 12)
+      vmib = vr.total_bytes.to_f64 / 1048576.0
+      vs_s = lib.pad_left("#{lib.fmt_fixed2(vmib)} MiB", 13)
+      ks_s = lib.pad_left("#{lib.fmt_fixed2(vr.kernel_per_layer_ms)} ms (#{lib.fmt_fixed2(vr.kernel_gbs)} GB/s)", 28)
+      es_s = lib.pad_left("#{lib.fmt_fixed2(vr.e2e_per_layer_ms)} ms (#{lib.fmt_fixed2(vr.e2e_gbs)} GB/s)", 28)
+      puts("#{fnm} #{lcnt} #{lsz} #{vs_s} #{ks_s} #{es_s}")
+      vi += 1
     end
   end
 

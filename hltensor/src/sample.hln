@@ -12,6 +12,7 @@ import safetensors
 import model
 import tokenizer
 import weights
+import gpu
 
 class RngState
   state: U64
@@ -333,6 +334,9 @@ end
 class TransformerSession
   weights: TransformerWeights
   qpool: QuantPool
+  tgpu: TensorGpu?
+  gpu_mats: Usize
+  cpu_mats: Usize
   k_cache: Slice[F32]
   v_cache: Slice[F32]
   x: Slice[F32]
@@ -347,7 +351,7 @@ class TransformerSession
   history: Array[Usize]
   freed: Bool
 
-  def initialize(@weights: TransformerWeights, threads: I32 = 16)
+  def initialize(@weights: TransformerWeights, threads: I32 = 16, device_index: I32 = -1, cpu_only: Bool = false)
     cfg = @weights.cfg()
     dim = cfg.dim
     q_dim = cfg.q_dim()
@@ -360,6 +364,18 @@ class TransformerSession
     nw = safetensors.normalize_threads(threads)
 
     @qpool = QuantPool.new(nw)
+    @tgpu = nil
+    @gpu_mats = 0
+    @cpu_mats = 0
+    if !cpu_only
+      g_opt = gpu.open_tensor_gpu(device_index)
+      if g_opt != nil
+        @tgpu = g_opt
+        stats = model.attach_model_to_gpu(@weights.layers, @weights.lm_head, @weights.quant_mode, g_opt)
+        @gpu_mats = stats.gpu_mats
+        @cpu_mats = stats.cpu_mats
+      end
+    end
     @k_cache = Heap.alloc_slice[F32](total_kv)
     @v_cache = Heap.alloc_slice[F32](total_kv)
     @x = Heap.alloc_slice[F32](dim)
@@ -373,6 +389,22 @@ class TransformerSession
     @pos = 0
     @history = Array[Usize].new()
     @freed = false
+  end
+
+  def using_gpu() -> Bool
+    g = @tgpu
+    g != nil and g.is_valid() and @gpu_mats > 0
+  end
+
+  def backend_name() -> String
+    g = @tgpu
+    if g != nil and g.is_valid() and @gpu_mats > 0
+      if @cpu_mats > 0
+        return "#{g.backend_label()} + CPU backup [#{@gpu_mats} GPU / #{@cpu_mats} CPU mats]"
+      end
+      return "#{g.backend_label()} [#{@gpu_mats} mats]"
+    end
+    "CPU (SIMD)"
   end
 
   def reset() -> Void
@@ -411,7 +443,8 @@ class TransformerSession
       @hb2,
       @q_buf,
       @scores,
-      @logits
+      @logits,
+      @tgpu
     )
     @pos += 1
     @history.push(tok_id)
@@ -457,6 +490,12 @@ class TransformerSession
       return
     end
     @freed = true
+    g = @tgpu
+    if g != nil
+      model.detach_model_from_gpu(@weights.layers, @weights.lm_head, g)
+      g.destroy()
+      @tgpu = nil
+    end
     @qpool.shutdown()
     Heap.free_slice(@k_cache)
     Heap.free_slice(@v_cache)

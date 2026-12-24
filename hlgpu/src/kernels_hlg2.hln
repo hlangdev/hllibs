@@ -1,0 +1,662 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# High-throughput Vulkan SPIR-V lossless BF16 HLG1 GEMV kernel (HLG2).
+# Matches the HLG1 wire format in hltensor/src/quant.hln using palette LUT
+# indexing, bit-planes, hardware popcount (SPIR-V 1.0 OpBitCount), pipelined
+# multi-block/multi-row loads, branchless escape packing, register-cached
+# activation reuse, and optional SPIR-V 1.3 subgroup reductions.
+
+import "kernel"
+
+struct Hlg2Consts
+  c_0: KernelVal
+  c_1: KernelVal
+  c_2: KernelVal
+  c_3: KernelVal
+  c_4: KernelVal
+  c_5: KernelVal
+  c_6: KernelVal
+  c_7: KernelVal
+  c_8: KernelVal
+  c_16: KernelVal
+  c_23: KernelVal
+  c_24: KernelVal
+  c_30: KernelVal
+  c_32: KernelVal
+  c_63: KernelVal
+  c_64: KernelVal
+  c_80: KernelVal
+  c_82: KernelVal
+  c_88: KernelVal
+  c_90: KernelVal
+  c_f: KernelVal
+  c_ff: KernelVal
+  c_s0: KernelVal
+  c_m0: KernelVal
+  c_s1: KernelVal
+  c_m1: KernelVal
+  c_s2: KernelVal
+  c_m2: KernelVal
+  c_s3: KernelVal
+  c_m3: KernelVal
+  c_ffff: KernelVal
+  c_ffff0000: KernelVal
+  c_3fffffff: KernelVal
+  c_ffffffff: KernelVal
+end
+
+priv def hlg2_make_consts(kb: KernelBuilder) -> Hlg2Consts
+  Hlg2Consts.new(
+    kb.const_u32(0),
+    kb.const_u32(1),
+    kb.const_u32(2),
+    kb.const_u32(3),
+    kb.const_u32(4),
+    kb.const_u32(5),
+    kb.const_u32(6),
+    kb.const_u32(7),
+    kb.const_u32(8),
+    kb.const_u32(16),
+    kb.const_u32(23),
+    kb.const_u32(24),
+    kb.const_u32(30),
+    kb.const_u32(32),
+    kb.const_u32(63),
+    kb.const_u32(64),
+    kb.const_u32(80),
+    kb.const_u32(82),
+    kb.const_u32(88),
+    kb.const_u32(90),
+    kb.const_u32(0x0F),
+    kb.const_u32(0xFF),
+    kb.const_u32(0x00000080),
+    kb.const_u32(0x0000007F),
+    kb.const_u32(0x00008000),
+    kb.const_u32(0x00007F00),
+    kb.const_u32(0x00800000),
+    kb.const_u32(0x007F0000),
+    kb.const_u32(0x80000000),
+    kb.const_u32(0x7F000000),
+    kb.const_u32(0xFFFF),
+    kb.const_u32(0xFFFF0000),
+    kb.const_u32(0x3FFFFFFF),
+    kb.const_u32(0xFFFFFFFF)
+  )
+end
+
+struct Hlg2Lut
+  e0: KernelVal
+  e1: KernelVal
+  e2: KernelVal
+  e3: KernelVal
+  e4: KernelVal
+  e5: KernelVal
+  e6: KernelVal
+end
+
+struct Hlg2Hop2
+  sm4: KernelVal
+  p0: KernelVal
+  p1: KernelVal
+  p2_raw: KernelVal
+  cum_w: KernelVal
+  is_p2: KernelVal
+  esc_word_base: KernelVal
+end
+
+struct Hlg2Hop3
+  esc_m: KernelVal
+  e_cur0: KernelVal
+end
+
+# Load and pre-shift the 7 HLG1 exponent palette entries (lut[0..6] << 23) once per invocation.
+priv def hlg2_load_lut(kb: KernelBuilder, buf_q: BufferHandle, c: Hlg2Consts) -> Hlg2Lut
+  lut_w0 = kb.load_buffer(buf_q, c.c_4)
+  lut_w1 = kb.load_buffer(buf_q, c.c_5)
+  e0 = kb.shl(kb.bit_and(lut_w0, c.c_ff), c.c_23)
+  e1 = kb.shl(kb.bit_and(kb.shr(lut_w0, c.c_8), c.c_ff), c.c_23)
+  e2 = kb.shl(kb.bit_and(kb.shr(lut_w0, c.c_16), c.c_ff), c.c_23)
+  e3 = kb.shl(kb.shr(lut_w0, c.c_24), c.c_23)
+  e4 = kb.shl(kb.bit_and(lut_w1, c.c_ff), c.c_23)
+  e5 = kb.shl(kb.bit_and(kb.shr(lut_w1, c.c_8), c.c_ff), c.c_23)
+  e6 = kb.shl(kb.bit_and(kb.shr(lut_w1, c.c_16), c.c_ff), c.c_23)
+  Hlg2Lut.new(e0, e1, e2, e3, e4, e5, e6)
+end
+
+# SPIR-V 1.0 core OpBitCount (opcode 205, requires only Capability Shader).
+# Maps to a single hardware popcount instruction (e.g., v_bcnt_u32_b32 on RDNA3).
+priv def hlg2_bit_count(kb: KernelBuilder, v: KernelVal) -> KernelVal
+  res = kb.fresh()
+  kb.emit3(kb.fn_body, 205, kb.u32_t, res, v.id)
+  KernelVal.new(res, ScalarType.u32)
+end
+
+# Issue Hop-2 loads (sm4, p0, p1, p2_raw, cum_w) for a pal2/pal3 super-block.
+# For pal2, poff + 2 lies within the super-block (g=7 -> p_base + 80 = cum_esc[0]).
+priv def hlg2_issue_hop2(
+  kb: KernelBuilder,
+  buf_q: BufferHandle,
+  c: Hlg2Consts,
+  desc: KernelVal,
+  tid: KernelVal,
+  g: KernelVal,
+  g_lo: KernelVal
+) -> Hlg2Hop2
+  sb_mode = kb.bit_and(kb.shr(desc, c.c_30), c.c_3)
+  p_base = kb.bit_and(desc, c.c_3fffffff)
+  is_p2 = kb.eq(sb_mode, c.c_1)
+  pal_stride = kb.select(is_p2, c.c_2, c.c_3)
+  pal_off = kb.add(kb.add(p_base, c.c_64), kb.mul(g, pal_stride))
+  sm4 = kb.load_buffer(buf_q, kb.add(p_base, tid))
+  p0 = kb.load_buffer(buf_q, pal_off)
+  p1 = kb.load_buffer(buf_q, kb.add(pal_off, c.c_1))
+  p2_raw = kb.load_buffer(buf_q, kb.add(pal_off, c.c_2))
+  cum_off = kb.add(p_base, kb.select(is_p2, c.c_80, c.c_88))
+  cum_w = kb.load_buffer(buf_q, kb.add(cum_off, g_lo))
+  esc_word_base = kb.add(p_base, kb.select(is_p2, c.c_82, c.c_90))
+  Hlg2Hop2.new(sm4, p0, p1, p2_raw, cum_w, is_p2, esc_word_base)
+end
+
+# Compute escape index and issue clamped Hop-3 escape-word loads (ew_lo, ew_hi).
+priv def hlg2_issue_hop3(
+  kb: KernelBuilder,
+  buf_q: BufferHandle,
+  c: Hlg2Consts,
+  h2: Hlg2Hop2,
+  last_word: KernelVal,
+  g_sh: KernelVal,
+  prior_mask: KernelVal
+) -> Hlg2Hop3
+  p2_esc = kb.select(h2.is_p2, c.c_ffffffff, h2.p2_raw)
+  esc_m = kb.bit_and(kb.bit_and(h2.p0, h2.p1), p2_esc)
+  grp_eb = kb.bit_and(kb.shr(h2.cum_w, g_sh), c.c_ff)
+  ec = kb.add(grp_eb, hlg2_bit_count(kb, kb.bit_and(esc_m, prior_mask)))
+  ec_w = kb.add(h2.esc_word_base, kb.shr(ec, c.c_2))
+  ec_off = kb.bit_and(ec, c.c_3)
+  ew_lo = kb.load_buffer(buf_q, kb.umin(ec_w, last_word))
+  ew_hi = kb.load_buffer(buf_q, kb.umin(kb.add(ec_w, c.c_1), last_word))
+  sh_lo = kb.shl(ec_off, c.c_3)
+  has_off = kb.ne(ec_off, c.c_0)
+  sh_hi = kb.select(has_off, kb.sub(c.c_32, sh_lo), c.c_0)
+  e_cur0 = kb.select(has_off, kb.bit_or(kb.shr(ew_lo, sh_lo), kb.shl(ew_hi, sh_hi)), ew_lo)
+  Hlg2Hop3.new(esc_m, e_cur0)
+end
+
+# Branchless unified pal2/pal3 4-weight decode with parallel escape-byte shifts.
+priv def hlg2_decode_pal4(
+  kb: KernelBuilder,
+  c: Hlg2Consts,
+  lut: Hlg2Lut,
+  h2: Hlg2Hop2,
+  h3: Hlg2Hop3,
+  l_base: KernelVal,
+  x0: KernelVal,
+  x1: KernelVal,
+  x2: KernelVal,
+  x3: KernelVal,
+  acc_var: LocalVar
+) -> Void
+  p0_l = kb.shr(h2.p0, l_base)
+  p1_l = kb.shr(h2.p1, l_base)
+  p2_l = kb.select(h2.is_p2, c.c_0, kb.shr(h2.p2_raw, l_base))
+  esc_lane = kb.bit_and(kb.shr(h3.esc_m, l_base), c.c_f)
+
+  ec0_b = kb.bit_and(esc_lane, c.c_1)
+  ec1_b = kb.bit_and(kb.shr(esc_lane, c.c_1), c.c_1)
+  ec2_b = kb.bit_and(kb.shr(esc_lane, c.c_2), c.c_1)
+  ec_01 = kb.add(ec0_b, ec1_b)
+  ec_012 = kb.add(ec_01, ec2_b)
+
+  # Element 0
+  eb0 = kb.ne(ec0_b, c.c_0)
+  b0_0 = kb.ne(kb.bit_and(p0_l, c.c_1), c.c_0)
+  b1_0 = kb.ne(kb.bit_and(p1_l, c.c_1), c.c_0)
+  b2_0 = kb.ne(kb.bit_and(p2_l, c.c_1), c.c_0)
+  exp0_lut = kb.select(b2_0, kb.select(b1_0, lut.e6, kb.select(b0_0, lut.e5, lut.e4)), kb.select(b1_0, kb.select(b0_0, lut.e3, lut.e2), kb.select(b0_0, lut.e1, lut.e0)))
+  exp0 = kb.select(eb0, kb.shl(kb.bit_and(h3.e_cur0, c.c_ff), c.c_23), exp0_lut)
+  sm_hi0 = kb.bit_or(kb.shl(kb.bit_and(h2.sm4, c.c_s0), c.c_24), kb.shl(kb.bit_and(h2.sm4, c.c_m0), c.c_16))
+  w0 = kb.bitcast_val(kb.bit_or(sm_hi0, exp0), ScalarType.f32)
+
+  # Element 1
+  eb1 = kb.ne(ec1_b, c.c_0)
+  b0_1 = kb.ne(kb.bit_and(p0_l, c.c_2), c.c_0)
+  b1_1 = kb.ne(kb.bit_and(p1_l, c.c_2), c.c_0)
+  b2_1 = kb.ne(kb.bit_and(p2_l, c.c_2), c.c_0)
+  exp1_lut = kb.select(b2_1, kb.select(b1_1, lut.e6, kb.select(b0_1, lut.e5, lut.e4)), kb.select(b1_1, kb.select(b0_1, lut.e3, lut.e2), kb.select(b0_1, lut.e1, lut.e0)))
+  e_b1 = kb.bit_and(kb.shr(h3.e_cur0, kb.shl(ec0_b, c.c_3)), c.c_ff)
+  exp1 = kb.select(eb1, kb.shl(e_b1, c.c_23), exp1_lut)
+  sm_hi1 = kb.bit_or(kb.shl(kb.bit_and(h2.sm4, c.c_s1), c.c_16), kb.shl(kb.bit_and(h2.sm4, c.c_m1), c.c_8))
+  w1 = kb.bitcast_val(kb.bit_or(sm_hi1, exp1), ScalarType.f32)
+
+  # Element 2
+  eb2 = kb.ne(ec2_b, c.c_0)
+  b0_2 = kb.ne(kb.bit_and(p0_l, c.c_4), c.c_0)
+  b1_2 = kb.ne(kb.bit_and(p1_l, c.c_4), c.c_0)
+  b2_2 = kb.ne(kb.bit_and(p2_l, c.c_4), c.c_0)
+  exp2_lut = kb.select(b2_2, kb.select(b1_2, lut.e6, kb.select(b0_2, lut.e5, lut.e4)), kb.select(b1_2, kb.select(b0_2, lut.e3, lut.e2), kb.select(b0_2, lut.e1, lut.e0)))
+  e_b2 = kb.bit_and(kb.shr(h3.e_cur0, kb.shl(ec_01, c.c_3)), c.c_ff)
+  exp2 = kb.select(eb2, kb.shl(e_b2, c.c_23), exp2_lut)
+  sm_hi2 = kb.bit_or(kb.shl(kb.bit_and(h2.sm4, c.c_s2), c.c_8), kb.bit_and(h2.sm4, c.c_m2))
+  w2 = kb.bitcast_val(kb.bit_or(sm_hi2, exp2), ScalarType.f32)
+
+  # Element 3
+  eb3 = kb.ne(kb.bit_and(esc_lane, c.c_8), c.c_0)
+  b0_3 = kb.ne(kb.bit_and(p0_l, c.c_8), c.c_0)
+  b1_3 = kb.ne(kb.bit_and(p1_l, c.c_8), c.c_0)
+  b2_3 = kb.ne(kb.bit_and(p2_l, c.c_8), c.c_0)
+  exp3_lut = kb.select(b2_3, kb.select(b1_3, lut.e6, kb.select(b0_3, lut.e5, lut.e4)), kb.select(b1_3, kb.select(b0_3, lut.e3, lut.e2), kb.select(b0_3, lut.e1, lut.e0)))
+  e_b3 = kb.bit_and(kb.shr(h3.e_cur0, kb.shl(ec_012, c.c_3)), c.c_ff)
+  exp3 = kb.select(eb3, kb.shl(e_b3, c.c_23), exp3_lut)
+  sm_hi3 = kb.bit_or(kb.bit_and(h2.sm4, c.c_s3), kb.shr(kb.bit_and(h2.sm4, c.c_m3), c.c_8))
+  w3 = kb.bitcast_val(kb.bit_or(sm_hi3, exp3), ScalarType.f32)
+
+  s0 = kb.fma(w0, x0, kb.load_local(acc_var))
+  s1 = kb.fma(w1, x1, s0)
+  s2 = kb.fma(w2, x2, s1)
+  kb.store_local(acc_var, kb.fma(w3, x3, s2))
+end
+
+# General single-block emitter handling all 4 HLG1 super-block modes (zero, pal2, pal3, raw).
+priv def hlg2_emit_row_block(
+  kb: KernelBuilder,
+  buf_q: BufferHandle,
+  c: Hlg2Consts,
+  lut: Hlg2Lut,
+  desc: KernelVal,
+  last_word: KernelVal,
+  tid: KernelVal,
+  x0: KernelVal,
+  x1: KernelVal,
+  x2: KernelVal,
+  x3: KernelVal,
+  acc_var: LocalVar
+) -> Void
+  sb_mode = kb.bit_and(kb.shr(desc, c.c_30), c.c_3)
+  p_base = kb.bit_and(desc, c.c_3fffffff)
+
+  kb.begin_if(kb.ne(sb_mode, c.c_0))
+  kb.begin_if(kb.eq(sb_mode, c.c_3))
+  # Raw BF16 fallback (128 U32 words = 512 B)
+  r_off = kb.add(p_base, kb.shl(tid, c.c_1))
+  raw01 = kb.load_buffer(buf_q, r_off)
+  raw23 = kb.load_buffer(buf_q, kb.add(r_off, c.c_1))
+  rw0 = kb.bitcast_val(kb.shl(kb.bit_and(raw01, c.c_ffff), c.c_16), ScalarType.f32)
+  rw1 = kb.bitcast_val(kb.bit_and(raw01, c.c_ffff0000), ScalarType.f32)
+  rw2 = kb.bitcast_val(kb.shl(kb.bit_and(raw23, c.c_ffff), c.c_16), ScalarType.f32)
+  rw3 = kb.bitcast_val(kb.bit_and(raw23, c.c_ffff0000), ScalarType.f32)
+  rs0 = kb.fma(rw0, x0, kb.load_local(acc_var))
+  rs1 = kb.fma(rw1, x1, rs0)
+  rs2 = kb.fma(rw2, x2, rs1)
+  kb.store_local(acc_var, kb.fma(rw3, x3, rs2))
+  kb.begin_else()
+  g = kb.shr(tid, c.c_3)
+  l_base = kb.shl(kb.bit_and(tid, c.c_7), c.c_2)
+  g_lo = kb.shr(g, c.c_2)
+  g_sh = kb.shl(kb.bit_and(g, c.c_3), c.c_3)
+  prior_mask = kb.sub(kb.shl(c.c_1, l_base), c.c_1)
+  h2 = hlg2_issue_hop2(kb, buf_q, c, desc, tid, g, g_lo)
+  h3 = hlg2_issue_hop3(kb, buf_q, c, h2, last_word, g_sh, prior_mask)
+  hlg2_decode_pal4(kb, c, lut, h2, h3, l_base, x0, x1, x2, x3, acc_var)
+  kb.end_if()
+  kb.end_if()
+end
+
+priv def hlg2_is_pal_mode(kb: KernelBuilder, c: Hlg2Consts, desc: KernelVal) -> KernelVal
+  sb_mode = kb.bit_and(kb.shr(desc, c.c_30), c.c_3)
+  kb.log_or(kb.eq(sb_mode, c.c_1), kb.eq(sb_mode, c.c_2))
+end
+
+# Direct GPU lossless BF16 HLG1 super-block GEMV (HLG2).
+# Keeps the exact HLG1 binding and push-constant ABI as kernel_gemv_hlt1_f32:
+#   Bindings:       0=hlg1_stream (U32), 1=x (F32), 2=y (F32)
+#   Push constants: m (U32), k (U32)
+#   Dispatch:       ((m + rows_per_wg - 1) / rows_per_wg, 1, 1)
+#
+# Parameters:
+#   local_x:       workgroup X size (64 standard; 32, 128, 256 supported for multi-super-block parallelism)
+#   rows_per_wg:   output rows computed per workgroup (1, 2, or 4; x is loaded once and reused across rows)
+#   use_subgroups: true uses SPIR-V 1.3 OpGroupNonUniformFAdd; false uses pure Vulkan 1.1 shared-memory reduction
+def kernel_gemv_hlg2_f32_builder(
+  local_x: U32 = 64,
+  rows_per_wg: U32 = 4,
+  use_subgroups: Bool = true
+) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 64
+  end
+  eff_rows = rows_per_wg
+  if eff_rows < 1
+    eff_rows = 1
+  elsif eff_rows > 8
+    eff_rows = 8
+  end
+
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_q = kb.storage_buffer_u32(0)
+  buf_x = kb.storage_buffer_f32(1)
+  buf_y = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_k = kb.push_u32()
+
+  sdata = kb.shared_array_f32(eff_lx * eff_rows)
+  c = hlg2_make_consts(kb)
+
+  m = kb.load_push(p_m)
+  k = kb.load_push(p_k)
+  wid = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+
+  c_rows = kb.const_u32(eff_rows)
+  c_lx = kb.const_u32(eff_lx)
+  row_base = kb.mul(wid, c_rows)
+  blocks_per_row = kb.shr(k, c.c_8)
+
+  row_ids = Array[KernelVal].new()
+  row_valids = Array[KernelVal].new()
+  row_blk_bases = Array[KernelVal].new()
+  accs = Array[LocalVar].new()
+  ri: U32 = 0
+  while ri < eff_rows
+    rid = row_base
+    if ri != 0
+      rid = kb.add(row_base, kb.const_u32(ri))
+    end
+    row_ids.push(rid)
+    row_valids.push(kb.lt(rid, m))
+    row_blk_bases.push(kb.mul(rid, blocks_per_row))
+    accs.push(kb.local_f32(0.0.to_f32))
+    ri += 1
+  end
+
+  multi_sb = eff_lx >= 128 and (eff_lx & 63) == 0
+  sbs_per_iter: U32 = 1
+  sub_b = c.c_0
+  base_tid = lid
+  if multi_sb
+    sbs_per_iter = eff_lx >> 6
+    sub_b = kb.shr(lid, c.c_6)
+    base_tid = kb.bit_and(lid, c.c_63)
+  end
+  b_step = kb.const_u32(sbs_per_iter)
+  b_step2 = kb.const_u32(sbs_per_iter * 2)
+
+  kb.begin_if(kb.lt(row_base, m))
+  lut = hlg2_load_lut(kb, buf_q, c)
+  last_word = kb.sub(kb.load_buffer(buf_q, c.c_3), c.c_1)
+
+  if eff_rows == 1 and (eff_lx == 64 or multi_sb)
+    # 2-way software-pipelined super-block loop overlaps Hop-2 loads of block b+1
+    # with Hop-3 escape-word loads of block b.
+    g = kb.shr(base_tid, c.c_3)
+    l_base = kb.shl(kb.bit_and(base_tid, c.c_7), c.c_2)
+    g_lo = kb.shr(g, c.c_2)
+    g_sh = kb.shl(kb.bit_and(g, c.c_3), c.c_3)
+    prior_mask = kb.sub(kb.shl(c.c_1, l_base), c.c_1)
+    tid_x4 = kb.shl(base_tid, c.c_2)
+    rbase0 = row_blk_bases[0]
+    acc0 = accs[0]
+
+    b_var = kb.local_var(sub_b)
+    kb.begin_loop()
+    ba = kb.load_local(b_var)
+    bb = kb.add(ba, b_step)
+    kb.loop_break_if(kb.ge(bb, blocks_per_row))
+
+    da = kb.load_buffer(buf_q, kb.add(c.c_8, kb.add(rbase0, ba)))
+    db = kb.load_buffer(buf_q, kb.add(c.c_8, kb.add(rbase0, bb)))
+    both_pal = kb.log_and(hlg2_is_pal_mode(kb, c, da), hlg2_is_pal_mode(kb, c, db))
+
+    xba = kb.add(kb.shl(ba, c.c_8), tid_x4)
+    x0a = kb.load_buffer(buf_x, xba)
+    x1a = kb.load_buffer(buf_x, kb.add(xba, c.c_1))
+    x2a = kb.load_buffer(buf_x, kb.add(xba, c.c_2))
+    x3a = kb.load_buffer(buf_x, kb.add(xba, c.c_3))
+
+    xbb = kb.add(kb.shl(bb, c.c_8), tid_x4)
+    x0b = kb.load_buffer(buf_x, xbb)
+    x1b = kb.load_buffer(buf_x, kb.add(xbb, c.c_1))
+    x2b = kb.load_buffer(buf_x, kb.add(xbb, c.c_2))
+    x3b = kb.load_buffer(buf_x, kb.add(xbb, c.c_3))
+
+    kb.begin_if(both_pal)
+    h2a = hlg2_issue_hop2(kb, buf_q, c, da, base_tid, g, g_lo)
+    h2b = hlg2_issue_hop2(kb, buf_q, c, db, base_tid, g, g_lo)
+    h3a = hlg2_issue_hop3(kb, buf_q, c, h2a, last_word, g_sh, prior_mask)
+    h3b = hlg2_issue_hop3(kb, buf_q, c, h2b, last_word, g_sh, prior_mask)
+    hlg2_decode_pal4(kb, c, lut, h2a, h3a, l_base, x0a, x1a, x2a, x3a, acc0)
+    hlg2_decode_pal4(kb, c, lut, h2b, h3b, l_base, x0b, x1b, x2b, x3b, acc0)
+    kb.begin_else()
+    hlg2_emit_row_block(kb, buf_q, c, lut, da, last_word, base_tid, x0a, x1a, x2a, x3a, acc0)
+    hlg2_emit_row_block(kb, buf_q, c, lut, db, last_word, base_tid, x0b, x1b, x2b, x3b, acc0)
+    kb.end_if()
+
+    kb.store_local(b_var, kb.add(ba, b_step2))
+    kb.end_loop()
+
+    # Epilogue for odd blocks_per_row / trailing super-block
+    bt = kb.load_local(b_var)
+    kb.begin_if(kb.lt(bt, blocks_per_row))
+    dt = kb.load_buffer(buf_q, kb.add(c.c_8, kb.add(rbase0, bt)))
+    xbt = kb.add(kb.shl(bt, c.c_8), tid_x4)
+    xt0 = kb.load_buffer(buf_x, xbt)
+    xt1 = kb.load_buffer(buf_x, kb.add(xbt, c.c_1))
+    xt2 = kb.load_buffer(buf_x, kb.add(xbt, c.c_2))
+    xt3 = kb.load_buffer(buf_x, kb.add(xbt, c.c_3))
+    hlg2_emit_row_block(kb, buf_q, c, lut, dt, last_word, base_tid, xt0, xt1, xt2, xt3, acc0)
+    kb.end_if()
+  else
+    b_var = kb.local_var(sub_b)
+    kb.begin_loop()
+    b = kb.load_local(b_var)
+    kb.loop_break_if(kb.ge(b, blocks_per_row))
+
+    x_sb_base = kb.shl(b, c.c_8)
+
+    descs = Array[KernelVal].new()
+    ri = 0
+    while ri < eff_rows
+      if ri == 0
+        sb = kb.add(row_blk_bases[0], b)
+        descs.push(kb.load_buffer(buf_q, kb.add(c.c_8, sb)))
+      else
+        d_var = kb.local_var(c.c_0)
+        kb.begin_if(row_valids[ri.to_usize])
+        sb = kb.add(row_blk_bases[ri.to_usize], b)
+        kb.store_local(d_var, kb.load_buffer(buf_q, kb.add(c.c_8, sb)))
+        kb.end_if()
+        descs.push(kb.load_local(d_var))
+      end
+      ri += 1
+    end
+
+    if eff_lx == 64 or multi_sb
+      g = kb.shr(base_tid, c.c_3)
+      l_base = kb.shl(kb.bit_and(base_tid, c.c_7), c.c_2)
+      g_lo = kb.shr(g, c.c_2)
+      g_sh = kb.shl(kb.bit_and(g, c.c_3), c.c_3)
+      prior_mask = kb.sub(kb.shl(c.c_1, l_base), c.c_1)
+
+      xb = kb.add(x_sb_base, kb.shl(base_tid, c.c_2))
+      x0 = kb.load_buffer(buf_x, xb)
+      x1 = kb.load_buffer(buf_x, kb.add(xb, c.c_1))
+      x2 = kb.load_buffer(buf_x, kb.add(xb, c.c_2))
+      x3 = kb.load_buffer(buf_x, kb.add(xb, c.c_3))
+
+      # Pipeline Hop 2 -> Hop 3 -> Decode across all rows_per_wg rows when all rows are pal2/pal3
+      all_pal = hlg2_is_pal_mode(kb, c, descs[0])
+      ri = 1
+      while ri < eff_rows
+        all_pal = kb.log_and(all_pal, hlg2_is_pal_mode(kb, c, descs[ri.to_usize]))
+        ri += 1
+      end
+
+      kb.begin_if(all_pal)
+      h2s = Array[Hlg2Hop2].new()
+      ri = 0
+      while ri < eff_rows
+        h2s.push(hlg2_issue_hop2(kb, buf_q, c, descs[ri.to_usize], base_tid, g, g_lo))
+        ri += 1
+      end
+      h3s = Array[Hlg2Hop3].new()
+      ri = 0
+      while ri < eff_rows
+        h3s.push(hlg2_issue_hop3(kb, buf_q, c, h2s[ri.to_usize], last_word, g_sh, prior_mask))
+        ri += 1
+      end
+      ri = 0
+      while ri < eff_rows
+        hlg2_decode_pal4(kb, c, lut, h2s[ri.to_usize], h3s[ri.to_usize], l_base, x0, x1, x2, x3, accs[ri.to_usize])
+        ri += 1
+      end
+      kb.begin_else()
+      ri = 0
+      while ri < eff_rows
+        hlg2_emit_row_block(kb, buf_q, c, lut, descs[ri.to_usize], last_word, base_tid, x0, x1, x2, x3, accs[ri.to_usize])
+        ri += 1
+      end
+      kb.end_if()
+    else
+      tid_var = kb.local_var(lid)
+      kb.begin_loop()
+      tid = kb.load_local(tid_var)
+      kb.loop_break_if(kb.ge(tid, c.c_64))
+
+      xb = kb.add(x_sb_base, kb.shl(tid, c.c_2))
+      x0 = kb.load_buffer(buf_x, xb)
+      x1 = kb.load_buffer(buf_x, kb.add(xb, c.c_1))
+      x2 = kb.load_buffer(buf_x, kb.add(xb, c.c_2))
+      x3 = kb.load_buffer(buf_x, kb.add(xb, c.c_3))
+
+      ri = 0
+      while ri < eff_rows
+        hlg2_emit_row_block(kb, buf_q, c, lut, descs[ri.to_usize], last_word, tid, x0, x1, x2, x3, accs[ri.to_usize])
+        ri += 1
+      end
+
+      kb.store_local(tid_var, kb.add(tid, c_lx))
+      kb.end_loop()
+    end
+
+    kb.store_local(b_var, kb.add(b, b_step))
+    kb.end_loop()
+  end
+  kb.end_if()
+
+  if use_subgroups
+    sg_id = kb.subgroup_id()
+    sg_lid = kb.subgroup_local_id()
+    num_sg = kb.num_subgroups()
+    sg_sz = kb.subgroup_size()
+
+    sg_sums = Array[KernelVal].new()
+    ri = 0
+    while ri < eff_rows
+      sg_sums.push(kb.subgroup_add(kb.load_local(accs[ri.to_usize])))
+      ri += 1
+    end
+
+    kb.begin_if(kb.eq(num_sg, c.c_1))
+    kb.begin_if(kb.eq(lid, c.c_0))
+    ri = 0
+    while ri < eff_rows
+      kb.begin_if(row_valids[ri.to_usize])
+      kb.store_buffer(buf_y, row_ids[ri.to_usize], sg_sums[ri.to_usize])
+      kb.end_if()
+      ri += 1
+    end
+    kb.end_if()
+    kb.begin_else()
+    kb.begin_if(kb.eq(sg_lid, c.c_0))
+    ri = 0
+    while ri < eff_rows
+      sh_idx = sg_id
+      if ri != 0
+        sh_idx = kb.add(kb.const_u32(ri * eff_lx), sg_id)
+      end
+      kb.store_shared(sdata, sh_idx, sg_sums[ri.to_usize])
+      ri += 1
+    end
+    kb.end_if()
+
+    kb.barrier()
+
+    kb.begin_if(kb.eq(sg_id, c.c_0))
+    ri = 0
+    while ri < eff_rows
+      v2 = kb.local_f32(0.0.to_f32)
+      idx_var = kb.local_var(sg_lid)
+      sh_base = kb.const_u32(ri * eff_lx)
+      kb.begin_loop()
+      idx = kb.load_local(idx_var)
+      kb.loop_break_if(kb.ge(idx, num_sg))
+      sh_pos = idx
+      if ri != 0
+        sh_pos = kb.add(sh_base, idx)
+      end
+      kb.store_local(v2, kb.add(kb.load_local(v2), kb.load_shared(sdata, sh_pos)))
+      kb.store_local(idx_var, kb.add(idx, sg_sz))
+      kb.end_loop()
+      total = kb.subgroup_add(kb.load_local(v2))
+      kb.begin_if(kb.log_and(kb.eq(lid, c.c_0), row_valids[ri.to_usize]))
+      kb.store_buffer(buf_y, row_ids[ri.to_usize], total)
+      kb.end_if()
+      ri += 1
+    end
+    kb.end_if()
+    kb.end_if()
+  else
+    ri = 0
+    while ri < eff_rows
+      sh_idx = lid
+      if ri != 0
+        sh_idx = kb.add(kb.const_u32(ri * eff_lx), lid)
+      end
+      kb.store_shared(sdata, sh_idx, kb.load_local(accs[ri.to_usize]))
+      ri += 1
+    end
+    kb.barrier()
+
+    s_var = kb.local_u32(eff_lx >> 1)
+    kb.begin_loop()
+    stride = kb.load_local(s_var)
+    kb.loop_break_if(kb.eq(stride, c.c_0))
+    kb.begin_if(kb.lt(lid, stride))
+    ri = 0
+    while ri < eff_rows
+      sh_base = kb.const_u32(ri * eff_lx)
+      i0 = lid
+      if ri != 0
+        i0 = kb.add(sh_base, lid)
+      end
+      i1 = kb.add(i0, stride)
+      kb.store_shared(sdata, i0, kb.add(kb.load_shared(sdata, i0), kb.load_shared(sdata, i1)))
+      ri += 1
+    end
+    kb.end_if()
+    kb.barrier()
+    kb.store_local(s_var, kb.shr(stride, c.c_1))
+    kb.end_loop()
+
+    kb.begin_if(kb.eq(lid, c.c_0))
+    ri = 0
+    while ri < eff_rows
+      kb.begin_if(row_valids[ri.to_usize])
+      kb.store_buffer(buf_y, row_ids[ri.to_usize], kb.load_shared(sdata, kb.const_u32(ri * eff_lx)))
+      kb.end_if()
+      ri += 1
+    end
+    kb.end_if()
+  end
+
+  kb
+end
+
+def kernel_gemv_hlg2_f32(
+  local_x: U32 = 64,
+  rows_per_wg: U32 = 4,
+  use_subgroups: Bool = true
+) -> Array[U32]
+  kernel_gemv_hlg2_f32_builder(local_x, rows_per_wg, use_subgroups).build()
+end

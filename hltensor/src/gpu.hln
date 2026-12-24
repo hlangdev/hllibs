@@ -2,28 +2,112 @@
 # Copyright (c) 2026 buntatoes
 #
 # Vulkan compute backend for hltensor built on hlgpu.
-# Executes FP32 register-tiled GEMM, batched GEMM, FP32/Q8_0/Q4_0 GEMV
+# Executes FP32 register-tiled GEMM, batched GEMM, FP32/Q8_0/Q4_0/Q8_K/Q4_K/Q8_K_REP/Q4_K_REP GEMV
 # (matching hltensor/src/quant.hln block layouts directly with zero repacking),
 # RMSNorm, Softmax, SwiGLU, and RoPE directly on the GPU.
 
 import "std/time" as time
 import "hlgpu/device"
 import "hlgpu/kernels"
+import "hlgpu/kernels_hlg2"
+import plane
 import quant
+
+struct TensorGpuDeviceInfo
+  index: U32
+  name: String
+  vendor_id: U32
+  vendor_name: String
+  device_id: U32
+  device_type: U32
+  device_type_name: String
+  vram_bytes: U64
+  api_major: U32
+  api_minor: U32
+  is_hardware_gpu: Bool
+  score: I64
+end
+
+# Rank a Vulkan compute device for hltensor auto-selection.
+# Returns -1 for software/CPU/virtual devices so hltensor falls back to CPU SIMD instead.
+def score_tensor_gpu(info: GpuDeviceInfo) -> I64
+  if !gpu_is_hardware_device(info.device_type, info.vendor_id)
+    return -1
+  end
+  tier: I64 = 1000000000
+  if info.device_type == 2 # Discrete GPU
+    tier = 2000000000
+  end
+  vram_mib = (info.vram_bytes / 1048576.to_u64).to_i64
+  if vram_mib > 999999999
+    vram_mib = 999999999
+  end
+  tier + vram_mib
+end
+
+# Return the index of the highest-scoring hardware GPU (NVIDIA, AMD, Intel, Apple, etc.),
+# or -1 if no hardware GPU is available.
+def select_best_tensor_gpu_index(devices: Array[GpuDeviceInfo]) -> I32
+  best_idx: I32 = -1
+  best_score: I64 = -1
+  i: Usize = 0
+  while i < devices.len
+    sc = score_tensor_gpu(devices[i])
+    if sc > best_score
+      best_score = sc
+      best_idx = i.to_i32
+    end
+    i += 1
+  end
+  best_idx
+end
+
+# Enumerate all compute-capable Vulkan devices (NVIDIA, AMD, Intel, Apple, virtual, CPU)
+# with vendor identification and hltensor selection scores.
+def list_tensor_gpus() -> Array[TensorGpuDeviceInfo]
+  raw = gpu_enumerate_devices()
+  out = Array[TensorGpuDeviceInfo].new()
+  i: Usize = 0
+  while i < raw.len
+    d = raw[i]
+    out.push(TensorGpuDeviceInfo.new(
+      i.to_u32,
+      d.name,
+      d.vendor_id,
+      gpu_vendor_name(d.vendor_id),
+      d.device_id,
+      d.device_type,
+      d.device_type_name,
+      d.vram_bytes,
+      d.api_major,
+      d.api_minor,
+      gpu_is_hardware_device(d.device_type, d.vendor_id),
+      score_tensor_gpu(d)
+    ))
+    i += 1
+  end
+  out
+end
 
 class GpuWeightBuffer
   buf: GpuBuffer
   rows: Usize
   cols: Usize
   mode: I32
+  byte_size: U64
   valid: Bool
 
   def initialize(@buf: GpuBuffer, @rows: Usize, @cols: Usize, @mode: I32)
+    @byte_size = @buf.size_bytes()
     @valid = @buf.is_valid()
   end
 
   def is_valid() -> Bool
     @valid and @buf.is_valid()
+  end
+
+  def size_bytes() -> U64
+    @byte_size
   end
 
   def destroy() -> Void
@@ -37,9 +121,90 @@ end
 class TensorGpu
   dev: GpuDevice
   valid: Bool
+  act_x_buf: GpuBuffer?
+  act_y_buf: GpuBuffer?
+  act_x_cap: U64
+  act_y_cap: U64
+  vram_used_bytes: U64
+  vram_budget_bytes: U64
 
   def initialize(@dev: GpuDevice)
     @valid = @dev.is_valid()
+    @act_x_buf = nil
+    @act_y_buf = nil
+    @act_x_cap = 0
+    @act_y_cap = 0
+    @vram_used_bytes = 0
+    @vram_budget_bytes = 0
+    if @valid
+      total_vram = @dev.info().vram_bytes
+      if total_vram > 0
+        # Reserve ~15% headroom for OS/compositor, KV cache, and activation buffers.
+        @vram_budget_bytes = (total_vram / 100.to_u64) * 85.to_u64
+      end
+    end
+  end
+
+  def ensure_act_buffers(x_bytes: U64, y_bytes: U64) -> Bool
+    if !self.is_valid()
+      return false
+    end
+    if @act_x_buf == nil or @act_x_cap < x_bytes
+      old_x = @act_x_buf
+      if old_x != nil
+        old_x.destroy()
+        @act_x_buf = nil
+        @act_x_cap = 0
+      end
+      want_x = x_bytes
+      if want_x < 65536
+        want_x = 65536
+      end
+      bx_opt = @dev.create_storage_buffer(want_x, true)
+      if bx_opt == nil
+        return false
+      end
+      @act_x_buf = bx_opt
+      @act_x_cap = want_x
+    end
+    if @act_y_buf == nil or @act_y_cap < y_bytes
+      old_y = @act_y_buf
+      if old_y != nil
+        old_y.destroy()
+        @act_y_buf = nil
+        @act_y_cap = 0
+      end
+      want_y = y_bytes
+      if want_y < 65536
+        want_y = 65536
+      end
+      by_opt = @dev.create_storage_buffer(want_y, true)
+      if by_opt == nil
+        return false
+      end
+      @act_y_buf = by_opt
+      @act_y_cap = want_y
+    end
+    true
+  end
+
+  def get_gemv_pipeline(mode: I32) -> ComputePipeline?
+    if mode == quant.gemv_mode_q8
+      return @dev.get_or_create_pipeline("hlt_gemv_q8_0", kernel_gemv_q8_0_f32_builder(64))
+    elsif mode == quant.gemv_mode_q4
+      return @dev.get_or_create_pipeline("hlt_gemv_q4_0", kernel_gemv_q4_0_f32_builder(64))
+    elsif mode == quant.gemv_mode_q8k
+      return @dev.get_or_create_pipeline("hlt_gemv_q8_k", kernel_gemv_q8_k_f32_builder(64))
+    elsif mode == quant.gemv_mode_q4k
+      return @dev.get_or_create_pipeline("hlt_gemv_q4_k", kernel_gemv_q4_k_f32_builder(64))
+    elsif mode == quant.gemv_mode_q8k_rep
+      return @dev.get_or_create_pipeline("hlt_gemv_q8_k_rep", kernel_gemv_q8_k_rep_f32_builder(64))
+    elsif mode == quant.gemv_mode_q4k_rep
+      return @dev.get_or_create_pipeline("hlt_gemv_q4_k_rep", kernel_gemv_q4_k_rep_f32_builder(64))
+    elsif mode == quant.gemv_mode_hlt1
+      return @dev.get_or_create_pipeline("hlt_gemv_hlg2", kernel_gemv_hlg2_f32_builder(64, 1, false))
+    end
+    @dev.get_or_create_pipeline("hlt_gemv_f32", kernel_gemv_f32_builder(64))
   end
 
   def is_valid() -> Bool
@@ -53,8 +218,138 @@ class TensorGpu
     @dev.info().name
   end
 
+  def vendor_name() -> String
+    if !self.is_valid()
+      return "Unknown"
+    end
+    gpu_vendor_name(@dev.info().vendor_id)
+  end
+
+  def vram_bytes() -> U64
+    if !self.is_valid()
+      return 0
+    end
+    @dev.info().vram_bytes
+  end
+
+  def is_hardware_gpu() -> Bool
+    if !self.is_valid()
+      return false
+    end
+    info = @dev.info()
+    gpu_is_hardware_device(info.device_type, info.vendor_id)
+  end
+
+  def backend_label() -> String
+    if !self.is_valid()
+      return "CPU (SIMD)"
+    end
+    info = @dev.info()
+    vname = gpu_vendor_name(info.vendor_id)
+    mib = info.vram_bytes / 1048576.to_u64
+    "GPU: #{info.name} (#{vname}, #{mib} MiB)"
+  end
+
   def raw_device() -> GpuDevice
     @dev
+  end
+
+  def can_fit_bytes(bytes: U64) -> Bool
+    if !self.is_valid() or bytes == 0
+      return false
+    end
+    if @vram_budget_bytes == 0
+      return true
+    end
+    @vram_used_bytes <= @vram_budget_bytes and bytes <= (@vram_budget_bytes - @vram_used_bytes)
+  end
+
+  def can_gemv(mode: I32, rows: Usize, cols: Usize) -> Bool
+    if !self.is_valid() or rows == 0 or cols == 0
+      return false
+    end
+    if mode == quant.gemv_mode_f32
+      return true
+    elsif mode == quant.gemv_mode_q8 or mode == quant.gemv_mode_q4
+      return (cols & 31) == 0
+    elsif mode == quant.gemv_mode_q8k or mode == quant.gemv_mode_q4k or mode == quant.gemv_mode_q8k_rep or mode == quant.gemv_mode_q4k_rep or mode == quant.gemv_mode_hlt1
+      return (cols & 255) == 0
+    end
+    false
+  end
+
+  def release_weight_buffer(wb: GpuWeightBuffer) -> Void
+    if wb.valid
+      sz = wb.size_bytes()
+      if sz <= @vram_used_bytes
+        @vram_used_bytes -= sz
+      else
+        @vram_used_bytes = 0
+      end
+      wb.destroy()
+    end
+  end
+
+  def upload_weights_mode(f32_w: Ptr[F32], q_w: Ptr[U8], rows: Usize, cols: Usize, mode: I32, q_len: Usize = 0) -> GpuWeightBuffer?
+    if !self.can_gemv(mode, rows, cols)
+      return nil
+    end
+    if mode == quant.gemv_mode_f32
+      return self.upload_weights_f32(f32_w, rows, cols)
+    elsif mode == quant.gemv_mode_q8
+      return self.upload_weights_q8_0(q_w, rows, cols)
+    elsif mode == quant.gemv_mode_q4
+      return self.upload_weights_q4_0(q_w, rows, cols)
+    elsif mode == quant.gemv_mode_q8k
+      return self.upload_weights_q8_k(q_w, rows, cols)
+    elsif mode == quant.gemv_mode_q4k
+      return self.upload_weights_q4_k(q_w, rows, cols)
+    elsif mode == quant.gemv_mode_q8k_rep
+      return self.upload_weights_q8_k_rep(q_w, rows, cols)
+    elsif mode == quant.gemv_mode_q4k_rep
+      return self.upload_weights_q4_k_rep(q_w, rows, cols)
+    elsif mode == quant.gemv_mode_hlt1
+      return self.upload_weights_hlt1(q_w, q_len, rows, cols)
+    end
+    nil
+  end
+
+  def upload_weights_hlt1(hlg_bytes: Ptr[U8], byte_len: Usize, rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 255) != 0
+      return nil
+    end
+    if byte_len > 0 and byte_len < 32
+      return nil
+    end
+    if plane.read_u32_le(hlg_bytes, 0) != quant.hlg1_magic
+      return nil
+    end
+    n_sb = rows * (cols >> 8)
+    if plane.read_u32_le(hlg_bytes, 4).to_usize != n_sb
+      return nil
+    end
+    hdr_bytes = plane.read_u32_le(hlg_bytes, 12).to_usize * 4
+    if hdr_bytes < 32 + n_sb * 4
+      return nil
+    end
+    if byte_len > 0 and byte_len != hdr_bytes
+      return nil
+    end
+    bytes = hdr_bytes.to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(hlg_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    @vram_used_bytes += bytes
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_hlt1)
   end
 
   def upload_weights_f32(w: Ptr[F32], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -62,6 +357,9 @@ class TensorGpu
       return nil
     end
     bytes = (rows * cols * 4).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
     b_opt = @dev.create_storage_buffer(bytes, false)
     if b_opt == nil
       return nil
@@ -71,6 +369,7 @@ class TensorGpu
       b.destroy()
       return nil
     end
+    @vram_used_bytes += bytes
     GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_f32)
   end
 
@@ -80,6 +379,9 @@ class TensorGpu
     end
     n_blocks = rows * (cols >> 5)
     bytes = (n_blocks * quant.q8_block_bytes).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
     b_opt = @dev.create_storage_buffer(bytes, false)
     if b_opt == nil
       return nil
@@ -89,6 +391,7 @@ class TensorGpu
       b.destroy()
       return nil
     end
+    @vram_used_bytes += bytes
     GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8)
   end
 
@@ -98,6 +401,9 @@ class TensorGpu
     end
     n_blocks = rows * (cols >> 5)
     bytes = (n_blocks * quant.q4_block_bytes).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
     b_opt = @dev.create_storage_buffer(bytes, false)
     if b_opt == nil
       return nil
@@ -107,7 +413,96 @@ class TensorGpu
       b.destroy()
       return nil
     end
+    @vram_used_bytes += bytes
     GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4)
+  end
+
+  def upload_weights_q8_k(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 255) != 0
+      return nil
+    end
+    n_blocks = rows * (cols >> 8)
+    bytes = (n_blocks * quant.q8k_block_bytes).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(q_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    @vram_used_bytes += bytes
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8k)
+  end
+
+  def upload_weights_q4_k(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 255) != 0
+      return nil
+    end
+    n_blocks = rows * (cols >> 8)
+    bytes = (n_blocks * quant.q4k_block_bytes).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(q_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    @vram_used_bytes += bytes
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4k)
+  end
+
+  def upload_weights_q8_k_rep(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 255) != 0
+      return nil
+    end
+    n_blocks = rows * (cols >> 8)
+    bytes = (n_blocks * quant.rep_q8k_block_bytes).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(q_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    @vram_used_bytes += bytes
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8k_rep)
+  end
+
+  def upload_weights_q4_k_rep(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 255) != 0
+      return nil
+    end
+    n_blocks = rows * (cols >> 8)
+    bytes = (n_blocks * quant.rep_q4k_block_bytes).to_u64
+    if !self.can_fit_bytes(bytes)
+      return nil
+    end
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(q_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    @vram_used_bytes += bytes
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4k_rep)
   end
 
   def gemv_resident(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32]) -> Bool
@@ -116,34 +511,22 @@ class TensorGpu
     end
     x_bytes = (w.cols * 4).to_u64
     y_bytes = (w.rows * 4).to_u64
-    bx_opt = @dev.create_storage_buffer(x_bytes, true)
-    by_opt = @dev.create_storage_buffer(y_bytes, true)
+    if !self.ensure_act_buffers(x_bytes, y_bytes)
+      return false
+    end
+    bx_opt = @act_x_buf
+    by_opt = @act_y_buf
     if bx_opt == nil or by_opt == nil
-      if bx_opt != nil
-        bx_opt.destroy()
-      end
-      if by_opt != nil
-        by_opt.destroy()
-      end
       return false
     end
     bx = bx_opt
     by = by_opt
-    defer bx.destroy()
-    defer by.destroy()
 
     if !bx.upload_raw(bitcast[Ptr[U8]](x), x_bytes, 0)
       return false
     end
 
-    pipe_opt: ComputePipeline? = nil
-    if w.mode == quant.gemv_mode_q8
-      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q8_0", kernel_gemv_q8_0_f32_builder(64))
-    elsif w.mode == quant.gemv_mode_q4
-      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q4_0", kernel_gemv_q4_0_f32_builder(64))
-    else
-      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_f32", kernel_gemv_f32_builder(64))
-    end
+    pipe_opt = self.get_gemv_pipeline(w.mode)
     if pipe_opt == nil
       return false
     end
@@ -164,33 +547,21 @@ class TensorGpu
     end
     x_bytes = (w.cols * 4).to_u64
     y_bytes = (w.rows * 4).to_u64
-    bx_opt = @dev.create_storage_buffer(x_bytes, false)
-    by_opt = @dev.create_storage_buffer(y_bytes, false)
+    if !self.ensure_act_buffers(x_bytes, y_bytes)
+      return 0.0
+    end
+    bx_opt = @act_x_buf
+    by_opt = @act_y_buf
     if bx_opt == nil or by_opt == nil
-      if bx_opt != nil
-        bx_opt.destroy()
-      end
-      if by_opt != nil
-        by_opt.destroy()
-      end
       return 0.0
     end
     bx = bx_opt
     by = by_opt
-    defer bx.destroy()
-    defer by.destroy()
     if !bx.upload_raw(bitcast[Ptr[U8]](x), x_bytes, 0)
       return 0.0
     end
 
-    pipe_opt: ComputePipeline? = nil
-    if w.mode == quant.gemv_mode_q8
-      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q8_0", kernel_gemv_q8_0_f32_builder(64))
-    elsif w.mode == quant.gemv_mode_q4
-      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q4_0", kernel_gemv_q4_0_f32_builder(64))
-    else
-      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_f32", kernel_gemv_f32_builder(64))
-    end
+    pipe_opt = self.get_gemv_pipeline(w.mode)
     if pipe_opt == nil
       return 0.0
     end
@@ -231,6 +602,160 @@ class TensorGpu
     total_ms / runs.to_f64
   end
 
+  # End-to-end single-matrix GEMV timing including host->GPU x upload, submit, fence wait, and GPU->host y download.
+  def gemv_resident_e2e_bench_ms(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32], warmup: U32, runs: U32) -> F64
+    if !self.is_valid() or !w.is_valid() or runs == 0
+      return 0.0
+    end
+    wi: U32 = 0
+    while wi < warmup
+      if !self.gemv_resident(w, x, y)
+        return 0.0
+      end
+      wi += 1
+    end
+    s0 = time.monotonic_ns()
+    ri: U32 = 0
+    while ri < runs
+      if !self.gemv_resident(w, x, y)
+        return 0.0
+      end
+      ri += 1
+    end
+    s1 = time.monotonic_ns()
+    ((s1 - s0).to_f64 / 1000000.0) / runs.to_f64
+  end
+
+  # Multi-layer cold-VRAM pure-shader sweep timing across distinct weight buffers (busting GPU L2 / Infinity Cache).
+  # Returns average per-layer shader time in milliseconds across `passes` full sweeps.
+  def gemv_sweep_kernel_bench_ms(layers: Array[GpuWeightBuffer], x: Ptr[F32], warmup_passes: U32, passes: U32) -> F64
+    if !self.is_valid() or layers.len == 0 or passes == 0
+      return 0.0
+    end
+    w0 = layers[0]
+    if !w0.is_valid()
+      return 0.0
+    end
+    x_bytes = (w0.cols * 4).to_u64
+    y_bytes = (w0.rows * 4).to_u64
+    if !self.ensure_act_buffers(x_bytes, y_bytes)
+      return 0.0
+    end
+    bx_opt = @act_x_buf
+    by_opt = @act_y_buf
+    if bx_opt == nil or by_opt == nil
+      return 0.0
+    end
+    bx = bx_opt
+    by = by_opt
+    if !bx.upload_raw(bitcast[Ptr[U8]](x), x_bytes, 0)
+      return 0.0
+    end
+    pipe_opt = self.get_gemv_pipeline(w0.mode)
+    if pipe_opt == nil
+      return 0.0
+    end
+    pipe = pipe_opt
+    pk = PushPacker.new()
+    _ = pk.push_u32(w0.rows.to_u32).push_u32(w0.cols.to_u32)
+    use_ts = @dev.info().timestamp_valid_bits > 0
+
+    wp: U32 = 0
+    while wp < warmup_passes
+      li: Usize = 0
+      while li < layers.len
+        bufs: Array[GpuBuffer] = [layers[li].buf, bx, by]
+        _ = @dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), w0.rows.to_u32)
+        li += 1
+      end
+      wp += 1
+    end
+
+    total_ms: F64 = 0.0
+    pi: U32 = 0
+    while pi < passes
+      # Chunk into <= 32 dispatches per encoder submission to stay well within the 64-set descriptor pool.
+      base_l: Usize = 0
+      while base_l < layers.len
+        end_l = base_l + 32
+        if end_l > layers.len
+          end_l = layers.len
+        end
+        if use_ts
+          enc_opt = @dev.begin_compute()
+          if enc_opt == nil
+            return 0.0
+          end
+          enc = enc_opt
+          t0 = enc.write_timestamp()
+          li = base_l
+          while li < end_l
+            bufs: Array[GpuBuffer] = [layers[li].buf, bx, by]
+            if !enc.dispatch(pipe, bufs.as_slice, pk.as_slice(), w0.rows.to_u32)
+              enc.release_sets()
+              return 0.0
+            end
+            if li + 1 < end_l
+              _ = enc.barrier()
+            end
+            li += 1
+          end
+          t1 = enc.write_timestamp()
+          if !enc.submit()
+            return 0.0
+          end
+          total_ms += @dev.timestamp_ms(t0, t1)
+        else
+          s0 = time.monotonic_ns()
+          li = base_l
+          while li < end_l
+            bufs: Array[GpuBuffer] = [layers[li].buf, bx, by]
+            _ = @dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), w0.rows.to_u32)
+            li += 1
+          end
+          s1 = time.monotonic_ns()
+          total_ms += (s1 - s0).to_f64 / 1000000.0
+        end
+        base_l = end_l
+      end
+      pi += 1
+    end
+    total_ms / (passes.to_f64 * layers.len.to_f64)
+  end
+
+  # Multi-layer cold-VRAM end-to-end sweep timing (including per-layer x upload, fence wait, and y download).
+  # Returns average per-layer E2E time in milliseconds across `passes` full sweeps.
+  def gemv_sweep_e2e_bench_ms(layers: Array[GpuWeightBuffer], x: Ptr[F32], y: Ptr[F32], warmup_passes: U32, passes: U32) -> F64
+    if !self.is_valid() or layers.len == 0 or passes == 0
+      return 0.0
+    end
+    wp: U32 = 0
+    while wp < warmup_passes
+      li: Usize = 0
+      while li < layers.len
+        if !self.gemv_resident(layers[li], x, y)
+          return 0.0
+        end
+        li += 1
+      end
+      wp += 1
+    end
+    s0 = time.monotonic_ns()
+    pi: U32 = 0
+    while pi < passes
+      li: Usize = 0
+      while li < layers.len
+        if !self.gemv_resident(layers[li], x, y)
+          return 0.0
+        end
+        li += 1
+      end
+      pi += 1
+    end
+    s1 = time.monotonic_ns()
+    ((s1 - s0).to_f64 / 1000000.0) / (passes.to_f64 * layers.len.to_f64)
+  end
+
   def gemv_f32(w: Ptr[F32], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
     wb_opt = self.upload_weights_f32(w, rows, cols)
     if wb_opt == nil
@@ -258,6 +783,56 @@ class TensorGpu
     end
     wb = wb_opt
     defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_q8_k(q_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_q8_k(q_bytes, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_q4_k(q_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_q4_k(q_bytes, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_q8_k_rep(q_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_q8_k_rep(q_bytes, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_q4_k_rep(q_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_q4_k_rep(q_bytes, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_hlt1(hlg_bytes: Ptr[U8], byte_len: Usize, x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_hlt1(hlg_bytes, byte_len, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -572,6 +1147,18 @@ class TensorGpu
   end
 
   def destroy() -> Void
+    old_x = @act_x_buf
+    if old_x != nil
+      old_x.destroy()
+      @act_x_buf = nil
+      @act_x_cap = 0
+    end
+    old_y = @act_y_buf
+    if old_y != nil
+      old_y.destroy()
+      @act_y_buf = nil
+      @act_y_cap = 0
+    end
     if @valid
       @dev.destroy()
       @valid = false
@@ -579,10 +1166,64 @@ class TensorGpu
   end
 end
 
-def open_tensor_gpu(device_index: I32 = -1) -> TensorGpu?
-  dev_opt = gpu_create_device(device_index)
-  if dev_opt == nil
+# Open the best available hardware GPU (NVIDIA, AMD, Intel, Apple, etc.), falling back
+# across remaining hardware GPUs if initialization fails.
+# Returns nil when no hardware GPU is available (unless allow_software is true) so callers
+# cleanly fall back to CPU SIMD. Explicit device_index >= 0 selects that Vulkan device directly.
+def open_tensor_gpu(device_index: I32 = -1, allow_software: Bool = false) -> TensorGpu?
+  if device_index >= 0
+    dev_opt = gpu_create_device(device_index)
+    if dev_opt == nil
+      return nil
+    end
+    return TensorGpu.new(dev_opt)
+  end
+
+  devs = gpu_enumerate_devices()
+  if devs.len == 0
     return nil
   end
-  TensorGpu.new(dev_opt)
+
+  # Track tried indices so we fall through to alternate GPUs if one fails to initialize.
+  tried = Array[Bool].new()
+  i: Usize = 0
+  while i < devs.len
+    tried.push(false)
+    i += 1
+  end
+
+  while true
+    best_idx: I32 = -1
+    best_score: I64 = -1
+    i = 0
+    while i < devs.len
+      if !tried[i]
+        sc = score_tensor_gpu(devs[i])
+        if sc < 0 and allow_software
+          # Software/virtual fallback only when explicitly permitted.
+          if devs[i].device_type == 3
+            sc = 1000
+          elsif devs[i].device_type == 4
+            sc = 500
+          else
+            sc = 100
+          end
+        end
+        if sc > best_score
+          best_score = sc
+          best_idx = i.to_i32
+        end
+      end
+      i += 1
+    end
+    if best_idx < 0
+      break
+    end
+    tried[best_idx.to_usize] = true
+    dev_opt = gpu_create_device(best_idx)
+    if dev_opt != nil
+      return TensorGpu.new(dev_opt)
+    end
+  end
+  nil
 end

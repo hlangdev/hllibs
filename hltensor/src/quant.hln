@@ -27,6 +27,13 @@ const gemv_mode_q8k: I32 = 3
 const gemv_mode_q4k: I32 = 4
 const gemv_mode_q8k_rep: I32 = 5
 const gemv_mode_q4k_rep: I32 = 6
+const gemv_mode_hlt1: I32 = 7
+
+const hlg1_magic: U32 = 0x31474C48
+const hlg1_sb_zero: U32 = 0
+const hlg1_sb_pal2: U32 = 1
+const hlg1_sb_pal3: U32 = 2
+const hlg1_sb_raw: U32 = 3
 
 @[nogc]
 def fabs_f32(x: F32) -> F32
@@ -1196,8 +1203,523 @@ def gemv_exec_range(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x: Ptr[F32], q_x: 
     gemv_q4k_q8k_range(q_w, q_x, y, r0, r1, cols)
   elsif mode == gemv_mode_q8k_rep
     gemv_q8k_rep_q8k_range(q_w, q_x, y, r0, r1, cols)
+  elsif mode == gemv_mode_hlt1
+    gemv_hlg1_f32_range(q_w, x, y, r0, r1, cols)
   else
     gemv_q4k_rep_q8k_range(q_w, q_x, y, r0, r1, cols)
+  end
+end
+
+@[nogc]
+def popcount_u32(v: U32) -> U32
+  x = v - ((v >> 1) & 0x55555555.to_u32)
+  x = (x & 0x33333333.to_u32) + ((x >> 2) & 0x33333333.to_u32)
+  (((x + (x >> 4)) & 0x0F0F0F0F.to_u32) * 0x01010101.to_u32) >> 24
+end
+
+@[nogc]
+def hlg1_sm_exp_to_f32(sm: U32, exp: U32) -> F32
+  bits = ((sm & 0x80.to_u32) << 24) | ((exp & 0xFF.to_u32) << 23) | ((sm & 0x7F.to_u32) << 16)
+  bitcast[F32](bits)
+end
+
+@[nogc]
+def hlg1_sm_exp_to_bf16(sm: U32, exp: U32) -> U16
+  (((sm & 0x80.to_u32) << 8) | ((exp & 0xFF.to_u32) << 7) | (sm & 0x7F.to_u32)).to_u16
+end
+
+# Pack a row-major BF16 weight matrix (rows x cols, cols % 256 == 0, raw_bf16 len == rows*cols*2)
+# into a bit-exact lossless HLG1 super-block stream (O(1) random-access 256-weight blocks for GPU & CPU GEMV).
+# Uses only classical palette LUT indexing, bit-planar codes, and popcount prefix offsets.
+def pack_hlg1_from_bf16(raw_bf16: Ptr[U8], rows: Usize, cols: Usize) -> Slice[U8]
+  if rows == 0 or cols == 0 or (cols & 255) != 0
+    return Heap.alloc_slice[U8](0)
+  end
+  n_elems = rows * cols
+  n_sb = n_elems >> 8
+
+  # 1. Build global exponent histogram to pick top-7 palette entries lut[0..6]
+  hist = StaticArray[U32, 256].zero()
+  i: Usize = 0
+  while i < n_elems
+    u = plane.read_u16_le(raw_bf16, i * 2).to_u32
+    exp = (u >> 7) & 0xFF
+    hist[exp.to_usize] += 1
+    i += 1
+  end
+
+  lut = StaticArray[U8, 16].zero()
+  used_exp = StaticArray[Bool, 256].zero()
+  k: Usize = 0
+  while k < 7
+    best_e: Usize = 0
+    best_c: U32 = 0
+    e: Usize = 0
+    while e < 256
+      if !used_exp[e] and hist[e] > best_c
+        best_c = hist[e]
+        best_e = e
+      end
+      e += 1
+    end
+    if best_c == 0
+      break
+    end
+    lut[k] = best_e.to_u8
+    used_exp[best_e] = true
+    k += 1
+  end
+
+  map_pal2 = StaticArray[U8, 256].zero()
+  map_pal3 = StaticArray[U8, 256].zero()
+  e: Usize = 0
+  while e < 256
+    map_pal2[e] = 3
+    map_pal3[e] = 7
+    e += 1
+  end
+  k = 0
+  while k < 7
+    le = lut[k].to_usize
+    if used_exp[le]
+      if k < 3
+        map_pal2[le] = k.to_u8
+      end
+      map_pal3[le] = k.to_u8
+    end
+    k += 1
+  end
+
+  # 2. First pass: pick optimal mode (zero / pal2 / pal3 / raw) and exact word size per super-block
+  sb_modes = Heap.alloc_slice[U8](n_sb)
+  sb_words = Heap.alloc_slice[U32](n_sb)
+  defer Heap.free_slice(sb_modes)
+  defer Heap.free_slice(sb_words)
+
+  payload_words: Usize = 0
+  sb: Usize = 0
+  while sb < n_sb
+    base_b = sb * 512
+    all_pos_zero = true
+    esc2: Usize = 0
+    esc3: Usize = 0
+    j: Usize = 0
+    while j < 256
+      u = plane.read_u16_le(raw_bf16, base_b + j * 2).to_u32
+      if u != 0
+        all_pos_zero = false
+      end
+      ex = ((u >> 7) & 0xFF).to_usize
+      if map_pal2[ex] == 3
+        esc2 += 1
+      end
+      if map_pal3[ex] == 7
+        esc3 += 1
+      end
+      j += 1
+    end
+
+    if all_pos_zero
+      sb_modes[sb] = hlg1_sb_zero.to_u8
+      sb_words[sb] = 0
+    else
+      w_pal2 = 82 + ((esc2 + 3) >> 2)
+      w_pal3 = 90 + ((esc3 + 3) >> 2)
+      w_raw: Usize = 128
+      best_m = hlg1_sb_pal2.to_u8
+      best_w = w_pal2
+      if w_pal3 < best_w
+        best_m = hlg1_sb_pal3.to_u8
+        best_w = w_pal3
+      end
+      if w_raw <= best_w
+        best_m = hlg1_sb_raw.to_u8
+        best_w = w_raw
+      end
+      sb_modes[sb] = best_m
+      sb_words[sb] = best_w.to_u32
+      payload_words += best_w
+    end
+    sb += 1
+  end
+
+  payload_base: Usize = 8 + n_sb
+  total_words = payload_base + payload_words
+  out = Heap.alloc_slice[U8](total_words * 4)
+  _ = plane.hlt_memset(out.ptr, 0, out.len)
+
+  # Write 32-byte header (magic, n_sb, payload_base, total_words, lut[0..15])
+  plane.write_u32_le(out.ptr, 0, hlg1_magic)
+  plane.write_u32_le(out.ptr, 4, n_sb.to_u32)
+  plane.write_u32_le(out.ptr, 8, payload_base.to_u32)
+  plane.write_u32_le(out.ptr, 12, total_words.to_u32)
+  k = 0
+  while k < 16
+    out[16 + k] = lut[k]
+    k += 1
+  end
+
+  # 3. Second pass: emit descriptors and super-block payloads
+  cur_word = payload_base
+  esc_tmp = StaticArray[U8, 256].zero()
+  sb = 0
+  while sb < n_sb
+    m = sb_modes[sb].to_u32
+    desc = (m << 30) | (cur_word.to_u32 & 0x3FFFFFFF.to_u32)
+    plane.write_u32_le(out.ptr, (8 + sb) * 4, desc)
+    base_b = sb * 512
+    p_byte = cur_word * 4
+
+    if m == hlg1_sb_raw
+      _ = plane.hlt_memcpy(&out.ptr[p_byte], &raw_bf16[base_b], 512)
+    elsif m == hlg1_sb_pal2
+      # 256B sm + 64B (8 x 2 words bit-planar p0,p1) + 8B cum_esc + esc_bytes
+      n_esc: Usize = 0
+      g: Usize = 0
+      while g < 8
+        out[p_byte + 320 + g] = n_esc.to_u8
+        p0: U32 = 0
+        p1: U32 = 0
+        l: Usize = 0
+        while l < 32
+          j = g * 32 + l
+          u = plane.read_u16_le(raw_bf16, base_b + j * 2).to_u32
+          sm = (((u >> 15) & 1) << 7) | (u & 0x7F)
+          ex = (u >> 7) & 0xFF
+          out[p_byte + j] = sm.to_u8
+          code = map_pal2[ex.to_usize].to_u32
+          if (code & 1) != 0
+            p0 = p0 | (1.to_u32 << l.to_u32)
+          end
+          if (code & 2) != 0
+            p1 = p1 | (1.to_u32 << l.to_u32)
+          end
+          if code == 3
+            esc_tmp[n_esc] = ex.to_u8
+            n_esc += 1
+          end
+          l += 1
+        end
+        plane.write_u32_le(out.ptr, p_byte + 256 + g * 8, p0)
+        plane.write_u32_le(out.ptr, p_byte + 256 + g * 8 + 4, p1)
+        g += 1
+      end
+      ei: Usize = 0
+      while ei < n_esc
+        out[p_byte + 328 + ei] = esc_tmp[ei]
+        ei += 1
+      end
+    elsif m == hlg1_sb_pal3
+      # 256B sm + 96B (8 x 3 words bit-planar p0,p1,p2) + 8B cum_esc + esc_bytes
+      n_esc: Usize = 0
+      g: Usize = 0
+      while g < 8
+        out[p_byte + 352 + g] = n_esc.to_u8
+        p0: U32 = 0
+        p1: U32 = 0
+        p2: U32 = 0
+        l: Usize = 0
+        while l < 32
+          j = g * 32 + l
+          u = plane.read_u16_le(raw_bf16, base_b + j * 2).to_u32
+          sm = (((u >> 15) & 1) << 7) | (u & 0x7F)
+          ex = (u >> 7) & 0xFF
+          out[p_byte + j] = sm.to_u8
+          code = map_pal3[ex.to_usize].to_u32
+          if (code & 1) != 0
+            p0 = p0 | (1.to_u32 << l.to_u32)
+          end
+          if (code & 2) != 0
+            p1 = p1 | (1.to_u32 << l.to_u32)
+          end
+          if (code & 4) != 0
+            p2 = p2 | (1.to_u32 << l.to_u32)
+          end
+          if code == 7
+            esc_tmp[n_esc] = ex.to_u8
+            n_esc += 1
+          end
+          l += 1
+        end
+        plane.write_u32_le(out.ptr, p_byte + 256 + g * 12, p0)
+        plane.write_u32_le(out.ptr, p_byte + 256 + g * 12 + 4, p1)
+        plane.write_u32_le(out.ptr, p_byte + 256 + g * 12 + 8, p2)
+        g += 1
+      end
+      ei: Usize = 0
+      while ei < n_esc
+        out[p_byte + 360 + ei] = esc_tmp[ei]
+        ei += 1
+      end
+    end
+
+    cur_word += sb_words[sb].to_usize
+    sb += 1
+  end
+  out
+end
+
+def pack_hlg1_from_f32(src_f32: Ptr[F32], rows: Usize, cols: Usize) -> Slice[U8]
+  if rows == 0 or cols == 0 or (cols & 255) != 0
+    return Heap.alloc_slice[U8](0)
+  end
+  n_elems = rows * cols
+  bf16_tmp = Heap.alloc_slice[U8](n_elems * 2)
+  defer Heap.free_slice(bf16_tmp)
+  plane.f32_buffer_to_bf16(src_f32, n_elems, bf16_tmp.ptr)
+  pack_hlg1_from_bf16(bf16_tmp.ptr, rows, cols)
+end
+
+@[nogc]
+def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -> Bool
+  if n_elems == 0
+    return true
+  end
+  if (n_elems & 255) != 0
+    return false
+  end
+  if plane.read_u32_le(hlg_bytes, 0) != hlg1_magic
+    return false
+  end
+  n_sb = n_elems >> 8
+  if plane.read_u32_le(hlg_bytes, 4).to_usize != n_sb
+    return false
+  end
+  total_bytes = plane.read_u32_le(hlg_bytes, 12).to_usize * 4
+
+  sb: Usize = 0
+  while sb < n_sb
+    desc = plane.read_u32_le(hlg_bytes, (8 + sb) * 4)
+    m = (desc >> 30) & 3
+    p_byte = (desc & 0x3FFFFFFF.to_u32).to_usize * 4
+    dst_b = sb * 512
+
+    if m == hlg1_sb_zero
+      _ = plane.hlt_memset(&dst_bf16[dst_b], 0, 512)
+    elsif m == hlg1_sb_raw
+      if p_byte + 512 > total_bytes
+        return false
+      end
+      _ = plane.hlt_memcpy(&dst_bf16[dst_b], &hlg_bytes[p_byte], 512)
+    elsif m == hlg1_sb_pal2
+      if p_byte + 328 > total_bytes
+        return false
+      end
+      g: Usize = 0
+      while g < 8
+        p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
+        p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8 + 4)
+        esc_idx = hlg_bytes[p_byte + 320 + g].to_usize
+        l: Usize = 0
+        while l < 32
+          j = g * 32 + l
+          sm = hlg_bytes[p_byte + j].to_u32
+          c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
+          ex: U32 = 0
+          if c == 3
+            ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
+            esc_idx += 1
+          else
+            ex = hlg_bytes[16 + c.to_usize].to_u32
+          end
+          plane.write_u16_le(dst_bf16, dst_b + j * 2, hlg1_sm_exp_to_bf16(sm, ex))
+          l += 1
+        end
+        g += 1
+      end
+    else
+      if p_byte + 360 > total_bytes
+        return false
+      end
+      g: Usize = 0
+      while g < 8
+        p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
+        p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 4)
+        p2 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 8)
+        esc_idx = hlg_bytes[p_byte + 352 + g].to_usize
+        l: Usize = 0
+        while l < 32
+          j = g * 32 + l
+          sm = hlg_bytes[p_byte + j].to_u32
+          c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
+          ex: U32 = 0
+          if c == 7
+            ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
+            esc_idx += 1
+          else
+            ex = hlg_bytes[16 + c.to_usize].to_u32
+          end
+          plane.write_u16_le(dst_bf16, dst_b + j * 2, hlg1_sm_exp_to_bf16(sm, ex))
+          l += 1
+        end
+        g += 1
+      end
+    end
+    sb += 1
+  end
+  true
+end
+
+@[nogc]
+def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bool
+  if n_elems == 0
+    return true
+  end
+  if (n_elems & 255) != 0 or plane.read_u32_le(hlg_bytes, 0) != hlg1_magic
+    return false
+  end
+  n_sb = n_elems >> 8
+  if plane.read_u32_le(hlg_bytes, 4).to_usize != n_sb
+    return false
+  end
+  sb: Usize = 0
+  while sb < n_sb
+    desc = plane.read_u32_le(hlg_bytes, (8 + sb) * 4)
+    m = (desc >> 30) & 3
+    p_byte = (desc & 0x3FFFFFFF.to_u32).to_usize * 4
+    out_base = sb * 256
+    if m == hlg1_sb_zero
+      j: Usize = 0
+      while j < 256
+        dst_f32[out_base + j] = 0.0.to_f32
+        j += 1
+      end
+    elsif m == hlg1_sb_raw
+      j: Usize = 0
+      while j < 256
+        dst_f32[out_base + j] = plane.bf16_to_f32(plane.read_u16_le(hlg_bytes, p_byte + j * 2))
+        j += 1
+      end
+    elsif m == hlg1_sb_pal2
+      g: Usize = 0
+      while g < 8
+        p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
+        p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8 + 4)
+        esc_idx = hlg_bytes[p_byte + 320 + g].to_usize
+        l: Usize = 0
+        while l < 32
+          j = g * 32 + l
+          sm = hlg_bytes[p_byte + j].to_u32
+          c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
+          ex: U32 = 0
+          if c == 3
+            ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
+            esc_idx += 1
+          else
+            ex = hlg_bytes[16 + c.to_usize].to_u32
+          end
+          dst_f32[out_base + j] = hlg1_sm_exp_to_f32(sm, ex)
+          l += 1
+        end
+        g += 1
+      end
+    else
+      g: Usize = 0
+      while g < 8
+        p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
+        p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 4)
+        p2 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 8)
+        esc_idx = hlg_bytes[p_byte + 352 + g].to_usize
+        l: Usize = 0
+        while l < 32
+          j = g * 32 + l
+          sm = hlg_bytes[p_byte + j].to_u32
+          c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
+          ex: U32 = 0
+          if c == 7
+            ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
+            esc_idx += 1
+          else
+            ex = hlg_bytes[16 + c.to_usize].to_u32
+          end
+          dst_f32[out_base + j] = hlg1_sm_exp_to_f32(sm, ex)
+          l += 1
+        end
+        g += 1
+      end
+    end
+    sb += 1
+  end
+  true
+end
+
+# Direct compressed-domain CPU GEMV over HLG1 super-blocks (zero full-matrix unpack).
+@[nogc]
+def gemv_hlg1_f32_range(hlg_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  sb_per_row = cols >> 8
+  r = r_start
+  while r < r_end
+    acc: F32 = 0.0.to_f32
+    row_sb = r * sb_per_row
+    b: Usize = 0
+    while b < sb_per_row
+      desc = plane.read_u32_le(hlg_bytes, (8 + row_sb + b) * 4)
+      m = (desc >> 30) & 3
+      if m != hlg1_sb_zero
+        p_byte = (desc & 0x3FFFFFFF.to_u32).to_usize * 4
+        xb = &x[b * 256]
+        blk_acc: F32 = 0.0.to_f32
+        if m == hlg1_sb_raw
+          j: Usize = 0
+          while j < 256
+            w = plane.bf16_to_f32(plane.read_u16_le(hlg_bytes, p_byte + j * 2))
+            blk_acc += w * xb[j]
+            j += 1
+          end
+        elsif m == hlg1_sb_pal2
+          g: Usize = 0
+          while g < 8
+            p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
+            p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8 + 4)
+            esc_idx = hlg_bytes[p_byte + 320 + g].to_usize
+            l: Usize = 0
+            while l < 32
+              j = g * 32 + l
+              sm = hlg_bytes[p_byte + j].to_u32
+              c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
+              ex: U32 = 0
+              if c == 3
+                ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
+                esc_idx += 1
+              else
+                ex = hlg_bytes[16 + c.to_usize].to_u32
+              end
+              blk_acc += hlg1_sm_exp_to_f32(sm, ex) * xb[j]
+              l += 1
+            end
+            g += 1
+          end
+        else
+          g: Usize = 0
+          while g < 8
+            p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
+            p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 4)
+            p2 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 8)
+            esc_idx = hlg_bytes[p_byte + 352 + g].to_usize
+            l: Usize = 0
+            while l < 32
+              j = g * 32 + l
+              sm = hlg_bytes[p_byte + j].to_u32
+              c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
+              ex: U32 = 0
+              if c == 7
+                ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
+                esc_idx += 1
+              else
+                ex = hlg_bytes[16 + c.to_usize].to_u32
+              end
+              blk_acc += hlg1_sm_exp_to_f32(sm, ex) * xb[j]
+              l += 1
+            end
+            g += 1
+          end
+        end
+        acc += blk_acc
+      end
+      b += 1
+    end
+    y[r] = acc
+    r += 1
   end
 end
 
@@ -1874,6 +2396,8 @@ def quant_byte_count(mode: I32, n_elems: Usize) -> Usize
     return nb * rep_q8k_block_bytes
   elsif mode == gemv_mode_q4k_rep
     return nb * rep_q4k_block_bytes
+  elsif mode == gemv_mode_hlt1
+    return (n_elems / super_block_size) * 368
   end
   0
 end

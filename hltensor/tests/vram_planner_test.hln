@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as test
+import "../src/plane" as plane
+import "../src/quant" as quant
+import "../src/vram_planner" as vp
+
+const gib: U64 = 1024.to_u64 * 1024.to_u64 * 1024.to_u64
+
+def push_tensor(specs: Array[vp.TensorSpec], name: String, rows: Usize, cols: Usize, layer_idx: Usize, n_layers: Usize) -> Void
+  n_elems = rows * cols
+  n_sb = (n_elems / 256).to_u64
+  q4_b = n_sb * quant.rep_q4k_block_bytes.to_u64
+  q8_b = n_sb * quant.rep_q8k_block_bytes.to_u64
+  # Typical Gaussian BF16 HLG1 footprint (~1.44 B/weight = 368 B per 256-weight super-block)
+  hlg_b = n_sb * 368.to_u64
+  sens = vp.classify_tensor_sensitivity(name, layer_idx, n_layers)
+  specs.push(vp.TensorSpec.new(name, rows, cols, sens, layer_idx, q4_b, q8_b, hlg_b))
+end
+
+# Synthetic 30B-A3B-scale manifest: 48 layers, hidden=2048, vocab=151936, 128 routed experts
+# (modeled as fused per-layer w1/w3/w2 expert tensors for concise planning tests).
+def build_30b_a3b_manifest() -> Array[vp.TensorSpec]
+  specs = Array[vp.TensorSpec].new()
+  n_layers: Usize = 48
+  dim: Usize = 2048
+  vocab: Usize = 151936
+  exp_inter: Usize = 768
+  n_exp: Usize = 128
+
+  push_tensor(specs, "embed_tokens.weight", vocab, dim, 0, n_layers)
+  push_tensor(specs, "lm_head.weight", vocab, dim, n_layers - 1, n_layers)
+
+  li: Usize = 0
+  while li < n_layers
+    p = "layers.#{li}"
+    push_tensor(specs, "#{p}.self_attn.q_proj.weight", 4096, dim, li, n_layers)
+    push_tensor(specs, "#{p}.self_attn.k_proj.weight", 512, dim, li, n_layers)
+    push_tensor(specs, "#{p}.self_attn.v_proj.weight", 512, dim, li, n_layers)
+    push_tensor(specs, "#{p}.self_attn.o_proj.weight", dim, 4096, li, n_layers)
+    push_tensor(specs, "#{p}.mlp.gate.weight", n_exp, dim, li, n_layers)
+    # Routed expert banks (128 experts x 3 projections of 768 x 2048)
+    push_tensor(specs, "#{p}.mlp.experts.w1.weight", n_exp * exp_inter, dim, li, n_layers)
+    push_tensor(specs, "#{p}.mlp.experts.w3.weight", n_exp * exp_inter, dim, li, n_layers)
+    push_tensor(specs, "#{p}.mlp.experts.w2.weight", dim, n_exp * exp_inter, li, n_layers)
+    li += 1
+  end
+  specs
+end
+
+def test_sensitivity_classification() -> Void
+  n_layers: Usize = 48
+  test.assert(vp.classify_tensor_sensitivity("lm_head.weight", 47, n_layers) == vp.sens_critical, "lm_head critical")
+  test.assert(vp.classify_tensor_sensitivity("layers.10.mlp.gate.weight", 10, n_layers) == vp.sens_critical, "moe router critical")
+  test.assert(vp.classify_tensor_sensitivity("layers.10.router.weight", 10, n_layers) == vp.sens_critical, "router critical")
+  test.assert(vp.classify_tensor_sensitivity("layers.0.self_attn.q_proj.weight", 0, n_layers) == vp.sens_high, "layer 0 attn high")
+  test.assert(vp.classify_tensor_sensitivity("layers.47.self_attn.k_proj.weight", 47, n_layers) == vp.sens_high, "last layer attn high")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.self_attn.v_proj.weight", 12, n_layers) == vp.sens_high, "mid v_proj high")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.self_attn.o_proj.weight", 12, n_layers) == vp.sens_high, "mid o_proj high")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.self_attn.q_proj.weight", 12, n_layers) == vp.sens_medium, "mid q_proj medium")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.self_attn.k_proj.weight", 12, n_layers) == vp.sens_medium, "mid k_proj medium")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.mlp.gate_proj.weight", 12, n_layers) == vp.sens_bulk, "mlp gate_proj bulk")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.mlp.experts.w1.weight", 12, n_layers) == vp.sens_bulk, "expert w1 bulk")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.mlp.experts.w2.weight", 12, n_layers) == vp.sens_bulk, "expert w2 bulk")
+  test.assert(vp.classify_tensor_sensitivity("layers.12.mlp.experts.w3.weight", 12, n_layers) == vp.sens_bulk, "expert w3 bulk")
+end
+
+def test_vram_plans_30b_a3b() -> Void
+  specs = build_30b_a3b_manifest()
+  total_q4: U64 = 0
+  total_q8: U64 = 0
+  total_hlg: U64 = 0
+  i: Usize = 0
+  while i < specs.len
+    total_q4 += specs[i].base_q4_bytes
+    total_q8 += specs[i].q8_bytes
+    total_hlg += specs[i].hlg1_bytes
+    i += 1
+  end
+  puts("30B-A3B manifest (#{specs.len} tensors): Q4_K_REP=#{vp.fmt_gib2(total_q4)} GiB | Q8_K_REP=#{vp.fmt_gib2(total_q8)} GiB | HLG1=#{vp.fmt_gib2(total_hlg)} GiB")
+
+  budgets = [8.to_u64 * gib, 12.to_u64 * gib, 17.to_u64 * gib, 20.to_u64 * gib, 24.to_u64 * gib, 48.to_u64 * gib]
+  bi: Usize = 0
+  while bi < budgets.len
+    b = budgets[bi]
+    plan = vp.plan_vram_allocation(specs, b, quant.gemv_mode_q4k_rep, true)
+    puts("  #{vp.format_vram_plan_summary(plan)}")
+
+    # Invariant: GPU usage never exceeds budget, counts balance
+    test.assert(plan.gpu_used_bytes <= plan.budget_bytes, "gpu_used <= budget")
+    test.assert(plan.n_gpu + plan.n_cpu == specs.len, "n_gpu + n_cpu == total")
+    test.assert(plan.n_hlt1 + plan.n_q8kr + plan.n_q4kr == plan.n_gpu, "mode counts sum to n_gpu")
+
+    sum_gpu: U64 = 0
+    sum_cpu: U64 = 0
+    crit_on_gpu: Usize = 0
+    crit_total: Usize = 0
+    crit_upgraded: Usize = 0
+    crit_hlt1: Usize = 0
+    j: Usize = 0
+    while j < plan.items.len
+      it = plan.items[j]
+      if it.on_gpu
+        sum_gpu += it.chosen_bytes
+      else
+        sum_cpu += it.chosen_bytes
+      end
+      if it.sensitivity == vp.sens_critical
+        crit_total += 1
+        if it.on_gpu
+          crit_on_gpu += 1
+          if it.selected_mode == quant.gemv_mode_q8k_rep or it.selected_mode == quant.gemv_mode_hlt1
+            crit_upgraded += 1
+          end
+          if it.selected_mode == quant.gemv_mode_hlt1
+            crit_hlt1 += 1
+          end
+        end
+      end
+      j += 1
+    end
+    test.assert(sum_gpu == plan.gpu_used_bytes, "gpu sum matches")
+    test.assert(sum_cpu == plan.cpu_used_bytes, "cpu sum matches")
+    test.assert(crit_on_gpu == crit_total, "all critical tensors stay on GPU")
+
+    if b == 8.to_u64 * gib
+      test.assert(plan.n_cpu > 0, "8 GiB overflows bulk tensors to CPU")
+      test.assert(plan.cpu_used_bytes > 0, "8 GiB reports nonzero CPU bytes")
+    elsif b == 12.to_u64 * gib
+      test.assert(plan.n_cpu > 0, "12 GiB overflows bulk tensors to CPU")
+    elsif b == 17.to_u64 * gib
+      test.assert(plan.n_cpu == 0, "17 GiB fits base Q4_K_REP on GPU")
+    elsif b == 20.to_u64 * gib or b == 24.to_u64 * gib
+      test.assert(plan.n_cpu == 0, "20-24 GiB fits all tensors on GPU")
+      test.assert(crit_upgraded == crit_total, "20-24 GiB upgrades all critical tensors")
+      test.assert(crit_hlt1 == crit_total, "20-24 GiB promotes all critical tensors to HLT1")
+      test.assert(plan.n_q8kr > 0 or plan.n_hlt1 > 0, "spare VRAM promoted tensors")
+      # Greedy auto-fill check: no remaining GPU Q4_K_REP tensor can fit Q8 upgrade delta
+      spare = plan.budget_bytes - plan.gpu_used_bytes
+      j = 0
+      while j < plan.items.len
+        it = plan.items[j]
+        sp = specs[j]
+        if it.on_gpu and it.selected_mode == quant.gemv_mode_q4k_rep
+          delta = sp.q8_bytes - it.chosen_bytes
+          test.assert(delta > spare, "no skipped Q4->Q8 upgrade fits spare VRAM")
+        end
+        j += 1
+      end
+    elsif b == 48.to_u64 * gib
+      test.assert(plan.n_cpu == 0, "48 GiB fits all tensors on GPU")
+      test.assert(plan.n_hlt1 == specs.len, "48 GiB promotes entire 30B-A3B model to lossless HLT1")
+    end
+    bi += 1
+  end
+end
+
+# Deterministic Box-Muller-free approximate Gaussian PRNG (sum of 12 uniforms - 6, std ~ 1.0)
+def next_u32_lcg(state: Ptr[U64]) -> U32
+  s = state[0] * 6364136223846793005.to_u64 + 1442695040888963407.to_u64
+  state[0] = s
+  (s >> 32).to_u32
+end
+
+def next_gauss_f32(state: Ptr[U64], sigma: F32) -> F32
+  acc: F32 = 0.0.to_f32
+  k: I32 = 0
+  while k < 12
+    u = next_u32_lcg(state).to_f64 / 4294967296.0
+    acc += u.to_f32
+    k += 1
+  end
+  (acc - 6.0.to_f32) * sigma
+end
+
+def test_bf16_residual_hlg1_roundtrip_and_ratio() -> Void
+  rows: Usize = 64
+  cols: Usize = 512
+  n_elems = rows * cols
+  raw_bytes = n_elems * 2
+
+  src_f32 = Heap.alloc_slice[F32](n_elems)
+  orig_bf16 = Heap.alloc_slice[U8](raw_bytes)
+  q4_buf = Heap.alloc_slice[U8](quant.quant_byte_count(quant.gemv_mode_q4k, n_elems))
+  deq_f32 = Heap.alloc_slice[F32](n_elems)
+  deq_bf16 = Heap.alloc_slice[U8](raw_bytes)
+  recon_bf16 = Heap.alloc_slice[U8](raw_bytes)
+  defer Heap.free_slice(src_f32)
+  defer Heap.free_slice(orig_bf16)
+  defer Heap.free_slice(q4_buf)
+  defer Heap.free_slice(deq_f32)
+  defer Heap.free_slice(deq_bf16)
+  defer Heap.free_slice(recon_bf16)
+
+  rng: U64 = 0xDEADBEEFCAFE1234.to_u64
+  i: Usize = 0
+  while i < n_elems
+    src_f32[i] = next_gauss_f32(&rng, 0.02.to_f32)
+    i += 1
+  end
+  plane.f32_buffer_to_bf16(src_f32.ptr, n_elems, orig_bf16.ptr)
+
+  # Inject edge-case BF16 bit patterns: +0.0, -0.0, subnormals, outliers, +Inf, -Inf, NaNs
+  plane.write_u16_le(orig_bf16.ptr, 0 * 2, 0x0000.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 1 * 2, 0x8000.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 2 * 2, 0x0001.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 3 * 2, 0x8001.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 4 * 2, 0x007F.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 5 * 2, 0x7F7F.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 6 * 2, 0xFF7F.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 7 * 2, 0x7F80.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 8 * 2, 0xFF80.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 9 * 2, 0x7FC1.to_u16)
+  plane.write_u16_le(orig_bf16.ptr, 10 * 2, 0xFFFF.to_u16)
+  # Large outliers against typical small weights
+  plane.write_u16_le(orig_bf16.ptr, 11 * 2, plane.f32_to_bf16(42.5.to_f32))
+  plane.write_u16_le(orig_bf16.ptr, 12 * 2, plane.f32_to_bf16(-123.75.to_f32))
+
+  # Compute Q4_K base quantized from Gaussian weights
+  _ = quant.quantize_q4_k(src_f32.ptr, n_elems, q4_buf.ptr)
+  quant.dequantize_q4_k(q4_buf.ptr, n_elems, deq_f32.ptr)
+  plane.f32_buffer_to_bf16(deq_f32.ptr, n_elems, deq_bf16.ptr)
+
+  # Measure all 3 transforms through HLG1
+  enc_orig = vp.encode_bf16_residual_hlg1_mode(orig_bf16.ptr, deq_bf16.ptr, rows, cols, vp.res_mode_orig_hlg1)
+  enc_xor = vp.encode_bf16_residual_hlg1_mode(orig_bf16.ptr, deq_bf16.ptr, rows, cols, vp.res_mode_xor_hlg1)
+  enc_sub = vp.encode_bf16_residual_hlg1_mode(orig_bf16.ptr, deq_bf16.ptr, rows, cols, vp.res_mode_sub_hlg1)
+  enc_best = vp.encode_bf16_residual_hlg1(orig_bf16.ptr, deq_bf16.ptr, rows, cols)
+  defer Heap.free_slice(enc_orig)
+  defer Heap.free_slice(enc_xor)
+  defer Heap.free_slice(enc_sub)
+  defer Heap.free_slice(enc_best)
+
+  pct_orig = (enc_orig.len.to_f64 * 100.0) / raw_bytes.to_f64
+  pct_xor = (enc_xor.len.to_f64 * 100.0) / raw_bytes.to_f64
+  pct_sub = (enc_sub.len.to_f64 * 100.0) / raw_bytes.to_f64
+  pct_best = (enc_best.len.to_f64 * 100.0) / raw_bytes.to_f64
+  puts("BF16 residual HLG1 (#{rows}x#{cols}, raw=#{raw_bytes} B):")
+  puts("  HLG1(orig)    : #{enc_orig.len} B (#{pct_orig}% of BF16)")
+  puts("  HLG1(xor)     : #{enc_xor.len} B (#{pct_xor}% of BF16)")
+  puts("  HLG1(mod_sub) : #{enc_sub.len} B (#{pct_sub}% of BF16)")
+  puts("  chosen mode=#{enc_best[0]} : #{enc_best.len} B (#{pct_best}% of BF16)")
+
+  # Verify bit-exact roundtrip for ALL three modes and the auto-selected best stream
+  ok_orig = vp.reconstruct_bf16_from_residual_hlg1(deq_bf16.ptr, enc_orig, rows, cols, recon_bf16.ptr)
+  test.assert(ok_orig, "orig_hlg1 reconstruct ok")
+  test.assert(plane.hlt_memcmp(orig_bf16.ptr, recon_bf16.ptr, raw_bytes) == 0, "orig_hlg1 bit-exact")
+
+  ok_xor = vp.reconstruct_bf16_from_residual_hlg1(deq_bf16.ptr, enc_xor, rows, cols, recon_bf16.ptr)
+  test.assert(ok_xor, "xor_hlg1 reconstruct ok")
+  test.assert(plane.hlt_memcmp(orig_bf16.ptr, recon_bf16.ptr, raw_bytes) == 0, "xor_hlg1 bit-exact")
+
+  ok_sub = vp.reconstruct_bf16_from_residual_hlg1(deq_bf16.ptr, enc_sub, rows, cols, recon_bf16.ptr)
+  test.assert(ok_sub, "sub_hlg1 reconstruct ok")
+  test.assert(plane.hlt_memcmp(orig_bf16.ptr, recon_bf16.ptr, raw_bytes) == 0, "sub_hlg1 bit-exact")
+
+  ok_best = vp.reconstruct_bf16_from_residual_hlg1(deq_bf16.ptr, enc_best, rows, cols, recon_bf16.ptr)
+  test.assert(ok_best, "best reconstruct ok")
+  test.assert(plane.hlt_memcmp(orig_bf16.ptr, recon_bf16.ptr, raw_bytes) == 0, "best bit-exact")
+
+  # Verify chosen stream is <= each individual candidate
+  test.assert(enc_best.len <= enc_orig.len, "best <= orig")
+  test.assert(enc_best.len <= enc_xor.len, "best <= xor")
+  test.assert(enc_best.len <= enc_sub.len, "best <= sub")
+
+  # Verify defensive rejection of truncated residual buffer
+  trunc = enc_best.slice(0, 16)
+  test.assert(!vp.reconstruct_bf16_from_residual_hlg1(deq_bf16.ptr, trunc, rows, cols, recon_bf16.ptr), "reject truncated")
+end
+
+def test_exact_zero_residual_compresses_to_header() -> Void
+  rows: Usize = 4
+  cols: Usize = 256
+  n_elems = rows * cols
+  raw_bytes = n_elems * 2
+
+  buf = Heap.alloc_slice[U8](raw_bytes)
+  recon = Heap.alloc_slice[U8](raw_bytes)
+  defer Heap.free_slice(buf)
+  defer Heap.free_slice(recon)
+
+  i: Usize = 0
+  while i < n_elems
+    plane.write_u16_le(buf.ptr, i * 2, (i * 37 & 0xFFFF).to_u16)
+    i += 1
+  end
+  # Include -0.0 and subnormal
+  plane.write_u16_le(buf.ptr, 0, 0x8000.to_u16)
+  plane.write_u16_le(buf.ptr, 2, 0x0001.to_u16)
+
+  enc = vp.encode_bf16_residual_hlg1(buf.ptr, buf.ptr, rows, cols)
+  defer Heap.free_slice(enc)
+  # 1-byte tag + 32-byte HLG1 header + 4*4-byte descriptors = 49 bytes for 2048 B raw!
+  test.assert(enc.len == 49, "identical base compresses to 49 B (zero super-blocks)")
+  test.assert(vp.reconstruct_bf16_from_residual_hlg1(buf.ptr, enc, rows, cols, recon.ptr), "zero residual decode ok")
+  test.assert(plane.hlt_memcmp(buf.ptr, recon.ptr, raw_bytes) == 0, "zero residual bit-exact")
+end

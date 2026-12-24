@@ -1,0 +1,609 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/env" as env
+import "std/math" as math
+import "std/test" as test
+import "std/time" as time
+import "hlgpu/device"
+import "../src/gpu" as gpu_mod
+import "../src/gpu_graph" as gg
+import "../src/model" as model
+import "../src/quant" as quant
+
+def approx(a: F64, b: F64, tol: F64) -> Bool
+  (a - b).abs() <= tol
+end
+
+struct SyntheticModel
+  layers: Array[model.TransformerLayerWeights]
+  out_norm: Slice[F32]
+  lm_head: model.LinearStorage
+end
+
+def build_synthetic_model(
+  cfg: TransformerConfig,
+  mode: I32,
+  qpool: quant.QuantPool,
+  seed: U64
+) -> SyntheticModel
+  dim = cfg.dim
+  hidden_dim = cfg.hidden_dim
+  kv_dim = cfg.kv_dim()
+  q_dim = cfg.q_dim()
+
+  rng = seed
+  w_sq = Heap.alloc_slice[F32](q_dim * dim)
+  w_so = Heap.alloc_slice[F32](dim * q_dim)
+  w_skv = Heap.alloc_slice[F32](kv_dim * dim)
+  w_sm = Heap.alloc_slice[F32](hidden_dim * dim)
+  w_sd = Heap.alloc_slice[F32](dim * hidden_dim)
+  w_sv = Heap.alloc_slice[F32](cfg.vocab_size * dim)
+  defer Heap.free_slice(w_sq)
+  defer Heap.free_slice(w_so)
+  defer Heap.free_slice(w_skv)
+  defer Heap.free_slice(w_sm)
+  defer Heap.free_slice(w_sd)
+  defer Heap.free_slice(w_sv)
+
+  layers = Array[model.TransformerLayerWeights].new()
+  li: Usize = 0
+  while li < cfg.n_layers
+    an = Heap.alloc_slice[F32](dim)
+    fn_w = Heap.alloc_slice[F32](dim)
+    model.fill_scaled_norm_weights(an, &rng, 1.0.to_f32)
+    model.fill_scaled_norm_weights(fn_w, &rng, 1.0.to_f32)
+
+    model.fill_scaled_proj_f32(w_sq, q_dim, dim, &rng, 0.8)
+    wq = model.build_linear_for_mode(w_sq, q_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wk = model.build_linear_for_mode(w_skv, kv_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wv = model.build_linear_for_mode(w_skv, kv_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_so, dim, q_dim, &rng, 0.5)
+    wo = model.build_linear_for_mode(w_so, dim, q_dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
+    w1 = model.build_linear_for_mode(w_sm, hidden_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
+    w3 = model.build_linear_for_mode(w_sm, hidden_dim, dim, mode, qpool)
+    model.fill_scaled_proj_f32(w_sd, dim, hidden_dim, &rng, 0.5)
+    w2 = model.build_linear_for_mode(w_sd, dim, hidden_dim, mode, qpool)
+
+    layers.push(model.TransformerLayerWeights.new(an, fn_w, wq, wk, wv, wo, w1, w3, w2))
+    li += 1
+  end
+
+  out_norm = Heap.alloc_slice[F32](dim)
+  model.fill_scaled_norm_weights(out_norm, &rng, 1.0.to_f32)
+  model.fill_scaled_proj_f32(w_sv, cfg.vocab_size, dim, &rng, 1.2)
+  lm_head = model.build_linear_for_mode(w_sv, cfg.vocab_size, dim, mode, qpool)
+  SyntheticModel.new(layers, out_norm, lm_head)
+end
+
+def free_synthetic_model(
+  layers: Array[model.TransformerLayerWeights],
+  out_norm: Slice[F32],
+  lm_head: model.LinearStorage
+) -> Void
+  i: Usize = 0
+  while i < layers.len
+    layers[i].free_mem()
+    i += 1
+  end
+  Heap.free_slice(out_norm)
+  lm_head.free_mem()
+end
+
+def mode_label(mode: I32) -> String
+  if mode == quant.gemv_mode_f32
+    return "F32"
+  elsif mode == quant.gemv_mode_hlt1
+    return "HLT1"
+  elsif mode == quant.gemv_mode_q8k_rep
+    return "Q8_K_REP"
+  elsif mode == quant.gemv_mode_q4k_rep
+    return "Q4_K_REP"
+  end
+  "MODE_#{mode}"
+end
+
+def test_gpu_graph_helper_kernels() -> Void
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+  dev = tgpu.raw_device()
+
+  # 1. RMSNorm (single-vector, including in-place alias)
+  n_rms: Usize = 256
+  eps: F32 = 0.00001.to_f32
+  x_rms = Heap.alloc_slice[F32](n_rms)
+  w_rms = Heap.alloc_slice[F32](n_rms)
+  ref_rms = Heap.alloc_slice[F32](n_rms)
+  defer Heap.free_slice(x_rms)
+  defer Heap.free_slice(w_rms)
+  defer Heap.free_slice(ref_rms)
+  i: Usize = 0
+  while i < n_rms
+    x_rms[i] = ((i.to_f64 * 0.13) - 16.0).to_f32
+    w_rms[i] = (0.75 + (i % 17).to_f64 * 0.03).to_f32
+    i += 1
+  end
+  model.rmsnorm(x_rms.ptr, w_rms.ptr, ref_rms.ptr, n_rms, eps)
+
+  p_rms_opt = dev.get_or_create_pipeline("hlt_graph_rmsnorm_256", gg.kernel_graph_rmsnorm_f32_builder(256))
+  test.assert(p_rms_opt != nil, "create graph rmsnorm pipeline")
+  bx = dev.create_buffer_f32(x_rms, true)
+  bw = dev.create_buffer_f32(w_rms, true)
+  bo = dev.create_storage_buffer((n_rms * 4).to_u64, true)
+  test.assert(bx != nil and bw != nil and bo != nil, "alloc rmsnorm buffers")
+  if p_rms_opt != nil and bx != nil and bw != nil and bo != nil
+    pk = PushPacker.new()
+    _ = pk.push_u32(n_rms.to_u32).push_f32(eps)
+    bufs: Array[GpuBuffer] = [bx, bw, bo]
+    test.assert(dev.dispatch(p_rms_opt, bufs.as_slice, pk.as_slice(), 1), "dispatch graph rmsnorm")
+    got = bo.download_f32(n_rms)
+    i = 0
+    while i < n_rms
+      test.assert(approx(got[i].to_f64, ref_rms[i].to_f64, 0.001), "graph rmsnorm parity")
+      i += 1
+    end
+  end
+  if bx != nil
+    bx.destroy()
+  end
+  if bw != nil
+    bw.destroy()
+  end
+  if bo != nil
+    bo.destroy()
+  end
+
+  # 2. RoPE + KV cache write (paired and NeoX)
+  n_heads: Usize = 4
+  n_kv: Usize = 2
+  hd: Usize = 32
+  q_dim = n_heads * hd
+  kv_dim = n_kv * hd
+  max_seq: Usize = 4
+  pos: Usize = 2
+  theta: F32 = 10000.0.to_f32
+
+  p_rope_opt = dev.get_or_create_pipeline("hlt_graph_rope_kv_64", gg.kernel_graph_rope_kv_write_f32_builder(64))
+  test.assert(p_rope_opt != nil, "create graph rope_kv pipeline")
+
+  neox_mode: U32 = 0
+  while neox_mode < 2
+    q_ref = Heap.alloc_slice[F32](q_dim)
+    k_ref = Heap.alloc_slice[F32](kv_dim)
+    v_src = Heap.alloc_slice[F32](kv_dim)
+    i = 0
+    while i < q_dim
+      q_ref[i] = ((i.to_f64 * 0.11) - 7.0).to_f32
+      i += 1
+    end
+    i = 0
+    while i < kv_dim
+      k_ref[i] = ((i.to_f64 * 0.09) - 3.0).to_f32
+      v_src[i] = ((i.to_f64 * 0.05) + 1.0).to_f32
+      i += 1
+    end
+
+    bq = dev.create_buffer_f32(q_ref, true)
+    bk = dev.create_buffer_f32(k_ref, true)
+    bv = dev.create_buffer_f32(v_src, true)
+    bkc = dev.create_storage_buffer((max_seq * kv_dim * 4).to_u64, true)
+    bvc = dev.create_storage_buffer((max_seq * kv_dim * 4).to_u64, true)
+    if neox_mode == 0
+      model.apply_rope(q_ref.ptr, k_ref.ptr, n_heads, n_kv, hd, pos, theta.to_f64)
+    else
+      model.apply_rope_neox(q_ref.ptr, k_ref.ptr, n_heads, n_kv, hd, pos, theta.to_f64)
+    end
+    if p_rope_opt != nil and bq != nil and bk != nil and bv != nil and bkc != nil and bvc != nil
+      pk = PushPacker.new()
+      _ = pk.push_u32(n_heads.to_u32).push_u32(n_kv.to_u32).push_u32(hd.to_u32).push_u32(pos.to_u32).push_f32(theta).push_u32(neox_mode)
+      bufs: Array[GpuBuffer] = [bq, bk, bv, bkc, bvc]
+      gx = div_ceil_u32(((n_heads + n_kv) * (hd >> 1)).to_u32, 64)
+      test.assert(dev.dispatch(p_rope_opt, bufs.as_slice, pk.as_slice(), gx), "dispatch rope_kv")
+      got_q = bq.download_f32(q_dim)
+      got_k = bk.download_f32(kv_dim)
+      got_kc = bkc.download_f32(max_seq * kv_dim)
+      got_vc = bvc.download_f32(max_seq * kv_dim)
+      i = 0
+      while i < q_dim
+        test.assert(approx(got_q[i].to_f64, q_ref[i].to_f64, 0.001), "rope q parity")
+        i += 1
+      end
+      i = 0
+      while i < kv_dim
+        test.assert(approx(got_k[i].to_f64, k_ref[i].to_f64, 0.001), "rope k parity")
+        test.assert(approx(got_kc[pos * kv_dim + i].to_f64, k_ref[i].to_f64, 0.001), "kv k_cache write parity")
+        test.assert(approx(got_vc[pos * kv_dim + i].to_f64, v_src[i].to_f64, 0.0001), "kv v_cache write parity")
+        i += 1
+      end
+    end
+    if bq != nil
+      bq.destroy()
+    end
+    if bk != nil
+      bk.destroy()
+    end
+    if bv != nil
+      bv.destroy()
+    end
+    if bkc != nil
+      bkc.destroy()
+    end
+    if bvc != nil
+      bvc.destroy()
+    end
+    Heap.free_slice(q_ref)
+    Heap.free_slice(k_ref)
+    Heap.free_slice(v_src)
+    neox_mode += 1
+  end
+
+  # 3. GQA attention decode (full context + sliding window)
+  seq_len: Usize = 5
+  q_at = Heap.alloc_slice[F32](q_dim)
+  kc_at = Heap.alloc_slice[F32](seq_len * kv_dim)
+  vc_at = Heap.alloc_slice[F32](seq_len * kv_dim)
+  out_ref = Heap.alloc_slice[F32](q_dim)
+  scores = Heap.alloc_slice[F32](seq_len)
+  defer Heap.free_slice(q_at)
+  defer Heap.free_slice(kc_at)
+  defer Heap.free_slice(vc_at)
+  defer Heap.free_slice(out_ref)
+  defer Heap.free_slice(scores)
+  i = 0
+  while i < q_dim
+    q_at[i] = (math.sin(i.to_f64 * 0.37) * 1.3).to_f32
+    i += 1
+  end
+  i = 0
+  while i < seq_len * kv_dim
+    kc_at[i] = (math.cos(i.to_f64 * 0.23) * 1.1).to_f32
+    vc_at[i] = (math.sin(i.to_f64 * 0.19) * 2.0).to_f32
+    i += 1
+  end
+  p_attn_opt = dev.get_or_create_pipeline("hlt_graph_gqa_attn_64", gg.kernel_graph_gqa_attn_decode_f32_builder(64))
+  bq_a = dev.create_buffer_f32(q_at, true)
+  bk_a = dev.create_buffer_f32(kc_at, true)
+  bv_a = dev.create_buffer_f32(vc_at, true)
+  bo_a = dev.create_storage_buffer((q_dim * 4).to_u64, true)
+  if p_attn_opt != nil and bq_a != nil and bk_a != nil and bv_a != nil and bo_a != nil
+    wins: Array[Usize] = [0, 3]
+    wi: Usize = 0
+    while wi < wins.len
+      win = wins[wi]
+      model.gqa_attention_decode_window(q_at.ptr, kc_at.ptr, vc_at.ptr, out_ref.ptr, n_heads, n_kv, hd, seq_len, win, 0.0.to_f32, scores.ptr)
+      pk = PushPacker.new()
+      _ = pk.push_u32(n_heads.to_u32).push_u32(n_kv.to_u32).push_u32(hd.to_u32).push_u32(seq_len.to_u32).push_u32(win.to_u32).push_f32(0.0.to_f32)
+      bufs: Array[GpuBuffer] = [bq_a, bk_a, bv_a, bo_a]
+      test.assert(dev.dispatch(p_attn_opt, bufs.as_slice, pk.as_slice(), n_heads.to_u32), "dispatch gqa attn")
+      got = bo_a.download_f32(q_dim)
+      i = 0
+      while i < q_dim
+        test.assert(approx(got[i].to_f64, out_ref[i].to_f64, 0.001), "gqa attn parity")
+        i += 1
+      end
+      wi += 1
+    end
+  end
+  if bq_a != nil
+    bq_a.destroy()
+  end
+  if bk_a != nil
+    bk_a.destroy()
+  end
+  if bv_a != nil
+    bv_a.destroy()
+  end
+  if bo_a != nil
+    bo_a.destroy()
+  end
+
+  # 4. In-place vec_add & swiglu
+  n_el: Usize = 300
+  va = Heap.alloc_slice[F32](n_el)
+  vb = Heap.alloc_slice[F32](n_el)
+  vg = Heap.alloc_slice[F32](n_el)
+  vu = Heap.alloc_slice[F32](n_el)
+  defer Heap.free_slice(va)
+  defer Heap.free_slice(vb)
+  defer Heap.free_slice(vg)
+  defer Heap.free_slice(vu)
+  i = 0
+  while i < n_el
+    va[i] = (i.to_f64 * 0.1).to_f32
+    vb[i] = (-5.0 + i.to_f64 * 0.07).to_f32
+    vg[i] = (-4.0 + i.to_f64 * 0.03).to_f32
+    vu[i] = (2.0 - i.to_f64 * 0.01).to_f32
+    i += 1
+  end
+  p_add_opt = dev.get_or_create_pipeline("hlt_graph_vec_add_in_256", gg.kernel_graph_vec_add_inplace_f32_builder(256))
+  p_sw_opt = dev.get_or_create_pipeline("hlt_graph_swiglu_in_256", gg.kernel_graph_swiglu_inplace_f32_builder(256))
+  ba = dev.create_buffer_f32(va, true)
+  bb = dev.create_buffer_f32(vb, true)
+  bg = dev.create_buffer_f32(vg, true)
+  bu = dev.create_buffer_f32(vu, true)
+  model.vec_add_inplace(va.ptr, vb.ptr, n_el)
+  model.swiglu_inplace(vg.ptr, vu.ptr, n_el)
+  if p_add_opt != nil and p_sw_opt != nil and ba != nil and bb != nil and bg != nil and bu != nil
+    pk = PushPacker.new()
+    _ = pk.push_u32(n_el.to_u32)
+    gx = div_ceil_u32(n_el.to_u32, 256)
+    bufs_a: Array[GpuBuffer] = [ba, bb]
+    bufs_s: Array[GpuBuffer] = [bg, bu]
+    test.assert(dev.dispatch(p_add_opt, bufs_a.as_slice, pk.as_slice(), gx), "dispatch vec_add_inplace")
+    test.assert(dev.dispatch(p_sw_opt, bufs_s.as_slice, pk.as_slice(), gx), "dispatch swiglu_inplace")
+    got_a = ba.download_f32(n_el)
+    got_s = bg.download_f32(n_el)
+    i = 0
+    while i < n_el
+      test.assert(approx(got_a[i].to_f64, va[i].to_f64, 0.0001), "vec_add_inplace parity")
+      test.assert(approx(got_s[i].to_f64, vg[i].to_f64, 0.0005), "swiglu_inplace parity")
+      i += 1
+    end
+  end
+  if ba != nil
+    ba.destroy()
+  end
+  if bb != nil
+    bb.destroy()
+  end
+  if bg != nil
+    bg.destroy()
+  end
+  if bu != nil
+    bu.destroy()
+  end
+
+  # 5. Argmax (including tie-breaking toward smaller index and all-negative values)
+  p_am_opt = dev.get_or_create_pipeline("hlt_graph_argmax_256", gg.kernel_graph_argmax_f32_builder(256))
+  n_am: Usize = 1024
+  lg = Heap.alloc_slice[F32](n_am)
+  defer Heap.free_slice(lg)
+  i = 0
+  while i < n_am
+    lg[i] = (-100.0 - i.to_f64 * 0.01).to_f32
+    i += 1
+  end
+  lg[137] = -3.5.to_f32
+  lg[700] = -3.5.to_f32
+  bl = dev.create_buffer_f32(lg, true)
+  bo_am = dev.create_storage_buffer(4, true)
+  if p_am_opt != nil and bl != nil and bo_am != nil
+    pk = PushPacker.new()
+    _ = pk.push_u32(n_am.to_u32)
+    bufs_am: Array[GpuBuffer] = [bl, bo_am]
+    test.assert(dev.dispatch(p_am_opt, bufs_am.as_slice, pk.as_slice(), 1), "dispatch argmax")
+    res_am = bo_am.download_u32(1)
+    test.assert(res_am.len == 1 and res_am[0] == 137, "argmax tie-break smaller index")
+  end
+  if bl != nil
+    bl.destroy()
+  end
+  if bo_am != nil
+    bo_am.destroy()
+  end
+end
+
+def run_parity_for_cfg_and_mode(
+  tgpu: gpu_mod.TensorGpu,
+  qpool: quant.QuantPool,
+  cfg: model.TransformerConfig,
+  mode: I32,
+  expected_submits: U32,
+  min_cos: F64
+) -> Void
+  built = build_synthetic_model(cfg, mode, qpool, 0x123456789ABCDEF0.to_u64 + mode.to_u64)
+  layers = built.layers
+  out_norm = built.out_norm
+  lm_head = built.lm_head
+  defer free_synthetic_model(layers, out_norm, lm_head)
+
+  graph_opt = gg.open_gpu_graph(cfg, layers, out_norm, lm_head, mode, tgpu)
+  test.assert(graph_opt != nil, "open_gpu_graph #{mode_label(mode)}")
+  if graph_opt == nil
+    return
+  end
+  graph = graph_opt
+  defer graph.destroy()
+
+  dim = cfg.dim
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+  xb_dim = dim
+  if q_dim > xb_dim
+    xb_dim = q_dim
+  end
+  k_cache = Heap.alloc_slice[F32](cfg.n_layers * cfg.max_seq * kv_dim)
+  v_cache = Heap.alloc_slice[F32](cfg.n_layers * cfg.max_seq * kv_dim)
+  x_cpu = Heap.alloc_slice[F32](dim)
+  x_in = Heap.alloc_slice[F32](dim)
+  xb = Heap.alloc_slice[F32](xb_dim)
+  xb2 = Heap.alloc_slice[F32](dim)
+  hb = Heap.alloc_slice[F32](cfg.hidden_dim)
+  hb2 = Heap.alloc_slice[F32](cfg.hidden_dim)
+  q_buf = Heap.alloc_slice[F32](q_dim)
+  scores = Heap.alloc_slice[F32](cfg.max_seq)
+  cpu_logits = Heap.alloc_slice[F32](cfg.vocab_size)
+  gpu_logits = Heap.alloc_slice[F32](cfg.vocab_size)
+  gpu_hidden = Heap.alloc_slice[F32](dim)
+  defer Heap.free_slice(k_cache)
+  defer Heap.free_slice(v_cache)
+  defer Heap.free_slice(x_cpu)
+  defer Heap.free_slice(x_in)
+  defer Heap.free_slice(xb)
+  defer Heap.free_slice(xb2)
+  defer Heap.free_slice(hb)
+  defer Heap.free_slice(hb2)
+  defer Heap.free_slice(q_buf)
+  defer Heap.free_slice(scores)
+  defer Heap.free_slice(cpu_logits)
+  defer Heap.free_slice(gpu_logits)
+  defer Heap.free_slice(gpu_hidden)
+
+  rng: U64 = 0xCAFEBABE11223344.to_u64
+  steps: Usize = 4
+  pos: Usize = 0
+  while pos < steps
+    model.fill_scaled_norm_weights(x_in, &rng, 0.02.to_f32)
+    model.copy_f32(x_cpu.ptr, x_in.ptr, dim)
+    model.forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x_cpu.ptr, pos, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, cpu_logits, nil)
+
+    ok_l = graph.forward_token_logits(x_in.ptr, pos, gpu_logits.ptr)
+    test.assert(ok_l, "forward_token_logits #{mode_label(mode)} pos=#{pos}")
+    test.assert(graph.submit_count_last_token == expected_submits, "submit count #{mode_label(mode)} layers=#{cfg.n_layers} got=#{graph.submit_count_last_token} exp=#{expected_submits}")
+    test.assert(graph.download_hidden(gpu_hidden.ptr), "download_hidden #{mode_label(mode)}")
+
+    hm = quant.compare_f32_tensors(x_cpu.ptr, gpu_hidden.ptr, dim)
+    lm = quant.compare_f32_tensors(cpu_logits.ptr, gpu_logits.ptr, cfg.vocab_size)
+    cpu_top1 = model.argmax_f32(cpu_logits.ptr, cfg.vocab_size)
+    gpu_top1 = model.argmax_f32(gpu_logits.ptr, cfg.vocab_size)
+    if pos == steps - 1
+      puts("  [parity] #{mode_label(mode)} L=#{cfg.n_layers} neox=#{cfg.rope_neox} submits=#{graph.submit_count_last_token} h_cos=#{hm.cosine_sim} logits_cos=#{lm.cosine_sim} top1=#{cpu_top1}/#{gpu_top1}")
+    end
+    test.assert(hm.cosine_sim >= min_cos, "h_cos #{mode_label(mode)} pos=#{pos}: #{hm.cosine_sim}")
+    test.assert(lm.cosine_sim >= min_cos, "logits_cos #{mode_label(mode)} pos=#{pos}: #{lm.cosine_sim}")
+    test.assert(gpu_top1 == cpu_top1, "top1 logits match #{mode_label(mode)} pos=#{pos}: #{gpu_top1} vs #{cpu_top1}")
+
+    am_opt = graph.forward_token_argmax(x_in.ptr, pos)
+    test.assert(am_opt != nil, "forward_token_argmax #{mode_label(mode)} pos=#{pos}")
+    test.assert(graph.submit_count_last_token == expected_submits, "argmax submit count #{mode_label(mode)}")
+    if am_opt != nil
+      test.assert(am_opt == cpu_top1, "argmax top1 match #{mode_label(mode)} pos=#{pos}: #{am_opt} vs #{cpu_top1}")
+    end
+    pos += 1
+  end
+end
+
+def test_gpu_graph_single_submit_parity_all_modes() -> Void
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+  qpool = quant.QuantPool.new(8)
+  defer qpool.shutdown()
+
+  cfg = model.TransformerConfig.new(256, 512, 4, 4, 2, 16, 256, 10000.0, 0.00001, false)
+  run_parity_for_cfg_and_mode(tgpu, qpool, cfg, quant.gemv_mode_f32, 1, 0.9999)
+  run_parity_for_cfg_and_mode(tgpu, qpool, cfg, quant.gemv_mode_hlt1, 1, 0.9999)
+  run_parity_for_cfg_and_mode(tgpu, qpool, cfg, quant.gemv_mode_q8k_rep, 1, 0.9995)
+  run_parity_for_cfg_and_mode(tgpu, qpool, cfg, quant.gemv_mode_q4k_rep, 1, 0.9995)
+
+  # Verify NeoX split-half RoPE inside GpuGraph
+  cfg_neox = model.TransformerConfig.new(256, 512, 4, 4, 2, 16, 256, 500000.0, 0.00001, true)
+  run_parity_for_cfg_and_mode(tgpu, qpool, cfg_neox, quant.gemv_mode_f32, 1, 0.9999)
+
+  # Verify auto-flush on > 9 layers (10 * 7 + 1 = 71 > 64 GEMV descriptor sets)
+  cfg_deep = model.TransformerConfig.new(256, 256, 10, 4, 2, 16, 256, 10000.0, 0.00001, false)
+  run_parity_for_cfg_and_mode(tgpu, qpool, cfg_deep, quant.gemv_mode_f32, 2, 0.9999)
+end
+
+def test_gpu_graph_bench_4x4096_14336() -> Void
+  flag = env.get("HL_GPU_GRAPH_BENCH")
+  if flag == nil or flag != "1"
+    return
+  end
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if tgpu_opt == nil
+    return
+  end
+  tgpu = tgpu_opt
+  defer tgpu.destroy()
+  qpool = quant.QuantPool.new(16)
+  defer qpool.shutdown()
+
+  cfg = model.TransformerConfig.new(4096, 14336, 4, 32, 4, 16, 4096, 10000.0, 0.00001, false)
+  prefill_toks: Usize = 4
+  bench_toks: Usize = 8
+  puts("GpuGraph vs 29-submit baseline on 4x 4096x14336 (872.45M params), backend=#{tgpu.backend_label()}:")
+
+  modes: Array[I32] = [quant.gemv_mode_f32, quant.gemv_mode_hlt1, quant.gemv_mode_q8k_rep, quant.gemv_mode_q4k_rep]
+  mi: Usize = 0
+  while mi < modes.len
+    mode = modes[mi]
+    built = build_synthetic_model(cfg, mode, qpool, 0x517CC1B727220A95.to_u64)
+    layers = built.layers
+    out_norm = built.out_norm
+    lm_head = built.lm_head
+
+    h_base = Heap.alloc_slice[F32](cfg.dim)
+    l_base = Heap.alloc_slice[F32](cfg.vocab_size)
+    l_graph = Heap.alloc_slice[F32](cfg.vocab_size)
+    x_in = Heap.alloc_slice[F32](cfg.dim)
+
+    # 1. Baseline 29-submit per-projection path
+    eval_seed: U64 = 0xDEADBEEFCAFEBABE.to_u64
+    rep = model.eval_one_model_mode(cfg, layers, out_norm, lm_head, mode, qpool, prefill_toks, bench_toks, eval_seed, h_base, l_base, nil, nil, 0, tgpu)
+
+    # 2. Single-submit GpuGraph path
+    graph_opt = gg.open_gpu_graph(cfg, layers, out_norm, lm_head, mode, tgpu)
+    test.assert(graph_opt != nil, "open 4x4096x14336 graph for #{mode_label(mode)}")
+    if graph_opt != nil
+      graph = graph_opt
+      rng_g = eval_seed
+      p: Usize = 0
+      while p < prefill_toks
+        model.fill_scaled_norm_weights(x_in, &rng_g, 0.02.to_f32)
+        _ = graph.forward_token_logits(x_in.ptr, p, l_graph.ptr)
+        p += 1
+      end
+      b0 = time.monotonic_ns()
+      s: Usize = 0
+      while s < bench_toks
+        model.fill_scaled_norm_weights(x_in, &rng_g, 0.02.to_f32)
+        _ = graph.forward_token_logits(x_in.ptr, prefill_toks + s, l_graph.ptr)
+        s += 1
+      end
+      logits_ms = ((time.monotonic_ns() - b0).to_f64 / 1000000.0) / bench_toks.to_f64
+      logits_tps = 1000.0 / logits_ms
+      logits_submits = graph.submit_count_last_token
+      lm = quant.compare_f32_tensors(l_base.ptr, l_graph.ptr, cfg.vocab_size)
+      top_base = model.argmax_f32(l_base.ptr, cfg.vocab_size)
+      top_graph = model.argmax_f32(l_graph.ptr, cfg.vocab_size)
+
+      # Argmax-only timing (4-byte readback, 1 submit)
+      rng_a = eval_seed
+      p = 0
+      while p < prefill_toks
+        model.fill_scaled_norm_weights(x_in, &rng_a, 0.02.to_f32)
+        _ = graph.forward_token_argmax(x_in.ptr, p)
+        p += 1
+      end
+      a0 = time.monotonic_ns()
+      last_am: Usize = 0
+      s = 0
+      while s < bench_toks
+        model.fill_scaled_norm_weights(x_in, &rng_a, 0.02.to_f32)
+        am = graph.forward_token_argmax(x_in.ptr, prefill_toks + s)
+        if am != nil
+          last_am = am
+        end
+        s += 1
+      end
+      am_ms = ((time.monotonic_ns() - a0).to_f64 / 1000000.0) / bench_toks.to_f64
+      am_tps = 1000.0 / am_ms
+      am_submits = graph.submit_count_last_token
+
+      test.assert(logits_submits == 1 and am_submits == 1, "single submit on 4x4096x14336")
+      test.assert(lm.cosine_sim >= 0.9999, "4x4096x14336 graph vs 29-submit baseline cos >= 0.9999")
+      test.assert(top_base == top_graph and top_base == last_am, "4x4096x14336 top1 match")
+      puts("  #{mode_label(mode)}: baseline=#{rep.decode_ms_per_tok} ms/tok (#{rep.tok_per_sec} tok/s) | graph_logits=#{logits_ms} ms/tok (#{logits_tps} tok/s, submits=#{logits_submits}) | graph_argmax=#{am_ms} ms/tok (#{am_tps} tok/s, submits=#{am_submits}) | cos=#{lm.cosine_sim} top1=#{top_base}/#{top_graph}/#{last_am}")
+      graph.destroy()
+    end
+
+    Heap.free_slice(h_base)
+    Heap.free_slice(l_base)
+    Heap.free_slice(l_graph)
+    Heap.free_slice(x_in)
+    free_synthetic_model(layers, out_norm, lm_head)
+    mi += 1
+  end
+end

@@ -1,0 +1,788 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Structural SPIR-V verification, parity tests across all HLG1 super-block modes,
+# and Cold-VRAM (>256 MiB across 4 distinct 14336x4096 matrices) benchmark comparing
+# kernel_gemv_hlt1_f32 vs kernel_gemv_hlg2_f32 variants.
+
+import "std/test" as t
+import "std/time" as time
+import "kernel"
+import "vk_compute"
+import "device"
+import "kernels"
+import "kernels_hlg2"
+
+const hlg1_magic_t: U32 = 0x31474C48
+const hlg1_sb_zero_t: U32 = 0
+const hlg1_sb_pal2_t: U32 = 1
+const hlg1_sb_pal3_t: U32 = 2
+const hlg1_sb_raw_t: U32 = 3
+
+def abs_f32_t(x: F32) -> F32
+  if x < 0.0.to_f32
+    return 0.0.to_f32 - x
+  end
+  x
+end
+
+def hlg1_sm_exp_f32(sm: U32, exp: U32) -> F32
+  bits = ((sm & 0x80.to_u32) << 24) | ((exp & 0xFF.to_u32) << 23) | ((sm & 0x7F.to_u32) << 16)
+  bitcast[F32](bits)
+end
+
+def xorshift32(state: Ptr[U32]) -> U32
+  x = state.*
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  state.* = x
+  x
+end
+
+# Build an HLG1 stream matching hltensor/src/quant.hln's exact wire format.
+# When out_ref_y is non-nil, accumulates the F64 CPU reference output y = W * x.
+def make_test_hlg1_words(
+  rows: Usize,
+  cols: Usize,
+  seed: U32,
+  all_modes: Bool,
+  out_ref_y: Ptr[F32]?,
+  x_vec: Slice[F32]
+) -> Slice[U32]
+  n_sb = (rows * cols) >> 8
+  sb_per_row = cols >> 8
+  lut: StaticArray[U32, 8] = [126, 125, 127, 124, 123, 122, 128, 0]
+  lut_w0 = lut[0] | (lut[1] << 8) | (lut[2] << 16) | (lut[3] << 24)
+  lut_w1 = lut[4] | (lut[5] << 8) | (lut[6] << 16) | (lut[7] << 24)
+
+  sb_modes = Heap.alloc_slice[U8](n_sb)
+  sb_words = Heap.alloc_slice[U32](n_sb)
+  defer Heap.free_slice(sb_modes)
+  defer Heap.free_slice(sb_words)
+
+  rng = seed
+  total_payload_words: Usize = 0
+  sb: Usize = 0
+  while sb < n_sb
+    m: U32 = hlg1_sb_pal3_t
+    if all_modes
+      m = (sb % 4).to_u32
+    else
+      r = xorshift32(&rng) & 15
+      if r < 7
+        m = hlg1_sb_pal2_t
+      else
+        m = hlg1_sb_pal3_t
+      end
+    end
+    sb_modes[sb] = m.to_u8
+    if m == hlg1_sb_zero_t
+      sb_words[sb] = 0
+    elsif m == hlg1_sb_raw_t
+      sb_words[sb] = 128
+    elsif m == hlg1_sb_pal2_t
+      n_esc: U32 = 20
+      if all_modes
+        n_esc = 37
+      end
+      sb_words[sb] = 82 + ((n_esc + 3) >> 2)
+    else
+      n_esc: U32 = 12
+      if all_modes
+        n_esc = 29
+      end
+      sb_words[sb] = 90 + ((n_esc + 3) >> 2)
+    end
+    total_payload_words += sb_words[sb].to_usize
+    sb += 1
+  end
+
+  payload_base: Usize = 8 + n_sb
+  total_words = payload_base + total_payload_words
+  words = Heap.alloc_slice[U32](total_words)
+  i: Usize = 0
+  while i < total_words
+    words[i] = 0
+    i += 1
+  end
+
+  words[0] = hlg1_magic_t
+  words[1] = n_sb.to_u32
+  words[2] = payload_base.to_u32
+  words[3] = total_words.to_u32
+  words[4] = lut_w0
+  words[5] = lut_w1
+
+  cur_word = payload_base
+  rng2 = seed ^ 0x9E3779B9.to_u32
+  r_idx: Usize = 0
+  while r_idx < rows
+    row_acc: F64 = 0.0
+    b_idx: Usize = 0
+    while b_idx < sb_per_row
+      sb = r_idx * sb_per_row + b_idx
+      m = sb_modes[sb].to_u32
+      words[8 + sb] = (m << 30) | (cur_word.to_u32 & 0x3FFFFFFF.to_u32)
+
+      if m == hlg1_sb_raw_t
+        wi: Usize = 0
+        while wi < 128
+          rv = xorshift32(&rng2)
+          sm0 = ((rv & 1) << 7) | ((rv >> 1) & 0x7F)
+          ex0: U32 = 120 + ((rv >> 8) & 7)
+          bf0 = ((sm0 & 0x80) << 8) | (ex0 << 7) | (sm0 & 0x7F)
+          sm1 = (((rv >> 11) & 1) << 7) | ((rv >> 12) & 0x7F)
+          ex1: U32 = 121 + ((rv >> 19) & 7)
+          bf1 = ((sm1 & 0x80) << 8) | (ex1 << 7) | (sm1 & 0x7F)
+          words[cur_word + wi] = bf0 | (bf1 << 16)
+          if out_ref_y != nil
+            j0 = b_idx * 256 + wi * 2
+            row_acc += hlg1_sm_exp_f32(sm0, ex0).to_f64 * x_vec[j0].to_f64
+            row_acc += hlg1_sm_exp_f32(sm1, ex1).to_f64 * x_vec[j0 + 1].to_f64
+          end
+          wi += 1
+        end
+      elsif m == hlg1_sb_pal2_t
+        n_esc_target: Usize = 20
+        if all_modes
+          n_esc_target = 37
+        end
+        n_esc: Usize = 0
+        g: Usize = 0
+        while g < 8
+          cw_idx = cur_word + 80 + (g >> 2)
+          cw_sh = ((g & 3) * 8).to_u32
+          words[cw_idx] = words[cw_idx] | (n_esc.to_u32 << cw_sh)
+          p0: U32 = 0
+          p1: U32 = 0
+          l: Usize = 0
+          while l < 32
+            j = g * 32 + l
+            rv = xorshift32(&rng2)
+            sm = rv & 0xFF
+            sw_idx = cur_word + (j >> 2)
+            sw_sh = ((j & 3) * 8).to_u32
+            words[sw_idx] = words[sw_idx] | (sm << sw_sh)
+
+            code: U32 = rv % 3
+            if n_esc < n_esc_target and ((all_modes and (l == 2 or l == 3 or l == 4 or l == 5 or l == 31)) or (!all_modes and (j % 12) == 5))
+              code = 3
+            end
+            if (code & 1) != 0
+              p0 = p0 | (1.to_u32 << l.to_u32)
+            end
+            if (code & 2) != 0
+              p1 = p1 | (1.to_u32 << l.to_u32)
+            end
+            ex: U32 = 0
+            if code == 3
+              ex = 116 + ((rv >> 16) & 7)
+              ew_idx = cur_word + 82 + (n_esc >> 2)
+              ew_sh = ((n_esc & 3) * 8).to_u32
+              words[ew_idx] = words[ew_idx] | (ex << ew_sh)
+              n_esc += 1
+            else
+              ex = lut[code.to_usize]
+            end
+            if out_ref_y != nil
+              row_acc += hlg1_sm_exp_f32(sm, ex).to_f64 * x_vec[b_idx * 256 + j].to_f64
+            end
+            l += 1
+          end
+          words[cur_word + 64 + g * 2] = p0
+          words[cur_word + 64 + g * 2 + 1] = p1
+          g += 1
+        end
+      elsif m == hlg1_sb_pal3_t
+        n_esc_target: Usize = 12
+        if all_modes
+          n_esc_target = 29
+        end
+        n_esc: Usize = 0
+        g: Usize = 0
+        while g < 8
+          cw_idx = cur_word + 88 + (g >> 2)
+          cw_sh = ((g & 3) * 8).to_u32
+          words[cw_idx] = words[cw_idx] | (n_esc.to_u32 << cw_sh)
+          p0: U32 = 0
+          p1: U32 = 0
+          p2: U32 = 0
+          l: Usize = 0
+          while l < 32
+            j = g * 32 + l
+            rv = xorshift32(&rng2)
+            sm = rv & 0xFF
+            sw_idx = cur_word + (j >> 2)
+            sw_sh = ((j & 3) * 8).to_u32
+            words[sw_idx] = words[sw_idx] | (sm << sw_sh)
+
+            code: U32 = rv % 7
+            if n_esc < n_esc_target and ((all_modes and (l == 1 or l == 2 or l == 3 or l == 30 or l == 31)) or (!all_modes and (j % 20) == 7))
+              code = 7
+            end
+            if (code & 1) != 0
+              p0 = p0 | (1.to_u32 << l.to_u32)
+            end
+            if (code & 2) != 0
+              p1 = p1 | (1.to_u32 << l.to_u32)
+            end
+            if (code & 4) != 0
+              p2 = p2 | (1.to_u32 << l.to_u32)
+            end
+            ex: U32 = 0
+            if code == 7
+              ex = 115 + ((rv >> 16) & 7)
+              ew_idx = cur_word + 90 + (n_esc >> 2)
+              ew_sh = ((n_esc & 3) * 8).to_u32
+              words[ew_idx] = words[ew_idx] | (ex << ew_sh)
+              n_esc += 1
+            else
+              ex = lut[code.to_usize]
+            end
+            if out_ref_y != nil
+              row_acc += hlg1_sm_exp_f32(sm, ex).to_f64 * x_vec[b_idx * 256 + j].to_f64
+            end
+            l += 1
+          end
+          words[cur_word + 64 + g * 3] = p0
+          words[cur_word + 64 + g * 3 + 1] = p1
+          words[cur_word + 64 + g * 3 + 2] = p2
+          g += 1
+        end
+      end
+
+      cur_word += sb_words[sb].to_usize
+      b_idx += 1
+    end
+    if out_ref_y != nil
+      out_ref_y[r_idx] = row_acc.to_f32
+    end
+    r_idx += 1
+  end
+
+  words
+end
+
+# Fast deterministic HLG1 matrix generator for 14336x4096 Cold-VRAM benchmark buffers.
+# Alternates pal2 (87 words, 20 escapes) and pal3 (93 words, 12 escapes) -> ~79.6 MiB/matrix.
+def make_bench_hlg1_words(rows: Usize, cols: Usize, seed: U32) -> Slice[U32]
+  n_sb = (rows * cols) >> 8
+  lut_w0: U32 = 126 | (125 << 8) | (127 << 16) | (124 << 24)
+  lut_w1: U32 = 123 | (122 << 8) | (128 << 16)
+  payload_base: Usize = 8 + n_sb
+  n_pal2 = (n_sb + 1) >> 1
+  n_pal3 = n_sb - n_pal2
+  total_words = payload_base + n_pal2 * 87 + n_pal3 * 93
+  words = Heap.alloc_slice[U32](total_words)
+
+  words[0] = hlg1_magic_t
+  words[1] = n_sb.to_u32
+  words[2] = payload_base.to_u32
+  words[3] = total_words.to_u32
+  words[4] = lut_w0
+  words[5] = lut_w1
+  words[6] = 0
+  words[7] = 0
+
+  rng = seed
+  cur_word = payload_base
+  sb: Usize = 0
+  while sb < n_sb
+    is_p2 = (sb & 1) == 0
+    if is_p2
+      words[8 + sb] = (hlg1_sb_pal2_t << 30) | (cur_word.to_u32 & 0x3FFFFFFF.to_u32)
+      wi: Usize = 0
+      while wi < 64
+        words[cur_word + wi] = xorshift32(&rng)
+        wi += 1
+      end
+      n_esc: U32 = 0
+      g: Usize = 0
+      while g < 8
+        p0 = (0x55555555.to_u32 ^ (sb.to_u32 * 0x10101.to_u32)) | (0x00000101.to_u32)
+        p1 = 0x33333333.to_u32 ^ (g.to_u32 * 0x01010101.to_u32)
+        if g < 4
+          em: U32 = 0x00010101.to_u32
+          p0 = (p0 & (~em)) | em
+          p1 = (p1 & (~em)) | em
+          p1 = p1 & ((~p0) | em)
+          words[cur_word + 64 + g * 2] = p0
+          words[cur_word + 64 + g * 2 + 1] = p1
+          cw_idx = cur_word + 80 + (g >> 2)
+          cw_sh = ((g & 3) * 8).to_u32
+          if (g & 3) == 0
+            words[cw_idx] = 0
+          end
+          words[cw_idx] = words[cw_idx] | (n_esc << cw_sh)
+          n_esc += 3
+        else
+          em: U32 = 0x00100010.to_u32
+          p0 = (p0 & (~em)) | em
+          p1 = (p1 & (~em)) | em
+          p1 = p1 & ((~p0) | em)
+          words[cur_word + 64 + g * 2] = p0
+          words[cur_word + 64 + g * 2 + 1] = p1
+          cw_idx = cur_word + 80 + (g >> 2)
+          cw_sh = ((g & 3) * 8).to_u32
+          if (g & 3) == 0
+            words[cw_idx] = 0
+          end
+          words[cw_idx] = words[cw_idx] | (n_esc << cw_sh)
+          n_esc += 2
+        end
+        g += 1
+      end
+      ei: Usize = 0
+      while ei < 5
+        words[cur_word + 82 + ei] = 0x76777879.to_u32
+        ei += 1
+      end
+      cur_word += 87
+    else
+      words[8 + sb] = (hlg1_sb_pal3_t << 30) | (cur_word.to_u32 & 0x3FFFFFFF.to_u32)
+      wi: Usize = 0
+      while wi < 64
+        words[cur_word + wi] = xorshift32(&rng)
+        wi += 1
+      end
+      n_esc: U32 = 0
+      g: Usize = 0
+      while g < 8
+        p0 = 0x55555555.to_u32 ^ (g.to_u32 * 0x04040404.to_u32)
+        p1 = 0x33333333.to_u32 ^ (sb.to_u32 * 0x00010001.to_u32)
+        p2 = 0x0F0F0F0F.to_u32
+        if g < 4
+          em: U32 = 0x00000202.to_u32
+          p0 = (p0 & (~em)) | em
+          p1 = (p1 & (~em)) | em
+          p2 = (p2 & (~(p0 & p1))) | em
+          words[cur_word + 64 + g * 3] = p0
+          words[cur_word + 64 + g * 3 + 1] = p1
+          words[cur_word + 64 + g * 3 + 2] = p2
+          cw_idx = cur_word + 88 + (g >> 2)
+          cw_sh = ((g & 3) * 8).to_u32
+          if (g & 3) == 0
+            words[cw_idx] = 0
+          end
+          words[cw_idx] = words[cw_idx] | (n_esc << cw_sh)
+          n_esc += 2
+        else
+          em: U32 = 0x00000040.to_u32
+          p0 = (p0 & (~em)) | em
+          p1 = (p1 & (~em)) | em
+          p2 = (p2 & (~(p0 & p1))) | em
+          words[cur_word + 64 + g * 3] = p0
+          words[cur_word + 64 + g * 3 + 1] = p1
+          words[cur_word + 64 + g * 3 + 2] = p2
+          cw_idx = cur_word + 88 + (g >> 2)
+          cw_sh = ((g & 3) * 8).to_u32
+          if (g & 3) == 0
+            words[cw_idx] = 0
+          end
+          words[cw_idx] = words[cw_idx] | (n_esc << cw_sh)
+          n_esc += 1
+        end
+        g += 1
+      end
+      ei: Usize = 0
+      while ei < 3
+        words[cur_word + 90 + ei] = 0x74757677.to_u32
+        ei += 1
+      end
+      cur_word += 93
+    end
+    sb += 1
+  end
+  words
+end
+
+def make_raw_stream_kernel(local_x: U32 = 256) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_q = kb.storage_buffer_u32(0)
+  buf_x = kb.storage_buffer_f32(1)
+  buf_y = kb.storage_buffer_f32(2)
+  p_m = kb.push_u32()
+  p_k = kb.push_u32()
+  _ = buf_x
+  _ = p_k
+  row = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+  m = kb.load_push(p_m)
+  c_0 = kb.const_u32(0)
+  c_lx = kb.const_u32(local_x)
+  n_words = kb.load_buffer(buf_q, kb.const_u32(3))
+  total_wg = kb.num_workgroups_x()
+  idx_var = kb.local_var(kb.add(kb.mul(row, c_lx), lid))
+  stride = kb.mul(total_wg, c_lx)
+  acc = kb.local_u32(0)
+  kb.begin_loop()
+  idx = kb.load_local(idx_var)
+  kb.loop_break_if(kb.ge(idx, n_words))
+  kb.store_local(acc, kb.bit_xor(kb.load_local(acc), kb.load_buffer(buf_q, idx)))
+  kb.store_local(idx_var, kb.add(idx, stride))
+  kb.end_loop()
+  kb.begin_if(kb.log_and(kb.eq(lid, c_0), kb.lt(row, m)))
+  kb.store_buffer(buf_y, row, kb.bitcast_val(kb.load_local(acc), ScalarType.f32))
+  kb.end_if()
+  kb
+end
+
+def test_hlg2_spirv_verify() -> Void
+  lxs: StaticArray[U32, 4] = [32, 64, 128, 256]
+  rows_arr: StaticArray[U32, 3] = [1, 2, 4]
+  li: Usize = 0
+  while li < 4
+    lx = lxs[li]
+    ri: Usize = 0
+    while ri < 3
+      rw = rows_arr[ri]
+      spv_no_sg = kernel_gemv_hlg2_f32(lx, rw, false)
+      info_no_sg = verify_spirv(spv_no_sg.as_slice)
+      t.assert(info_no_sg.valid, "HLG2 no-subgroup SPIR-V valid")
+      t.assert(info_no_sg.has_gl_compute, "HLG2 no-subgroup GLCompute")
+      t.assert_eq_u64(info_no_sg.local_x.to_u64, lx.to_u64, "HLG2 no-subgroup local_x")
+      t.assert_eq_u64(info_no_sg.storage_buffer_count.to_u64, 3, "HLG2 no-subgroup 3 SSBOs")
+      t.assert(info_no_sg.has_push_constants, "HLG2 no-subgroup push constants")
+      t.assert(!info_no_sg.has_subgroups, "HLG2 no-subgroup does not require subgroup cap")
+
+      spv_sg = kernel_gemv_hlg2_f32(lx, rw, true)
+      info_sg = verify_spirv(spv_sg.as_slice)
+      t.assert(info_sg.valid, "HLG2 subgroup SPIR-V valid")
+      t.assert(info_sg.has_gl_compute, "HLG2 subgroup GLCompute")
+      t.assert_eq_u64(info_sg.local_x.to_u64, lx.to_u64, "HLG2 subgroup local_x")
+      t.assert_eq_u64(info_sg.storage_buffer_count.to_u64, 3, "HLG2 subgroup 3 SSBOs")
+      t.assert(info_sg.has_push_constants, "HLG2 subgroup push constants")
+      t.assert(info_sg.has_subgroups, "HLG2 subgroup sets subgroup cap")
+      ri += 1
+    end
+    li += 1
+  end
+end
+
+def test_hlg2_parity_all_modes() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+
+  # Test odd M=17 and odd blocks_per_row=5 (K=1280) to exercise both tail rows and tail super-blocks
+  m: Usize = 17
+  k: Usize = 1280
+  x_vec = Heap.alloc_slice[F32](k)
+  ref_y = Heap.alloc_slice[F32](m)
+  defer Heap.free_slice(x_vec)
+  defer Heap.free_slice(ref_y)
+
+  rng: U32 = 0x1234ABCD.to_u32
+  xi: Usize = 0
+  while xi < k
+    rv = (xorshift32(&rng) & 0xFFFF).to_i32 - 32768
+    x_vec[xi] = rv.to_f32 / 16384.0.to_f32
+    xi += 1
+  end
+
+  hlg_words = make_test_hlg1_words(m, k, 0xCAFEBABE.to_u32, true, ref_y.ptr, x_vec)
+  defer Heap.free_slice(hlg_words)
+
+  bq_opt = dev.create_buffer_u32(hlg_words, false)
+  bx_opt = dev.create_buffer_f32(x_vec, false)
+  by_opt = dev.create_storage_buffer((m * 4).to_u64, true)
+  if bq_opt == nil or bx_opt == nil or by_opt == nil
+    t.assert(false, "parity buffers created")
+    return
+  end
+  bq = bq_opt
+  bx = bx_opt
+  by = by_opt
+  defer bq.destroy()
+  defer bx.destroy()
+  defer by.destroy()
+
+  pk = PushPacker.new()
+  _ = pk.push_u32(m.to_u32).push_u32(k.to_u32)
+  bufs: Array[GpuBuffer] = [bq, bx, by]
+
+  p_hlt1_opt = dev.create_pipeline_from_builder(kernel_gemv_hlt1_f32_builder(64))
+  if p_hlt1_opt == nil
+    t.assert(false, "hlt1 pipeline created")
+    return
+  end
+  p_hlt1 = p_hlt1_opt
+  defer p_hlt1.destroy()
+  t.assert(dev.dispatch(p_hlt1, bufs.as_slice, pk.as_slice(), m.to_u32), "hlt1 parity dispatch ok")
+  out_hlt1 = by.download_f32(m)
+  r: Usize = 0
+  max_hlt1: F32 = 0.0.to_f32
+  while r < m
+    d = abs_f32_t(out_hlt1[r] - ref_y[r])
+    if d > max_hlt1
+      max_hlt1 = d
+    end
+    r += 1
+  end
+  t.assert(max_hlt1 < 0.01.to_f32, "hlt1 parity matches F64 CPU ref")
+
+  lxs: StaticArray[U32, 4] = [32, 64, 128, 256]
+  rows_arr: StaticArray[U32, 3] = [1, 2, 4]
+  sgs: StaticArray[Bool, 2] = [false, true]
+  li: Usize = 0
+  while li < 4
+    lx = lxs[li]
+    ri: Usize = 0
+    while ri < 3
+      rw = rows_arr[ri]
+      si: Usize = 0
+      while si < 2
+        use_sg = sgs[si]
+        p_opt = dev.create_pipeline_from_builder(kernel_gemv_hlg2_f32_builder(lx, rw, use_sg))
+        if p_opt == nil
+          t.assert(false, "hlg2 pipeline created")
+          return
+        end
+        p = p_opt
+        gx = (m.to_u32 + rw - 1) / rw
+        t.assert(dev.dispatch(p, bufs.as_slice, pk.as_slice(), gx), "hlg2 parity dispatch ok")
+        got = by.download_f32(m)
+        p.destroy()
+
+        max_ref: F32 = 0.0.to_f32
+        max_h1: F32 = 0.0.to_f32
+        r = 0
+        while r < m
+          dr = abs_f32_t(got[r] - ref_y[r])
+          dh = abs_f32_t(got[r] - out_hlt1[r])
+          if dr > max_ref
+            max_ref = dr
+          end
+          if dh > max_h1
+            max_h1 = dh
+          end
+          r += 1
+        end
+        if max_ref >= 0.01.to_f32 or max_h1 >= 0.01.to_f32
+          puts("FAIL parity lx=#{lx} rw=#{rw} sg=#{use_sg} max_ref=#{max_ref} max_h1=#{max_h1}")
+        end
+        t.assert(max_ref < 0.01.to_f32, "hlg2 matches F64 CPU ref")
+        t.assert(max_h1 < 0.01.to_f32, "hlg2 matches hlt1 output")
+        si += 1
+      end
+      ri += 1
+    end
+    li += 1
+  end
+end
+
+def run_cold_vram_config(
+  dev: GpuDevice,
+  pipe: ComputePipeline,
+  label: String,
+  w_bufs: Slice[GpuBuffer],
+  bx: GpuBuffer,
+  by: GpuBuffer,
+  m: U32,
+  k: U32,
+  rows_per_wg: U32,
+  bytes_per_mat: F64,
+  ref_out: Slice[F32],
+  has_ref: Bool,
+  out_ref_dst: Ptr[F32]?
+) -> F64
+  pk = PushPacker.new()
+  _ = pk.push_u32(m).push_u32(k)
+  gx = (m + rows_per_wg - 1) / rows_per_wg
+  n_bufs = w_bufs.len
+
+  wi: Usize = 0
+  while wi < 8
+    bufs: Array[GpuBuffer] = [w_bufs[wi % n_bufs], bx, by]
+    if !dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx)
+      puts("FAIL warmup #{label}")
+      return 0.0
+    end
+    wi += 1
+  end
+
+  max_diff: F32 = 0.0.to_f32
+  b0: Array[GpuBuffer] = [w_bufs[0], bx, by]
+  if !dev.dispatch(pipe, b0.as_slice, pk.as_slice(), gx)
+    puts("FAIL parity dispatch #{label}")
+    return 0.0
+  end
+  got = by.download_f32(m.to_usize)
+  if !has_ref and out_ref_dst != nil
+    ri: Usize = 0
+    while ri < m.to_usize
+      out_ref_dst[ri] = got[ri]
+      ri += 1
+    end
+  elsif has_ref
+    ri: Usize = 0
+    while ri < m.to_usize
+      d = abs_f32_t(got[ri] - ref_out[ri])
+      if d > max_diff
+        max_diff = d
+      end
+      ri += 1
+    end
+    t.assert(max_diff < 0.01.to_f32, "14336x4096 parity matches hlt1")
+  end
+
+  n_iters: Usize = 80
+  total_ns: F64 = 0.0
+  t0_wall = time.now_ns()
+  use_gpu_ts = dev.info().timestamp_valid_bits > 0
+  it: Usize = 0
+  while it < n_iters
+    enc_opt = dev.begin_compute()
+    if enc_opt == nil
+      return 0.0
+    end
+    enc = enc_opt
+    ts0: I32 = -1
+    ts1: I32 = -1
+    if use_gpu_ts
+      ts0 = enc.write_timestamp()
+    end
+    bufs: Array[GpuBuffer] = [w_bufs[it % n_bufs], bx, by]
+    if !enc.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx)
+      enc.release_sets()
+      return 0.0
+    end
+    if use_gpu_ts
+      ts1 = enc.write_timestamp()
+    end
+    if !enc.submit()
+      return 0.0
+    end
+    if use_gpu_ts and ts0 >= 0 and ts1 >= 0
+      total_ns += dev.timestamp_ns(ts0, ts1)
+    end
+    it += 1
+  end
+  t1_wall = time.now_ns()
+  if !use_gpu_ts or total_ns <= 0.0
+    total_ns = (t1_wall - t0_wall).to_f64
+  end
+
+  avg_ms = (total_ns / n_iters.to_f64) / 1000000.0
+  gbps = bytes_per_mat / (total_ns / n_iters.to_f64)
+  puts("  #{label}: #{avg_ms} ms/layer | #{gbps} GB/s | max_diff=#{max_diff}")
+  gbps
+end
+
+def test_hlg2_cold_vram_bench() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+
+  info = dev.info()
+  puts("GPU: #{info.name} (sg_size=#{info.subgroup_size}, sg_ops=#{info.subgroup_ops}, ts_bits=#{info.timestamp_valid_bits})")
+
+  m: Usize = 14336
+  k: Usize = 4096
+  n_bufs: Usize = 4
+
+  x_vec = Heap.alloc_slice[F32](k)
+  defer Heap.free_slice(x_vec)
+  rng: U32 = 0x55AA1234.to_u32
+  xi: Usize = 0
+  while xi < k
+    rv = (xorshift32(&rng) & 0xFFFF).to_i32 - 32768
+    x_vec[xi] = rv.to_f32 / 32768.0.to_f32
+    xi += 1
+  end
+
+  bx_opt = dev.create_buffer_f32(x_vec, false)
+  by_opt = dev.create_storage_buffer((m * 4).to_u64, true)
+  if bx_opt == nil or by_opt == nil
+    t.assert(false, "bench x/y buffers created")
+    return
+  end
+  bx = bx_opt
+  by = by_opt
+  defer bx.destroy()
+  defer by.destroy()
+
+  w_bufs = Array[GpuBuffer].new()
+  bytes_per_mat: F64 = 0.0
+  bi: Usize = 0
+  while bi < n_bufs
+    words = make_bench_hlg1_words(m, k, 0x10000001.to_u32 + (bi.to_u32 * 0x01010101.to_u32))
+    bytes_per_mat = (words.len * 4).to_f64
+    bw_opt = dev.create_buffer_u32(words, false)
+    Heap.free_slice(words)
+    if bw_opt == nil
+      t.assert(false, "cold-vram weight buffer created")
+      return
+    end
+    w_bufs.push(bw_opt)
+    bi += 1
+  end
+  total_mib = (bytes_per_mat * n_bufs.to_f64) / (1024.0 * 1024.0)
+  per_mib = bytes_per_mat / (1024.0 * 1024.0)
+  puts("Cold-VRAM 14336x4096 HLG1: #{n_bufs} buffers x #{per_mib} MiB = #{total_mib} MiB total")
+  t.assert(total_mib > 256.0, "Cold-VRAM working set > 256 MiB")
+
+  ref_out = Heap.alloc_slice[F32](m)
+  defer Heap.free_slice(ref_out)
+
+  p_raw_opt = dev.create_pipeline_from_builder(make_raw_stream_kernel(256))
+  if p_raw_opt != nil
+    p_raw = p_raw_opt
+    _ = run_cold_vram_config(dev, p_raw, "RAW_READ(lx=256, ceiling) ", w_bufs.as_slice, bx, by, m.to_u32, k.to_u32, 4, bytes_per_mat, ref_out, false, nil)
+    p_raw.destroy()
+  end
+
+  p_hlt1_opt = dev.create_pipeline_from_builder(kernel_gemv_hlt1_f32_builder(64))
+  if p_hlt1_opt == nil
+    t.assert(false, "hlt1 bench pipeline created")
+    return
+  end
+  p_hlt1 = p_hlt1_opt
+  _ = run_cold_vram_config(dev, p_hlt1, "hlt1(lx=64, r=1)          ", w_bufs.as_slice, bx, by, m.to_u32, k.to_u32, 1, bytes_per_mat, ref_out, false, ref_out.ptr)
+  p_hlt1.destroy()
+
+  best_gbps: F64 = 0.0
+  lxs: StaticArray[U32, 4] = [32, 64, 128, 256]
+  rows_arr: StaticArray[U32, 3] = [1, 2, 4]
+  sgs: StaticArray[Bool, 2] = [false, true]
+  li: Usize = 0
+  while li < 4
+    lx = lxs[li]
+    ri: Usize = 0
+    while ri < 3
+      rw = rows_arr[ri]
+      si: Usize = 0
+      while si < 2
+        use_sg = sgs[si]
+        p_opt = dev.create_pipeline_from_builder(kernel_gemv_hlg2_f32_builder(lx, rw, use_sg))
+        if p_opt != nil
+          p = p_opt
+          lbl = "hlg2(lx=#{lx}, r=#{rw}, sg=#{use_sg})"
+          gbps = run_cold_vram_config(dev, p, lbl, w_bufs.as_slice, bx, by, m.to_u32, k.to_u32, rw, bytes_per_mat, ref_out, true, nil)
+          if gbps > best_gbps
+            best_gbps = gbps
+          end
+          p.destroy()
+        end
+        si += 1
+      end
+      ri += 1
+    end
+    li += 1
+  end
+
+  bi = 0
+  while bi < w_bufs.len
+    w_bufs[bi].destroy()
+    bi += 1
+  end
+  puts("Best HLG2 Cold-VRAM throughput: #{best_gbps} GB/s")
+  t.assert(best_gbps > 0.0, "benchmark completed")
+end

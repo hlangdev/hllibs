@@ -183,6 +183,41 @@ def gpu_device_type_label(dtype: U32) -> String
   "Other"
 end
 
+def gpu_vendor_name(vendor_id: U32) -> String
+  if vendor_id == 0x10DE
+    return "NVIDIA"
+  elsif vendor_id == 0x1002 or vendor_id == 0x1022
+    return "AMD"
+  elsif vendor_id == 0x8086
+    return "Intel"
+  elsif vendor_id == 0x106B
+    return "Apple"
+  elsif vendor_id == 0x5143
+    return "Qualcomm"
+  elsif vendor_id == 0x13B5
+    return "ARM"
+  elsif vendor_id == 0x1010
+    return "Imagination"
+  elsif vendor_id == 0x14E4
+    return "Broadcom"
+  elsif vendor_id == 0x10005
+    return "Mesa (Software)"
+  elsif vendor_id == 0x1AE0
+    return "Google"
+  elsif vendor_id == 0x1414
+    return "Microsoft"
+  end
+  "Unknown"
+end
+
+@[nogc]
+def gpu_is_hardware_device(device_type: U32, vendor_id: U32) -> Bool
+  if vendor_id == 0x10005
+    return false
+  end
+  device_type == 2 or device_type == 1
+end
+
 # Little-endian byte packer for Vulkan compute push constants.
 class PushPacker
   bytes: Array[U8]

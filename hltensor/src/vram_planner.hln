@@ -1,0 +1,753 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# VRAM auto-fill mixed-precision planner and bit-exact BF16 residual codecs over HLG1.
+
+import "std/str" as str
+import plane
+import quant
+
+const sens_critical: I32 = 4
+const sens_high: I32 = 3
+const sens_medium: I32 = 2
+const sens_bulk: I32 = 1
+
+const res_mode_orig_hlg1: U8 = 0
+const res_mode_xor_hlg1: U8 = 1
+const res_mode_sub_hlg1: U8 = 2
+
+struct TensorSensitivity
+  level: I32
+
+  @[nogc]
+  def critical() -> TensorSensitivity
+    TensorSensitivity.new(sens_critical)
+  end
+
+  @[nogc]
+  def high() -> TensorSensitivity
+    TensorSensitivity.new(sens_high)
+  end
+
+  @[nogc]
+  def medium() -> TensorSensitivity
+    TensorSensitivity.new(sens_medium)
+  end
+
+  @[nogc]
+  def bulk() -> TensorSensitivity
+    TensorSensitivity.new(sens_bulk)
+  end
+
+  def label() -> String
+    if @level >= sens_critical
+      return "critical"
+    elsif @level == sens_high
+      return "high"
+    elsif @level == sens_medium
+      return "medium"
+    end
+    "bulk"
+  end
+end
+
+class TensorSpec
+  name: String
+  rows: Usize
+  cols: Usize
+  sensitivity: I32
+  layer_idx: Usize
+  base_q4_bytes: U64
+  q8_bytes: U64
+  hlg1_bytes: U64
+
+  def initialize(
+      @name: String,
+      @rows: Usize,
+      @cols: Usize,
+      @sensitivity: I32,
+      @layer_idx: Usize,
+      @base_q4_bytes: U64,
+      @q8_bytes: U64,
+      @hlg1_bytes: U64
+    )
+  end
+end
+
+class PlannedTensor
+  name: String
+  selected_mode: I32
+  on_gpu: Bool
+  chosen_bytes: U64
+  sensitivity: I32
+
+  def initialize(
+      @name: String,
+      @selected_mode: I32,
+      @on_gpu: Bool,
+      @chosen_bytes: U64,
+      @sensitivity: I32
+    )
+  end
+end
+
+class VramPlan
+  budget_bytes: U64
+  gpu_used_bytes: U64
+  cpu_used_bytes: U64
+  n_gpu: Usize
+  n_cpu: Usize
+  n_hlt1: Usize
+  n_q8kr: Usize
+  n_q4kr: Usize
+  items: Array[PlannedTensor]
+
+  def initialize(
+      @budget_bytes: U64,
+      @gpu_used_bytes: U64,
+      @cpu_used_bytes: U64,
+      @n_gpu: Usize,
+      @n_cpu: Usize,
+      @n_hlt1: Usize,
+      @n_q8kr: Usize,
+      @n_q4kr: Usize,
+      @items: Array[PlannedTensor]
+    )
+  end
+end
+
+# Map a tensor role/name and layer index to a sensitivity priority tier.
+#   4 (critical): lm_head and MoE router gates
+#   3 (high):     first/last layer attention and v_proj / o_proj
+#   2 (medium):   remaining attention projections (q_proj / k_proj / attn_gate)
+#   1 (bulk):     MLP projections (w1 / w3 / w2 / gate_proj / up_proj / down_proj) and routed experts
+def classify_tensor_sensitivity(role_name: String, layer_idx: Usize, n_layers: Usize) -> I32
+  s = str.to_lower(role_name)
+  is_outer = n_layers > 0 and (layer_idx == 0 or layer_idx + 1 >= n_layers)
+
+  if str.contains(s, "lm_head") or str.contains(s, "output.weight")
+    return sens_critical
+  end
+
+  if str.contains(s, "router") or str.contains(s, "moe_gate")
+    return sens_critical
+  end
+
+  if str.contains(s, "gate") and !str.contains(s, "gate_proj") and !str.contains(s, "gate_up") and !str.contains(s, "attn_gate")
+    return sens_critical
+  end
+
+  if str.contains(s, "v_proj") or str.contains(s, "o_proj") or str.contains(s, "wv") or str.contains(s, "wo") or str.contains(s, "attn_v") or str.contains(s, "attn_output") or str.contains(s, "out_proj")
+    return sens_high
+  end
+
+  if str.contains(s, "q_proj") or str.contains(s, "k_proj") or str.contains(s, "wq") or str.contains(s, "wk") or str.contains(s, "qkv") or str.contains(s, "attn_q") or str.contains(s, "attn_k") or str.contains(s, "attn_gate") or str.contains(s, "self_attn")
+    if is_outer
+      return sens_high
+    end
+    return sens_medium
+  end
+
+  if str.contains(s, "embed_tokens") or str.contains(s, "tok_embeddings")
+    return sens_high
+  end
+
+  if str.contains(s, "expert") or str.contains(s, "mlp") or str.contains(s, "ffn") or str.contains(s, "gate_proj") or str.contains(s, "up_proj") or str.contains(s, "down_proj") or str.contains(s, "w1") or str.contains(s, "w2") or str.contains(s, "w3")
+    return sens_bulk
+  end
+
+  if is_outer
+    return sens_medium
+  end
+  sens_bulk
+end
+
+@[nogc]
+def layer_edge_dist(layer_idx: Usize, n_layers: Usize) -> Usize
+  if n_layers == 0
+    return 0
+  end
+  from_start = layer_idx
+  from_end: Usize = 0
+  if layer_idx + 1 < n_layers
+    from_end = n_layers - 1 - layer_idx
+  end
+  if from_start < from_end
+    return from_start
+  end
+  from_end
+end
+
+@[nogc]
+def mode_bytes_for_spec(base_q4: U64, q8: U64, hlg1: U64, rows: Usize, cols: Usize, mode: I32) -> U64
+  if mode == quant.gemv_mode_q4k_rep or mode == quant.gemv_mode_q4k
+    return base_q4
+  elsif mode == quant.gemv_mode_q8k_rep or mode == quant.gemv_mode_q8k
+    return q8
+  elsif mode == quant.gemv_mode_hlt1
+    return hlg1
+  end
+  est = quant.quant_byte_count(mode, rows * cols).to_u64
+  if est > 0
+    return est
+  end
+  base_q4
+end
+
+@[nogc]
+def upgrade_delta_u64(cur_bytes: U64, target_bytes: U64) -> U64
+  if target_bytes > cur_bytes
+    return target_bytes - cur_bytes
+  end
+  0
+end
+
+@[nogc]
+def is_q4k_mode(mode: I32) -> Bool
+  mode == quant.gemv_mode_q4k_rep or mode == quant.gemv_mode_q4k
+end
+
+@[nogc]
+def is_q8k_mode(mode: I32) -> Bool
+  mode == quant.gemv_mode_q8k_rep or mode == quant.gemv_mode_q8k
+end
+
+# Eviction comparator: returns true iff index a should be evicted BEFORE index b.
+# Order: lowest sensitivity first, innermost layer first, largest footprint first, lowest index first.
+def evict_comes_before(specs: Array[TensorSpec], items: Array[PlannedTensor], n_layers: Usize, a: Usize, b: Usize) -> Bool
+  sa = specs[a]
+  sb = specs[b]
+  if sa.sensitivity != sb.sensitivity
+    return sa.sensitivity < sb.sensitivity
+  end
+  da = layer_edge_dist(sa.layer_idx, n_layers)
+  db = layer_edge_dist(sb.layer_idx, n_layers)
+  if da != db
+    return da > db
+  end
+  ba = items[a].chosen_bytes
+  bb = items[b].chosen_bytes
+  if ba != bb
+    return ba > bb
+  end
+  a < b
+end
+
+# Promotion comparator: returns true iff index a should be promoted BEFORE index b.
+# Order: outer layer first, smallest marginal upgrade delta first, lowest index first.
+def promo_comes_before(specs: Array[TensorSpec], deltas: Array[U64], n_layers: Usize, a: Usize, b: Usize) -> Bool
+  da = layer_edge_dist(specs[a].layer_idx, n_layers)
+  db = layer_edge_dist(specs[b].layer_idx, n_layers)
+  if da != db
+    return da < db
+  end
+  ga = deltas[a]
+  gb = deltas[b]
+  if ga != gb
+    return ga < gb
+  end
+  a < b
+end
+
+# Iterative heapsort helpers (O(n log n) worst-case, deterministic, zero recursion).
+def sort_evict_indices(order: Array[Usize], specs: Array[TensorSpec], items: Array[PlannedTensor], n_layers: Usize) -> Void
+  n = order.len
+  if n < 2
+    return
+  end
+  # Build max-heap under evict_comes_before
+  i = n / 2
+  while i > 0
+    i -= 1
+    root = i
+    while true
+      left = root * 2 + 1
+      if left >= n
+        break
+      end
+      swap_idx = root
+      if evict_comes_before(specs, items, n_layers, order[swap_idx], order[left])
+        swap_idx = left
+      end
+      right = left + 1
+      if right < n and evict_comes_before(specs, items, n_layers, order[swap_idx], order[right])
+        swap_idx = right
+      end
+      if swap_idx == root
+        break
+      end
+      tmp = order[root]
+      order[root] = order[swap_idx]
+      order[swap_idx] = tmp
+      root = swap_idx
+    end
+  end
+  # Extract max to end
+  end_idx = n
+  while end_idx > 1
+    end_idx -= 1
+    tmp = order[0]
+    order[0] = order[end_idx]
+    order[end_idx] = tmp
+    root: Usize = 0
+    while true
+      left = root * 2 + 1
+      if left >= end_idx
+        break
+      end
+      swap_idx = root
+      if evict_comes_before(specs, items, n_layers, order[swap_idx], order[left])
+        swap_idx = left
+      end
+      right = left + 1
+      if right < end_idx and evict_comes_before(specs, items, n_layers, order[swap_idx], order[right])
+        swap_idx = right
+      end
+      if swap_idx == root
+        break
+      end
+      tmp2 = order[root]
+      order[root] = order[swap_idx]
+      order[swap_idx] = tmp2
+      root = swap_idx
+    end
+  end
+end
+
+def sort_promo_indices(order: Array[Usize], specs: Array[TensorSpec], deltas: Array[U64], n_layers: Usize) -> Void
+  n = order.len
+  if n < 2
+    return
+  end
+  i = n / 2
+  while i > 0
+    i -= 1
+    root = i
+    while true
+      left = root * 2 + 1
+      if left >= n
+        break
+      end
+      swap_idx = root
+      if promo_comes_before(specs, deltas, n_layers, order[swap_idx], order[left])
+        swap_idx = left
+      end
+      right = left + 1
+      if right < n and promo_comes_before(specs, deltas, n_layers, order[swap_idx], order[right])
+        swap_idx = right
+      end
+      if swap_idx == root
+        break
+      end
+      tmp = order[root]
+      order[root] = order[swap_idx]
+      order[swap_idx] = tmp
+      root = swap_idx
+    end
+  end
+  end_idx = n
+  while end_idx > 1
+    end_idx -= 1
+    tmp = order[0]
+    order[0] = order[end_idx]
+    order[end_idx] = tmp
+    root: Usize = 0
+    while true
+      left = root * 2 + 1
+      if left >= end_idx
+        break
+      end
+      swap_idx = root
+      if promo_comes_before(specs, deltas, n_layers, order[swap_idx], order[left])
+        swap_idx = left
+      end
+      right = left + 1
+      if right < end_idx and promo_comes_before(specs, deltas, n_layers, order[swap_idx], order[right])
+        swap_idx = right
+      end
+      if swap_idx == root
+        break
+      end
+      tmp2 = order[root]
+      order[root] = order[swap_idx]
+      order[swap_idx] = tmp2
+      root = swap_idx
+    end
+  end
+end
+
+# Compute a deterministic mixed-precision VRAM allocation plan for a tensor manifest.
+#
+# Phase 1: Place every tensor on GPU at base_mode. If total exceeds vram_budget_bytes and
+#          allow_cpu_overflow is true, spill lowest-sensitivity, innermost, largest tensors to CPU.
+# Phase 2: While spare VRAM remains, promote GPU-resident tensors in descending sensitivity
+#          (critical -> high -> medium -> bulk), outer layers first, smallest upgrade delta first:
+#          first Q4_K_REP -> Q8_K_REP, then Q8_K_REP -> lossless HLT1 (gemv_mode_hlt1).
+#
+# Note: n_hlt1, n_q8kr, and n_q4kr count GPU-resident tensors in each mode.
+def plan_vram_allocation(
+    specs: Array[TensorSpec],
+    vram_budget_bytes: U64,
+    base_mode: I32 = quant.gemv_mode_q4k_rep,
+    allow_cpu_overflow: Bool = true
+  ) -> VramPlan
+  n = specs.len
+  items = Array[PlannedTensor].new()
+  n_layers: Usize = 0
+  gpu_used: U64 = 0
+  cpu_used: U64 = 0
+
+  i: Usize = 0
+  while i < n
+    sp = specs[i]
+    if sp.layer_idx + 1 > n_layers
+      n_layers = sp.layer_idx + 1
+    end
+    b = mode_bytes_for_spec(sp.base_q4_bytes, sp.q8_bytes, sp.hlg1_bytes, sp.rows, sp.cols, base_mode)
+    items.push(PlannedTensor.new(sp.name, base_mode, true, b, sp.sensitivity))
+    gpu_used += b
+    i += 1
+  end
+
+  # Phase 1: CPU overflow eviction if base footprint exceeds budget
+  if gpu_used > vram_budget_bytes and allow_cpu_overflow and n > 0
+    evict_order = Array[Usize].new()
+    i = 0
+    while i < n
+      evict_order.push(i)
+      i += 1
+    end
+    sort_evict_indices(evict_order, specs, items, n_layers)
+
+    k: Usize = 0
+    while k < n and gpu_used > vram_budget_bytes
+      idx = evict_order[k]
+      it = items[idx]
+      if it.on_gpu
+        it.on_gpu = false
+        gpu_used -= it.chosen_bytes
+        cpu_used += it.chosen_bytes
+      end
+      k += 1
+    end
+  end
+
+  # Phase 2: Greedy sensitivity-ordered promotion into spare VRAM
+  if gpu_used <= vram_budget_bytes and n > 0
+    deltas = Array[U64].new()
+    i = 0
+    while i < n
+      deltas.push(0)
+      i += 1
+    end
+
+    promoted_any = true
+    while promoted_any
+      promoted_any = false
+      sens = sens_critical
+      while sens >= sens_bulk
+        # Stage A: Q4_K(_REP) -> Q8_K_REP
+        cands_q8 = Array[Usize].new()
+        i = 0
+        while i < n
+          it = items[i]
+          sp = specs[i]
+          if it.on_gpu and sp.sensitivity == sens and is_q4k_mode(it.selected_mode)
+            target = sp.q8_bytes
+            deltas[i] = upgrade_delta_u64(it.chosen_bytes, target)
+            cands_q8.push(i)
+          end
+          i += 1
+        end
+        if cands_q8.len > 0
+          sort_promo_indices(cands_q8, specs, deltas, n_layers)
+          ci: Usize = 0
+          while ci < cands_q8.len
+            idx = cands_q8[ci]
+            it = items[idx]
+            sp = specs[idx]
+            target = sp.q8_bytes
+            spare = vram_budget_bytes - gpu_used
+            if target <= it.chosen_bytes
+              saved = it.chosen_bytes - target
+              it.selected_mode = quant.gemv_mode_q8k_rep
+              it.chosen_bytes = target
+              gpu_used -= saved
+              promoted_any = true
+            elsif target - it.chosen_bytes <= spare
+              delta = target - it.chosen_bytes
+              it.selected_mode = quant.gemv_mode_q8k_rep
+              it.chosen_bytes = target
+              gpu_used += delta
+              promoted_any = true
+            end
+            ci += 1
+          end
+        end
+
+        # Stage B: Q8_K(_REP) -> lossless HLT1 (gemv_mode_hlt1)
+        cands_hlg = Array[Usize].new()
+        i = 0
+        while i < n
+          it = items[i]
+          sp = specs[i]
+          if it.on_gpu and sp.sensitivity == sens and is_q8k_mode(it.selected_mode)
+            target = sp.hlg1_bytes
+            deltas[i] = upgrade_delta_u64(it.chosen_bytes, target)
+            cands_hlg.push(i)
+          end
+          i += 1
+        end
+        if cands_hlg.len > 0
+          sort_promo_indices(cands_hlg, specs, deltas, n_layers)
+          ci = 0
+          while ci < cands_hlg.len
+            idx = cands_hlg[ci]
+            it = items[idx]
+            sp = specs[idx]
+            target = sp.hlg1_bytes
+            spare = vram_budget_bytes - gpu_used
+            if target <= it.chosen_bytes
+              saved = it.chosen_bytes - target
+              it.selected_mode = quant.gemv_mode_hlt1
+              it.chosen_bytes = target
+              gpu_used -= saved
+              promoted_any = true
+            elsif target - it.chosen_bytes <= spare
+              delta = target - it.chosen_bytes
+              it.selected_mode = quant.gemv_mode_hlt1
+              it.chosen_bytes = target
+              gpu_used += delta
+              promoted_any = true
+            end
+            ci += 1
+          end
+        end
+
+        sens -= 1
+      end
+    end
+  end
+
+  n_gpu: Usize = 0
+  n_cpu: Usize = 0
+  n_hlt1: Usize = 0
+  n_q8kr: Usize = 0
+  n_q4kr: Usize = 0
+  i = 0
+  while i < n
+    it = items[i]
+    if it.on_gpu
+      n_gpu += 1
+      if it.selected_mode == quant.gemv_mode_hlt1
+        n_hlt1 += 1
+      elsif is_q8k_mode(it.selected_mode)
+        n_q8kr += 1
+      elsif is_q4k_mode(it.selected_mode)
+        n_q4kr += 1
+      end
+    else
+      n_cpu += 1
+    end
+    i += 1
+  end
+
+  VramPlan.new(
+    vram_budget_bytes,
+    gpu_used,
+    cpu_used,
+    n_gpu,
+    n_cpu,
+    n_hlt1,
+    n_q8kr,
+    n_q4kr,
+    items
+  )
+end
+
+def fmt_gib2(bytes: U64) -> String
+  gib_scaled = (bytes * 100) / (1024 * 1024 * 1024).to_u64
+  whole = gib_scaled / 100
+  frac = gib_scaled % 100
+  if frac < 10
+    return "#{whole}.0#{frac}"
+  end
+  "#{whole}.#{frac}"
+end
+
+def fmt_pct1(used: U64, budget: U64) -> String
+  if budget == 0
+    return "0.0"
+  end
+  scaled = (used * 1000) / budget
+  whole = scaled / 10
+  frac = scaled % 10
+  "#{whole}.#{frac}"
+end
+
+def format_vram_plan_summary(plan: VramPlan) -> String
+  "VRAM budget #{fmt_gib2(plan.budget_bytes)} GiB | GPU #{fmt_gib2(plan.gpu_used_bytes)} GiB (#{fmt_pct1(plan.gpu_used_bytes, plan.budget_bytes)}%, #{plan.n_gpu} tensors: #{plan.n_hlt1} HLT1, #{plan.n_q8kr} Q8_K_REP, #{plan.n_q4kr} Q4_K_REP) | CPU #{fmt_gib2(plan.cpu_used_bytes)} GiB (#{plan.n_cpu} tensors)"
+end
+
+# Encode orig_bf16 using a specific residual transform mode wrapped in a 1-byte tag + HLG1 payload.
+#   res_mode_orig_hlg1 (0): HLG1(orig_bf16)
+#   res_mode_xor_hlg1  (1): HLG1(orig_u16 ^ base_u16)
+#   res_mode_sub_hlg1  (2): HLG1((orig_u16 - base_u16) & 0xFFFF)
+def encode_bf16_residual_hlg1_mode(
+    orig_bf16: Ptr[U8],
+    deq_base_bf16: Ptr[U8],
+    rows: Usize,
+    cols: Usize,
+    mode: U8
+  ) -> Slice[U8]
+  if rows == 0 or cols == 0 or (cols & 255) != 0
+    return Heap.alloc_slice[U8](0)
+  end
+  n_elems = rows * cols
+  if mode == res_mode_orig_hlg1
+    payload = quant.pack_hlg1_from_bf16(orig_bf16, rows, cols)
+    defer Heap.free_slice(payload)
+    if payload.len == 0
+      return Heap.alloc_slice[U8](0)
+    end
+    out = Heap.alloc_slice[U8](1 + payload.len)
+    out[0] = res_mode_orig_hlg1
+    _ = plane.hlt_memcpy(&out.ptr[1], payload.ptr, payload.len)
+    return out
+  end
+
+  res_buf = Heap.alloc_slice[U8](n_elems * 2)
+  defer Heap.free_slice(res_buf)
+
+  i: Usize = 0
+  if mode == res_mode_xor_hlg1
+    while i < n_elems
+      o = plane.read_u16_le(orig_bf16, i * 2)
+      b = plane.read_u16_le(deq_base_bf16, i * 2)
+      plane.write_u16_le(res_buf.ptr, i * 2, o ^ b)
+      i += 1
+    end
+  elsif mode == res_mode_sub_hlg1
+    while i < n_elems
+      o = plane.read_u16_le(orig_bf16, i * 2).to_u32
+      b = plane.read_u16_le(deq_base_bf16, i * 2).to_u32
+      plane.write_u16_le(res_buf.ptr, i * 2, ((o - b) & 0xFFFF.to_u32).to_u16)
+      i += 1
+    end
+  else
+    return Heap.alloc_slice[U8](0)
+  end
+
+  payload = quant.pack_hlg1_from_bf16(res_buf.ptr, rows, cols)
+  defer Heap.free_slice(payload)
+  if payload.len == 0
+    return Heap.alloc_slice[U8](0)
+  end
+  out = Heap.alloc_slice[U8](1 + payload.len)
+  out[0] = mode
+  _ = plane.hlt_memcpy(&out.ptr[1], payload.ptr, payload.len)
+  out
+end
+
+# Encode a bit-exact BF16 residual over a dequantized base matrix using HLG1.
+# Evaluates exact U16 XOR, exact modular U16 subtraction, and direct HLG1(orig_bf16),
+# returning the smallest tagged stream. Caller owns the returned Slice[U8].
+def encode_bf16_residual_hlg1(
+    orig_bf16: Ptr[U8],
+    deq_base_bf16: Ptr[U8],
+    rows: Usize,
+    cols: Usize
+  ) -> Slice[U8]
+  if rows == 0 or cols == 0 or (cols & 255) != 0
+    return Heap.alloc_slice[U8](0)
+  end
+  cand_xor = encode_bf16_residual_hlg1_mode(orig_bf16, deq_base_bf16, rows, cols, res_mode_xor_hlg1)
+  cand_sub = encode_bf16_residual_hlg1_mode(orig_bf16, deq_base_bf16, rows, cols, res_mode_sub_hlg1)
+  cand_orig = encode_bf16_residual_hlg1_mode(orig_bf16, deq_base_bf16, rows, cols, res_mode_orig_hlg1)
+
+  best_mode = res_mode_xor_hlg1
+  best_len = cand_xor.len
+  if cand_sub.len > 0 and (best_len == 0 or cand_sub.len < best_len)
+    best_mode = res_mode_sub_hlg1
+    best_len = cand_sub.len
+  end
+  if cand_orig.len > 0 and (best_len == 0 or cand_orig.len < best_len)
+    best_mode = res_mode_orig_hlg1
+    best_len = cand_orig.len
+  end
+
+  if best_mode == res_mode_xor_hlg1
+    Heap.free_slice(cand_sub)
+    Heap.free_slice(cand_orig)
+    return cand_xor
+  elsif best_mode == res_mode_sub_hlg1
+    Heap.free_slice(cand_xor)
+    Heap.free_slice(cand_orig)
+    return cand_sub
+  end
+  Heap.free_slice(cand_xor)
+  Heap.free_slice(cand_sub)
+  cand_orig
+end
+
+# Reconstruct exact original BF16 bits from deq_base_bf16 and a tagged HLG1 residual stream.
+# Preserves all 65,536 BF16 bit patterns including -0.0, subnormals, Infs, and NaNs.
+@[nogc]
+def reconstruct_bf16_from_residual_hlg1(
+    deq_base_bf16: Ptr[U8],
+    residual_hlg1: Slice[U8],
+    rows: Usize,
+    cols: Usize,
+    dst_bf16: Ptr[U8]
+  ) -> Bool
+  if rows == 0 or cols == 0 or (cols & 255) != 0
+    return false
+  end
+  if residual_hlg1.len < 33
+    return false
+  end
+  mode = residual_hlg1[0]
+  if mode != res_mode_orig_hlg1 and mode != res_mode_xor_hlg1 and mode != res_mode_sub_hlg1
+    return false
+  end
+
+  payload_ptr = &residual_hlg1.ptr[1]
+  payload_len = residual_hlg1.len - 1
+  n_elems = rows * cols
+  n_sb = n_elems >> 8
+  if payload_len < (8 + n_sb) * 4
+    return false
+  end
+  if plane.read_u32_le(payload_ptr, 0) != quant.hlg1_magic
+    return false
+  end
+  if plane.read_u32_le(payload_ptr, 4).to_usize != n_sb
+    return false
+  end
+  total_bytes = plane.read_u32_le(payload_ptr, 12).to_usize * 4
+  if total_bytes != payload_len
+    return false
+  end
+
+  if !quant.unpack_hlg1_to_bf16(payload_ptr, n_elems, dst_bf16)
+    return false
+  end
+
+  if mode == res_mode_xor_hlg1
+    i: Usize = 0
+    while i < n_elems
+      r = plane.read_u16_le(dst_bf16, i * 2)
+      b = plane.read_u16_le(deq_base_bf16, i * 2)
+      plane.write_u16_le(dst_bf16, i * 2, b ^ r)
+      i += 1
+    end
+  elsif mode == res_mode_sub_hlg1
+    i: Usize = 0
+    while i < n_elems
+      r = plane.read_u16_le(dst_bf16, i * 2).to_u32
+      b = plane.read_u16_le(deq_base_bf16, i * 2).to_u32
+      plane.write_u16_le(dst_bf16, i * 2, ((b + r) & 0xFFFF.to_u32).to_u16)
+      i += 1
+    end
+  end
+  true
+end

@@ -931,66 +931,75 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
     return false
   end
 
-  # Select best compute-capable device (discrete > integrated > virtual > cpu)
+  # Select best compute-capable device (discrete > integrated > virtual > cpu),
+  # breaking ties within the same device type by largest device-local VRAM.
   best_score: I32 = -1
+  best_vram: U64 = 0
   best_dev: Ptr[U8]? = nil
   best_qf: U32 = 0
   best_ts_bits: U32 = 0
   props_buf = StaticArray[U8, 840].zero()
+  mem_buf = StaticArray[U8, 520].zero()
   qbuf = StaticArray[U8, 384].zero()
 
+  comp_idx: I32 = 0
   di: U32 = 0
   while di < dcount
-    if preferred_device_index < 0 or di.to_i32 == preferred_device_index
-      cand_opt = devs[di.to_usize]
-      if cand_opt != nil
-        cand: Ptr[U8] = cand_opt
-        qcnt: U32 = 0
-        get_qprops(cand, &qcnt, nil)
-        if qcnt > 16
-          qcnt = 16
-        end
-        if qcnt > 0
-          get_qprops(cand, &qcnt, &qbuf[0])
-          found_qf: I32 = -1
-          dedicated_qf: I32 = -1
-          qi: U32 = 0
-          while qi < qcnt
-            qflags = vkc_get_u32(&qbuf[0], qi.to_usize * 24)
-            qcount_i = vkc_get_u32(&qbuf[0], qi.to_usize * 24 + 4)
-            if qcount_i > 0 and (qflags & vkc_queue_compute_bit) != 0
-              if found_qf < 0
-                found_qf = qi.to_i32
-              end
-              if (qflags & vkc_queue_graphics_bit) == 0 and dedicated_qf < 0
-                dedicated_qf = qi.to_i32
-              end
+    cand_opt = devs[di.to_usize]
+    if cand_opt != nil
+      cand: Ptr[U8] = cand_opt
+      qcnt: U32 = 0
+      get_qprops(cand, &qcnt, nil)
+      if qcnt > 16
+        qcnt = 16
+      end
+      if qcnt > 0
+        get_qprops(cand, &qcnt, &qbuf[0])
+        found_qf: I32 = -1
+        dedicated_qf: I32 = -1
+        qi: U32 = 0
+        while qi < qcnt
+          qflags = vkc_get_u32(&qbuf[0], qi.to_usize * 24)
+          qcount_i = vkc_get_u32(&qbuf[0], qi.to_usize * 24 + 4)
+          if qcount_i > 0 and (qflags & vkc_queue_compute_bit) != 0
+            if found_qf < 0
+              found_qf = qi.to_i32
             end
-            qi += 1
+            if (qflags & vkc_queue_graphics_bit) == 0 and dedicated_qf < 0
+              dedicated_qf = qi.to_i32
+            end
           end
-          if dedicated_qf >= 0
-            found_qf = dedicated_qf
-          end
-          if found_qf >= 0
+          qi += 1
+        end
+        if dedicated_qf >= 0
+          found_qf = dedicated_qf
+        end
+        if found_qf >= 0
+          if preferred_device_index < 0 or comp_idx == preferred_device_index
             get_props(cand, &props_buf[0])
+            get_mprops(cand, &mem_buf[0])
+            vendor_id = vkc_get_u32(&props_buf[0], 8)
             dtype = vkc_get_u32(&props_buf[0], 16)
+            vram = vkc_compute_vram_bytes(&mem_buf[0])
             score: I32 = 1
-            if dtype == 2 # DISCRETE_GPU
+            if vendor_id == 0x10005 or dtype == 4 # CPU / Mesa llvmpipe
+              score = 2
+            elsif dtype == 2 # DISCRETE_GPU
               score = 5
             elsif dtype == 1 # INTEGRATED_GPU
               score = 4
             elsif dtype == 3 # VIRTUAL_GPU
               score = 3
-            elsif dtype == 4 # CPU (llvmpipe)
-              score = 2
             end
-            if score > best_score
+            if score > best_score or (score == best_score and vram > best_vram)
               best_score = score
+              best_vram = vram
               best_dev = cand
               best_qf = found_qf.to_u32
               best_ts_bits = vkc_get_u32(&qbuf[0], found_qf.to_usize * 24 + 8)
             end
           end
+          comp_idx += 1
         end
       end
     end

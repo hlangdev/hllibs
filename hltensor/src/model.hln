@@ -5,7 +5,9 @@
 
 import "std/math" as math
 import "std/time" as time
+import plane
 import quant
+import gpu
 
 extern "C" def exp_f64(x: F64) -> F64 = "exp"
 extern "C" def tanh_f64(x: F64) -> F64 = "tanh"
@@ -648,21 +650,68 @@ class TransformerConfig
   end
 end
 
+struct GpuAttachStats
+  gpu_mats: Usize
+  cpu_mats: Usize
+end
+
 class LinearStorage
   f32_data: Slice[F32]
   q_data: Slice[U8]
   rows: Usize
   cols: Usize
   eff_mode: I32
+  gpu_buf: GpuWeightBuffer?
+  gpu_upload_attempted: Bool
 
-  def initialize(@f32_data: Slice[F32], @q_data: Slice[U8], @rows: Usize, @cols: Usize, @eff_mode: I32 = -1)
+  def initialize(@f32_data: Slice[F32], @q_data: Slice[U8], @rows: Usize, @cols: Usize, @eff_mode: I32 = -1, @gpu_buf: GpuWeightBuffer? = nil)
+    @gpu_upload_attempted = (@gpu_buf != nil)
   end
 
   def byte_len() -> I64
     (@f32_data.len * 4 + @q_data.len).to_i64
   end
 
+  def attach_gpu(tgpu: TensorGpu, fallback_mode: I32) -> Bool
+    gb = @gpu_buf
+    if gb != nil and gb.is_valid()
+      return true
+    end
+    if @gpu_upload_attempted
+      return false
+    end
+    @gpu_upload_attempted = true
+    if !tgpu.is_valid() or @rows == 0 or @cols == 0
+      return false
+    end
+    eff = fallback_mode
+    if @eff_mode >= 0
+      eff = @eff_mode
+    end
+    wb_opt = tgpu.upload_weights_mode(@f32_data.ptr, @q_data.ptr, @rows, @cols, eff, @q_data.len)
+    if wb_opt == nil
+      return false
+    end
+    @gpu_buf = wb_opt
+    true
+  end
+
+  def detach_gpu(tgpu: TensorGpu) -> Void
+    gb = @gpu_buf
+    if gb != nil
+      tgpu.release_weight_buffer(gb)
+      @gpu_buf = nil
+    end
+    @gpu_upload_attempted = false
+  end
+
   def free_mem() -> Void
+    gb = @gpu_buf
+    if gb != nil
+      gb.destroy()
+      @gpu_buf = nil
+    end
+    @gpu_upload_attempted = false
     if @f32_data.len > 0
       Heap.free_slice(@f32_data)
     end
@@ -788,12 +837,16 @@ class TransformerEvalSuite
   f32_report: TransformerBenchReport
   q8kr_report: TransformerBenchReport
   q4kr_report: TransformerBenchReport
+  backend_label: String
+  hlt1_report: TransformerBenchReport?
 
   def initialize(
     @total_params: I64,
     @f32_report: TransformerBenchReport,
     @q8kr_report: TransformerBenchReport,
-    @q4kr_report: TransformerBenchReport
+    @q4kr_report: TransformerBenchReport,
+    @backend_label: String = "CPU (SIMD)",
+    @hlt1_report: TransformerBenchReport? = nil
   )
   end
 end
@@ -842,6 +895,12 @@ def resolve_linear_mode(mode: I32, cols: Usize) -> I32
   if mode == quant.gemv_mode_f32
     return quant.gemv_mode_f32
   end
+  if mode == quant.gemv_mode_hlt1
+    if cols >= quant.super_block_size and (cols % quant.super_block_size) == 0
+      return quant.gemv_mode_hlt1
+    end
+    return quant.gemv_mode_f32
+  end
   if cols >= quant.super_block_size and (cols % quant.super_block_size) == 0
     return mode
   end
@@ -871,6 +930,10 @@ def build_linear_for_mode(
   end
 
   empty_f = Heap.alloc_slice[F32](0)
+  if eff == quant.gemv_mode_hlt1
+    hlg_out = quant.pack_hlg1_from_f32(src_f32.ptr, rows, cols)
+    return LinearStorage.new(empty_f, hlg_out, rows, cols, eff)
+  end
   if eff == quant.gemv_mode_q8 or eff == quant.gemv_mode_q4
     n_blocks = n_elems / quant.quant_block_size
     bpb = quant.q8_block_bytes
@@ -910,10 +973,127 @@ def build_linear_for_mode(
   LinearStorage.new(empty_f, q_out, rows, cols, eff)
 end
 
-def run_linear(qpool: QuantPool, mode: I32, mat: LinearStorage, x: Ptr[F32], y: Ptr[F32]) -> Void
+# Build LinearStorage directly from raw BF16 weight bytes without an intermediate F32 round-trip
+# when lossless gemv_mode_hlt1 is selected.
+def build_linear_from_bf16_for_mode(
+  raw_bf16: Slice[U8],
+  rows: Usize,
+  cols: Usize,
+  mode: I32,
+  qpool: QuantPool
+) -> LinearStorage
+  eff = resolve_linear_mode(mode, cols)
+  n_elems = rows * cols
+  if eff == quant.gemv_mode_hlt1 and raw_bf16.len == n_elems * 2
+    empty_f = Heap.alloc_slice[F32](0)
+    hlg_out = quant.pack_hlg1_from_bf16(raw_bf16.ptr, rows, cols)
+    return LinearStorage.new(empty_f, hlg_out, rows, cols, eff)
+  end
+  f32_tmp = Heap.alloc_slice[F32](n_elems)
+  defer Heap.free_slice(f32_tmp)
+  plane.bf16_buffer_to_f32(raw_bf16.ptr, n_elems, f32_tmp.ptr)
+  build_linear_for_mode(f32_tmp, rows, cols, mode, qpool)
+end
+
+def attach_model_to_gpu(
+  layers: Array[TransformerLayerWeights],
+  lm_head: LinearStorage,
+  mode: I32,
+  tgpu: TensorGpu
+) -> GpuAttachStats
+  on_gpu: Usize = 0
+  on_cpu: Usize = 0
+  li: Usize = 0
+  while li < layers.len
+    lw = layers[li]
+    if lw.wq.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.wk.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.wv.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.wo.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.w1.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.w3.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.w2.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.attn_gate.rows > 0 and lw.attn_gate.cols > 0
+      if lw.attn_gate.attach_gpu(tgpu, mode)
+        on_gpu += 1
+      else
+        on_cpu += 1
+      end
+    end
+    li += 1
+  end
+  if lm_head.attach_gpu(tgpu, mode)
+    on_gpu += 1
+  else
+    on_cpu += 1
+  end
+  GpuAttachStats.new(on_gpu, on_cpu)
+end
+
+def detach_model_from_gpu(
+  layers: Array[TransformerLayerWeights],
+  lm_head: LinearStorage,
+  tgpu: TensorGpu
+) -> Void
+  li: Usize = 0
+  while li < layers.len
+    lw = layers[li]
+    lw.wq.detach_gpu(tgpu)
+    lw.wk.detach_gpu(tgpu)
+    lw.wv.detach_gpu(tgpu)
+    lw.wo.detach_gpu(tgpu)
+    lw.w1.detach_gpu(tgpu)
+    lw.w3.detach_gpu(tgpu)
+    lw.w2.detach_gpu(tgpu)
+    lw.attn_gate.detach_gpu(tgpu)
+    li += 1
+  end
+  lm_head.detach_gpu(tgpu)
+end
+
+def run_linear(qpool: QuantPool, mode: I32, mat: LinearStorage, x: Ptr[F32], y: Ptr[F32], tgpu: TensorGpu? = nil) -> Void
   eff = mode
   if mat.eff_mode >= 0
     eff = mat.eff_mode
+  end
+  if tgpu != nil and tgpu.is_valid()
+    if mat.gpu_buf == nil and !mat.gpu_upload_attempted
+      _ = mat.attach_gpu(tgpu, eff)
+    end
+    gb = mat.gpu_buf
+    if gb != nil and gb.is_valid()
+      if tgpu.gemv_resident(gb, x, y)
+        return
+      end
+    end
   end
   qpool.gemv(eff, mat.f32_data.ptr, mat.q_data.ptr, x, y, mat.rows, mat.cols)
 end
@@ -948,7 +1128,8 @@ def forward_token(
   hb2: Slice[F32],
   q_buf: Slice[F32],
   scores: Slice[F32],
-  logits: Slice[F32]
+  logits: Slice[F32],
+  tgpu: TensorGpu? = nil
 ) -> Void
   dim = cfg.dim
   q_dim = cfg.q_dim()
@@ -967,9 +1148,9 @@ def forward_token(
     k_pos = &k_cache.ptr[kv_off]
     v_pos = &v_cache.ptr[kv_off]
 
-    run_linear(qpool, mode, lw.wq, xb.ptr, q_buf.ptr)
-    run_linear(qpool, mode, lw.wk, xb.ptr, k_pos)
-    run_linear(qpool, mode, lw.wv, xb.ptr, v_pos)
+    run_linear(qpool, mode, lw.wq, xb.ptr, q_buf.ptr, tgpu)
+    run_linear(qpool, mode, lw.wk, xb.ptr, k_pos, tgpu)
+    run_linear(qpool, mode, lw.wv, xb.ptr, v_pos, tgpu)
 
     if lw.bq.len == q_dim
       vec_add_inplace(q_buf.ptr, lw.bq.ptr, q_dim)
@@ -992,21 +1173,21 @@ def forward_token(
     # Note: gqa_attention_decode expects q_buf output in xb[0..q_dim] (make sure xb has max(dim, q_dim))
     gqa_attention_decode(q_buf.ptr, layer_k, layer_v, xb.ptr, cfg.n_heads, cfg.n_kv_heads, head_dim, pos + 1, scores.ptr)
 
-    run_linear(qpool, mode, lw.wo, xb.ptr, xb2.ptr)
+    run_linear(qpool, mode, lw.wo, xb.ptr, xb2.ptr, tgpu)
     vec_add_inplace(x_in, xb2.ptr, dim)
 
     rmsnorm(x_in, lw.ffn_norm.ptr, xb.ptr, dim, eps)
-    run_linear(qpool, mode, lw.w1, xb.ptr, hb.ptr)
-    run_linear(qpool, mode, lw.w3, xb.ptr, hb2.ptr)
+    run_linear(qpool, mode, lw.w1, xb.ptr, hb.ptr, tgpu)
+    run_linear(qpool, mode, lw.w3, xb.ptr, hb2.ptr, tgpu)
     swiglu_inplace(hb.ptr, hb2.ptr, hidden_dim)
-    run_linear(qpool, mode, lw.w2, hb.ptr, xb2.ptr)
+    run_linear(qpool, mode, lw.w2, hb.ptr, xb2.ptr, tgpu)
     vec_add_inplace(x_in, xb2.ptr, dim)
 
     l += 1
   end
 
   rmsnorm(x_in, out_norm.ptr, xb.ptr, dim, eps)
-  run_linear(qpool, mode, lm_head, xb.ptr, logits.ptr)
+  run_linear(qpool, mode, lm_head, xb.ptr, logits.ptr, tgpu)
 end
 
 def eval_one_model_mode(
@@ -1023,7 +1204,8 @@ def eval_one_model_mode(
   out_logits: Slice[F32],
   ref_hidden: Slice[F32]?,
   ref_logits: Slice[F32]?,
-  ref_top1: Usize
+  ref_top1: Usize,
+  tgpu: TensorGpu? = nil
 ) -> TransformerBenchReport
   dim = cfg.dim
   kv_dim = cfg.kv_dim()
@@ -1070,13 +1252,17 @@ def eval_one_model_mode(
     w_bytes += lm_head.q_data.len.to_i64
   end
 
+  if tgpu != nil and tgpu.is_valid()
+    _ = attach_model_to_gpu(layers, lm_head, mode, tgpu)
+  end
+
   # Deterministic input embedding vector per token step
   rng = seed
   t0 = time.monotonic_ns()
   p: Usize = 0
   while p < prefill_toks and p < cfg.max_seq
     fill_scaled_norm_weights(x, &rng, 0.02.to_f32)
-    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, p, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits)
+    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, p, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits, tgpu)
     p += 1
   end
   warmup_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
@@ -1093,11 +1279,15 @@ def eval_one_model_mode(
   s: Usize = 0
   while s < timed_steps
     fill_scaled_norm_weights(x, &rng, 0.02.to_f32)
-    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, prefill_toks + s, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits)
+    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, prefill_toks + s, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits, tgpu)
     s += 1
   end
   decode_ns = time.monotonic_ns() - b0
   copy_f32(out_hidden.ptr, x.ptr, dim)
+
+  if tgpu != nil and tgpu.is_valid()
+    detach_model_from_gpu(layers, lm_head, tgpu)
+  end
 
   ms_per_tok = (decode_ns.to_f64 / 1000000.0) / timed_steps.to_f64
   tok_s = 1000.0 / ms_per_tok
@@ -1134,10 +1324,21 @@ def run_transformer_eval_suite(
   cfg: TransformerConfig,
   prefill_toks: Usize,
   bench_toks: Usize,
-  threads: I32
+  threads: I32,
+  device_index: I32 = -1,
+  cpu_only: Bool = false
 ) -> TransformerEvalSuite
   qpool = QuantPool.new(threads)
   defer qpool.shutdown()
+
+  tgpu: TensorGpu? = nil
+  backend_lbl = "CPU (SIMD)"
+  if !cpu_only
+    tgpu = gpu.open_tensor_gpu(device_index)
+    if tgpu != nil
+      backend_lbl = tgpu.backend_label()
+    end
+  end
 
   dim = cfg.dim
   hidden_dim = cfg.hidden_dim
@@ -1145,8 +1346,9 @@ def run_transformer_eval_suite(
 
   rng: U64 = 0x517CC1B727220A95.to_u64
 
-  # Build one base F32 weight template layer at a time, cloning across F32 / Q8_K_REP / Q4_K_REP
+  # Build one base F32 weight template layer at a time, cloning across F32 / HLT1 / Q8_K_REP / Q4_K_REP
   f32_layers = Array[TransformerLayerWeights].new()
+  hlt1_layers = Array[TransformerLayerWeights].new()
   q8_layers = Array[TransformerLayerWeights].new()
   q4_layers = Array[TransformerLayerWeights].new()
 
@@ -1169,10 +1371,14 @@ def run_transformer_eval_suite(
     fill_scaled_norm_weights(an_f, &rng, 1.0.to_f32)
     fill_scaled_norm_weights(fn_f, &rng, 1.0.to_f32)
 
+    an_h = Heap.alloc_slice[F32](dim)
+    fn_h = Heap.alloc_slice[F32](dim)
     an_q8 = Heap.alloc_slice[F32](dim)
     fn_q8 = Heap.alloc_slice[F32](dim)
     an_q4 = Heap.alloc_slice[F32](dim)
     fn_q4 = Heap.alloc_slice[F32](dim)
+    copy_f32(an_h.ptr, an_f.ptr, dim)
+    copy_f32(fn_h.ptr, fn_f.ptr, dim)
     copy_f32(an_q8.ptr, an_f.ptr, dim)
     copy_f32(fn_q8.ptr, fn_f.ptr, dim)
     copy_f32(an_q4.ptr, an_f.ptr, dim)
@@ -1180,40 +1386,48 @@ def run_transformer_eval_suite(
 
     fill_scaled_proj_f32(w_sq, dim, dim, &rng, 0.8)
     wq_f = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_f32, qpool)
+    wq_h = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_hlt1, qpool)
     wq_8 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q8k_rep, qpool)
     wq_4 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q4k_rep, qpool)
 
     fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
     wk_f = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_f32, qpool)
+    wk_h = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_hlt1, qpool)
     wk_8 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q8k_rep, qpool)
     wk_4 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q4k_rep, qpool)
 
     fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
     wv_f = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_f32, qpool)
+    wv_h = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_hlt1, qpool)
     wv_8 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q8k_rep, qpool)
     wv_4 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q4k_rep, qpool)
 
     fill_scaled_proj_f32(w_sq, dim, dim, &rng, 0.5)
     wo_f = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_f32, qpool)
+    wo_h = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_hlt1, qpool)
     wo_8 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q8k_rep, qpool)
     wo_4 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q4k_rep, qpool)
 
     fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
     w1_f = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_f32, qpool)
+    w1_h = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_hlt1, qpool)
     w1_8 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q8k_rep, qpool)
     w1_4 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q4k_rep, qpool)
 
     fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
     w3_f = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_f32, qpool)
+    w3_h = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_hlt1, qpool)
     w3_8 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q8k_rep, qpool)
     w3_4 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q4k_rep, qpool)
 
     fill_scaled_proj_f32(w_sd, dim, hidden_dim, &rng, 0.5)
     w2_f = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_f32, qpool)
+    w2_h = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_hlt1, qpool)
     w2_8 = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_q8k_rep, qpool)
     w2_4 = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_q4k_rep, qpool)
 
     f32_layers.push(TransformerLayerWeights.new(an_f, fn_f, wq_f, wk_f, wv_f, wo_f, w1_f, w3_f, w2_f))
+    hlt1_layers.push(TransformerLayerWeights.new(an_h, fn_h, wq_h, wk_h, wv_h, wo_h, w1_h, w3_h, w2_h))
     q8_layers.push(TransformerLayerWeights.new(an_q8, fn_q8, wq_8, wk_8, wv_8, wo_8, w1_8, w3_8, w2_8))
     q4_layers.push(TransformerLayerWeights.new(an_q4, fn_q4, wq_4, wk_4, wv_4, wo_4, w1_4, w3_4, w2_4))
 
@@ -1223,48 +1437,62 @@ def run_transformer_eval_suite(
 
   on_f = Heap.alloc_slice[F32](dim)
   fill_scaled_norm_weights(on_f, &rng, 1.0.to_f32)
+  on_h = Heap.alloc_slice[F32](dim)
   on_8 = Heap.alloc_slice[F32](dim)
   on_4 = Heap.alloc_slice[F32](dim)
+  copy_f32(on_h.ptr, on_f.ptr, dim)
   copy_f32(on_8.ptr, on_f.ptr, dim)
   copy_f32(on_4.ptr, on_f.ptr, dim)
 
   fill_scaled_proj_f32(w_sv, cfg.vocab_size, dim, &rng, 1.2)
   lm_f = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_f32, qpool)
+  lm_h = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_hlt1, qpool)
   lm_8 = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_q8k_rep, qpool)
   lm_4 = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_q4k_rep, qpool)
 
   h_f = Heap.alloc_slice[F32](dim)
+  h_h = Heap.alloc_slice[F32](dim)
   h_8 = Heap.alloc_slice[F32](dim)
   h_4 = Heap.alloc_slice[F32](dim)
   l_f = Heap.alloc_slice[F32](cfg.vocab_size)
+  l_h = Heap.alloc_slice[F32](cfg.vocab_size)
   l_8 = Heap.alloc_slice[F32](cfg.vocab_size)
   l_4 = Heap.alloc_slice[F32](cfg.vocab_size)
   defer Heap.free_slice(h_f)
+  defer Heap.free_slice(h_h)
   defer Heap.free_slice(h_8)
   defer Heap.free_slice(h_4)
   defer Heap.free_slice(l_f)
+  defer Heap.free_slice(l_h)
   defer Heap.free_slice(l_8)
   defer Heap.free_slice(l_4)
 
   eval_seed: U64 = 0xDEADBEEFCAFEBABE.to_u64
-  r_f = eval_one_model_mode(cfg, f32_layers, on_f, lm_f, quant.gemv_mode_f32, qpool, prefill_toks, bench_toks, eval_seed, h_f, l_f, nil, nil, 0)
-  r_8 = eval_one_model_mode(cfg, q8_layers, on_8, lm_8, quant.gemv_mode_q8k_rep, qpool, prefill_toks, bench_toks, eval_seed, h_8, l_8, h_f, l_f, r_f.top1_token)
-  r_4 = eval_one_model_mode(cfg, q4_layers, on_4, lm_4, quant.gemv_mode_q4k_rep, qpool, prefill_toks, bench_toks, eval_seed, h_4, l_4, h_f, l_f, r_f.top1_token)
+  r_f = eval_one_model_mode(cfg, f32_layers, on_f, lm_f, quant.gemv_mode_f32, qpool, prefill_toks, bench_toks, eval_seed, h_f, l_f, nil, nil, 0, tgpu)
+  r_h = eval_one_model_mode(cfg, hlt1_layers, on_h, lm_h, quant.gemv_mode_hlt1, qpool, prefill_toks, bench_toks, eval_seed, h_h, l_h, h_f, l_f, r_f.top1_token, tgpu)
+  r_8 = eval_one_model_mode(cfg, q8_layers, on_8, lm_8, quant.gemv_mode_q8k_rep, qpool, prefill_toks, bench_toks, eval_seed, h_8, l_8, h_f, l_f, r_f.top1_token, tgpu)
+  r_4 = eval_one_model_mode(cfg, q4_layers, on_4, lm_4, quant.gemv_mode_q4k_rep, qpool, prefill_toks, bench_toks, eval_seed, h_4, l_4, h_f, l_f, r_f.top1_token, tgpu)
 
   # Free weight buffers cleanly
   li = 0
   while li < f32_layers.len
     f32_layers[li].free_mem()
+    hlt1_layers[li].free_mem()
     q8_layers[li].free_mem()
     q4_layers[li].free_mem()
     li += 1
   end
   Heap.free_slice(on_f)
+  Heap.free_slice(on_h)
   Heap.free_slice(on_8)
   Heap.free_slice(on_4)
   lm_f.free_mem()
+  lm_h.free_mem()
   lm_8.free_mem()
   lm_4.free_mem()
+  if tgpu != nil
+    tgpu.destroy()
+  end
 
-  TransformerEvalSuite.new(total_params, r_f, r_8, r_4)
+  TransformerEvalSuite.new(total_params, r_f, r_8, r_4, backend_lbl, r_h)
 end

@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **`HLG2` fast GPU lossless kernel, single-submit `GpuGraph`, VRAM auto-fill planner, and `qwen3_moe` hybrid streaming runtime (`src/gpu.hln`, `src/gpu_graph.hln`, `src/vram_planner.hln`, `src/qwen3_moe.hln`, `src/lib.hln`):**
+  - Switched `TensorGpu.get_gemv_pipeline(gemv_mode_hlt1)` to `hlgpu`'s software-pipelined `kernel_gemv_hlg2_f32_builder(64, 1, false)` (pure Vulkan 1.1 core, `OpBitCount`, bit-exact `max_diff=0`).
+  - Added single-submit resident-VRAM Transformer forward graph (`GpuGraph`, `open_gpu_graph`, custom SPIR-V `rmsnorm`, paired/NeoX `rope_kv_write`, single-pass online-softmax `gqa_attn_decode`, `vec_add_inplace`, `swiglu_inplace`, and parallel `argmax`) keeping all activations and KV cache in VRAM (`1` Vulkan submit per token up to 9 uniform layers, automatic chunked flush beyond 64 descriptor sets on deeper models).
+  - Added deterministic VRAM auto-fill mixed-precision planner (`plan_vram_allocation`, `classify_tensor_sensitivity`, `format_vram_plan_summary`) plus bit-exact modular-subtraction/XOR `HLG1` `BF16` residual codecs (`encode_bf16_residual_hlg1`, `reconstruct_bf16_from_residual_hlg1`).
+  - Added `qwen3_moe` config parser, `.safetensors`/`.hlt` loader (`load_qwen3_moe_weights` with QK-Norm, Neox RoPE, softmax top-k routing, and `--lossless-heads`), and hybrid LRU VRAM expert cache (`MoeExpertCache` + `MoeLruTracker`) with automatic parallel CPU `QuantPool` cold-miss fallback.
+  - Added tests in `tests/gpu_graph_test.hln`, `tests/vram_planner_test.hln`, and `tests/qwen3_moe_test.hln`.
+- Patent-clean compressed-domain lossless `BF16` inference (`gemv_mode_hlt1` / `HLG1`), mixed-precision `--lossless-heads`, and direct `.hlt` (`HLTS`) archive loading (`src/quant.hln`, `src/gpu.hln`, `src/model.hln`, `src/safetensors.hln`, `src/weights.hln`, `src/nemotron.hln`, `src/lib.hln`, `src/main.hln`):
+  - Added the `HLG1` 256-weight super-block codec (`pack_hlg1_from_bf16`, `pack_hlg1_from_f32`, `unpack_hlg1_to_bf16`, `dequantize_hlg1`) using classical fixed-width 2-bit/3-bit bit-planar palette LUT indexing, SWAR `popcount` escape prefix offsets, and O(1) zero-block skipping (`~72.6%` of `BF16` on dense Gaussian weights, bit-exact across `-0.0`, subnormals, and normals) with zero variable-length Huffman trees or ANS state machines on the inference path.
+  - Wired `gemv_mode_hlt1` across Vulkan GPU (`TensorGpu.upload_weights_hlt1`, `gemv_hlt1`, `kernel_gemv_hlt1_f32`) and scalar CPU backup (`gemv_hlg1_f32_range` in `QuantPool`), added `gemv_resident_e2e_bench_ms`, `gemv_sweep_kernel_bench_ms`, and `gemv_sweep_e2e_bench_ms` on `TensorGpu` for separating pure-shader vs host-synchronized and cold-VRAM timings, and added `--quant hlt1` and `--lossless-heads` (keeping `lm_head` and MoE router gates in lossless compressed `BF16` while body layers run `Q4_K_REP` or other quantized modes).
+  - Enabled direct `.hlt` (`HLTS`) checkpoint loading (`scan_hlts_records`, `read_shard_tensor_f32`, `read_shard_linear`, and `.hlt` shard resolution in `resolve_safetensors_shards`) in `load_transformer_weights` and `load_nemotron_weights`, loading pre-quantized `.hlt` records directly into `LinearStorage` without dequantizing/re-quantizing and packing lossless `HLT1` `BF16` records straight into `HLG1` without an intermediate `F32` round-trip.
+  - Added `HLT1` to `hltensor bench-model` and `test_hlg1_lossless_cpu_and_gpu_gemv` plus direct-`.hlt` inference tests in `tests/hltensor_test.hln`.
+- Multi-vendor GPU discovery and GPU-first execution with automatic CPU SIMD backup (`src/gpu.hln`, `src/model.hln`, `src/sample.hln`, `src/nemotron.hln`, `src/lib.hln`, `src/main.hln`):
+  - Added `TensorGpuDeviceInfo`, `list_tensor_gpus`, `score_tensor_gpu`, and `select_best_tensor_gpu_index` to enumerate Vulkan compute GPUs across NVIDIA, AMD, Intel, Apple, Qualcomm, ARM, and other vendors, ranking discrete GPUs above integrated GPUs and breaking ties by device-local VRAM while excluding software/CPU/virtual devices (`llvmpipe`, Mesa `0x10005`, `Virtual GPU`) from auto-selection.
+  - Updated `open_tensor_gpu(device_index = -1, allow_software = false)` to fall through across remaining hardware GPUs on init failure before returning `nil` for CPU fallback, and added VRAM budget tracking (85% of reported VRAM), `upload_weights_mode`, `release_weight_buffer`, `can_gemv`, `vendor_name`, `vram_bytes`, `is_hardware_gpu`, and `backend_label` on `TensorGpu`.
+  - Wired optional resident GPU weight attachment and automatic per-matrix CPU fallback into `LinearStorage`, `run_linear`, `forward_token`, `TransformerSession`, `NemotronState`, `nemotron_forward_token`, and `run_transformer_eval_suite`.
+  - Added `hltensor gpus` CLI subcommand and `--cpu` / `--gpu <index>` flags to `generate`, `chat`, and `bench-model`, with active backend reporting.
+  - Updated `hltensor/Makefile` `cli` target to build `src/main.hln` via a generated `build/cli/h.toml` so the `hlgpu` path dependency resolves cleanly.
+  - Added `test_gpu_vendor_detection_and_cpu_fallback` in `tests/hltensor_test.hln` covering vendor IDs, multi-vendor ranking, software GPU rejection, and live GPU-first vs CPU-backup `run_linear` parity.
+- Vulkan K-quant GEMV support (`src/gpu.hln`): added `upload_weights_q8_k`, `upload_weights_q4_k`, `upload_weights_q8_k_rep`, `upload_weights_q4_k_rep`, and matching `gemv_q8_k`, `gemv_q4_k`, `gemv_q8_k_rep`, `gemv_q4_k_rep` methods wired into `gemv_resident` and `gemv_resident_bench_ms`, plus live GPU parity tests against CPU references in `tests/hltensor_test.hln`.
+
+### Changed & Optimized
+- Reused persistent growable GPU activation buffers (`act_x_buf`, `act_y_buf`) inside `TensorGpu` (`ensure_act_buffers`, `get_gemv_pipeline`) across `gemv_resident` and `gemv_resident_bench_ms` calls instead of allocating and destroying staging buffers on every GEMV dispatch.
+
 ## 0.3.0
 
 ### License

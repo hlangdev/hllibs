@@ -1,0 +1,1644 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Qwen3-MoE (qwen3_moe) decoder architecture loader and hybrid VRAM/DDR5 expert streaming runtime.
+# Supports QK-Norm, NeoX RoPE, GQA attention, softmax top-k routing, pinned non-expert weights
+# in VRAM, a fixed-budget LRU VRAM cache for routed experts, and parallel CPU QuantPool execution
+# on cold-miss experts.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/math" as math
+import "std/path" as path
+import "std/result" as result
+import "std/str" as str
+import plane
+import model
+import quant
+import safetensors
+import weights
+import gpu
+
+def empty_moe_linear() -> LinearStorage
+  LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+end
+
+def contains_usize_val(arr: Array[Usize], v: Usize) -> Bool
+  i: Usize = 0
+  while i < arr.len
+    if arr[i] == v
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def push_unique_usize(arr: Array[Usize], v: Usize) -> Void
+  if !contains_usize_val(arr, v)
+    arr.push(v)
+  end
+end
+
+@[nogc]
+def moe_expert_key(layer_idx: Usize, expert_idx: Usize) -> U64
+  (layer_idx.to_u64 << 32) | (expert_idx.to_u64 & 0xFFFFFFFF.to_u64)
+end
+
+def linear_gpu_bytes(mat: LinearStorage, fallback_mode: I32) -> U64
+  if mat.rows == 0 or mat.cols == 0
+    return 0
+  end
+  eff = fallback_mode
+  if mat.eff_mode >= 0
+    eff = mat.eff_mode
+  end
+  if eff == quant.gemv_mode_f32
+    return (mat.rows * mat.cols * 4).to_u64
+  end
+  mat.q_data.len.to_u64
+end
+
+class Qwen3MoeConfig
+  dim: Usize
+  n_layers: Usize
+  n_heads: Usize
+  n_kv_heads: Usize
+  head_dim: Usize
+  vocab_size: Usize
+  max_seq: Usize
+  rms_norm_eps: F64
+  rope_theta: F64
+  intermediate_size: Usize
+  num_experts: Usize
+  num_experts_per_tok: Usize
+  moe_intermediate_size: Usize
+  norm_topk_prob: Bool
+  decoder_sparse_step: Usize
+  mlp_only_layers: Array[Usize]
+  tie_word_embeddings: Bool
+  bos_token_id: I64
+  eos_token_ids: Array[Usize]
+
+  def initialize(
+      @dim: Usize,
+      @n_layers: Usize,
+      @n_heads: Usize,
+      @n_kv_heads: Usize,
+      @head_dim: Usize,
+      @vocab_size: Usize,
+      @max_seq: Usize,
+      @rms_norm_eps: F64,
+      @rope_theta: F64,
+      @intermediate_size: Usize,
+      @num_experts: Usize,
+      @num_experts_per_tok: Usize,
+      @moe_intermediate_size: Usize,
+      @norm_topk_prob: Bool,
+      @decoder_sparse_step: Usize,
+      @mlp_only_layers: Array[Usize],
+      @tie_word_embeddings: Bool,
+      @bos_token_id: I64,
+      @eos_token_ids: Array[Usize]
+    )
+  end
+
+  def q_dim() -> Usize
+    @n_heads * @head_dim
+  end
+
+  def kv_dim() -> Usize
+    @n_kv_heads * @head_dim
+  end
+
+  def dense_hidden_size() -> Usize
+    if @intermediate_size > 0
+      return @intermediate_size
+    end
+    @moe_intermediate_size
+  end
+
+  def is_moe_layer(layer_idx: Usize) -> Bool
+    if contains_usize_val(@mlp_only_layers, layer_idx)
+      return false
+    end
+    if @num_experts == 0 or @decoder_sparse_step == 0
+      return false
+    end
+    ((layer_idx + 1) % @decoder_sparse_step) == 0
+  end
+
+  def moe_layer_count() -> Usize
+    cnt: Usize = 0
+    li: Usize = 0
+    while li < @n_layers
+      if self.is_moe_layer(li)
+        cnt += 1
+      end
+      li += 1
+    end
+    cnt
+  end
+end
+
+def parse_qwen3_moe_config_json(src: String, max_ctx: Usize = 0) -> Result[Qwen3MoeConfig, String]
+  root = json.parse(src)?
+  dim_opt = json.obj_get_i64(root, "hidden_size")
+  layers_opt = json.obj_get_i64(root, "num_hidden_layers")
+  heads_opt = json.obj_get_i64(root, "num_attention_heads")
+  vocab_opt = json.obj_get_i64(root, "vocab_size")
+  if dim_opt == nil or dim_opt <= 0
+    return Result[Qwen3MoeConfig, String].err("qwen3_moe config missing valid 'hidden_size'")
+  end
+  if layers_opt == nil or layers_opt <= 0
+    return Result[Qwen3MoeConfig, String].err("qwen3_moe config missing valid 'num_hidden_layers'")
+  end
+  if heads_opt == nil or heads_opt <= 0
+    return Result[Qwen3MoeConfig, String].err("qwen3_moe config missing valid 'num_attention_heads'")
+  end
+  if vocab_opt == nil or vocab_opt <= 0
+    return Result[Qwen3MoeConfig, String].err("qwen3_moe config missing valid 'vocab_size'")
+  end
+
+  dim = dim_opt.to_usize
+  n_layers = layers_opt.to_usize
+  n_heads = heads_opt.to_usize
+  vocab_size = vocab_opt.to_usize
+
+  n_kv_heads = n_heads
+  kv_opt = json.obj_get_i64(root, "num_key_value_heads")
+  if kv_opt != nil and kv_opt > 0
+    n_kv_heads = kv_opt.to_usize
+  end
+
+  head_dim: Usize = 0
+  hd_opt = json.obj_get_i64(root, "head_dim")
+  if hd_opt != nil and hd_opt > 0
+    head_dim = hd_opt.to_usize
+  elsif (dim % n_heads) == 0
+    head_dim = dim / n_heads
+  else
+    return Result[Qwen3MoeConfig, String].err("qwen3_moe hidden_size (#{dim}) not divisible by num_attention_heads (#{n_heads})")
+  end
+
+  model_max_seq: Usize = 4096
+  ms_opt = json.obj_get_i64(root, "max_position_embeddings")
+  if ms_opt != nil and ms_opt > 0
+    model_max_seq = ms_opt.to_usize
+  end
+  max_seq = model_max_seq
+  if max_ctx > 0
+    if max_ctx < max_seq
+      max_seq = max_ctx
+    end
+  elsif max_seq > 8192
+    max_seq = 8192
+  end
+
+  rms_eps = 0.000001
+  eps_opt = weights.obj_get_num_f64(root, "rms_norm_eps")
+  if eps_opt != nil and eps_opt > 0.0
+    rms_eps = eps_opt
+  end
+
+  rope_theta = 1000000.0
+  rt_opt = weights.obj_get_num_f64(root, "rope_theta")
+  if rt_opt != nil and rt_opt > 0.0
+    rope_theta = rt_opt
+  end
+
+  inter_sz: Usize = 0
+  int_opt = json.obj_get_i64(root, "intermediate_size")
+  if int_opt != nil and int_opt > 0
+    inter_sz = int_opt.to_usize
+  end
+
+  n_exp: Usize = 0
+  exp_opt = json.obj_get_i64(root, "num_experts")
+  if exp_opt != nil and exp_opt >= 0
+    n_exp = exp_opt.to_usize
+  end
+
+  top_k: Usize = 0
+  tk_opt = json.obj_get_i64(root, "num_experts_per_tok")
+  if tk_opt != nil and tk_opt >= 0
+    top_k = tk_opt.to_usize
+  elsif n_exp > 0
+    top_k = 8
+    if top_k > n_exp
+      top_k = n_exp
+    end
+  end
+
+  moe_inter: Usize = 0
+  mi_opt = json.obj_get_i64(root, "moe_intermediate_size")
+  if mi_opt != nil and mi_opt > 0
+    moe_inter = mi_opt.to_usize
+  end
+
+  norm_tk = json.obj_get_bool(root, "norm_topk_prob") ?? true
+
+  sparse_step: Usize = 1
+  ss_opt = json.obj_get_i64(root, "decoder_sparse_step")
+  if ss_opt != nil and ss_opt > 0
+    sparse_step = ss_opt.to_usize
+  end
+
+  mlp_only = Array[Usize].new()
+  mo_v = json.obj_get(root, "mlp_only_layers")
+  if mo_v != nil
+    mo_arr = json.as_arr(mo_v)
+    if mo_arr != nil
+      i: Usize = 0
+      while i < mo_arr.len
+        lv = json.as_i64(mo_arr[i])
+        if lv != nil and lv >= 0
+          push_unique_usize(mlp_only, lv.to_usize)
+        end
+        i += 1
+      end
+    end
+  end
+
+  tied = json.obj_get_bool(root, "tie_word_embeddings") ?? false
+  bos_id: I64 = -1
+  bos_opt = json.obj_get_i64(root, "bos_token_id")
+  if bos_opt != nil and bos_opt >= 0
+    bos_id = bos_opt
+  end
+
+  eos_ids = Array[Usize].new()
+  ev = json.obj_get(root, "eos_token_id")
+  if ev != nil
+    s_eos = json.as_i64(ev)
+    if s_eos != nil and s_eos >= 0
+      push_unique_usize(eos_ids, s_eos.to_usize)
+    else
+      earr = json.as_arr(ev)
+      if earr != nil
+        ei: Usize = 0
+        while ei < earr.len
+          item = json.as_i64(earr[ei])
+          if item != nil and item >= 0
+            push_unique_usize(eos_ids, item.to_usize)
+          end
+          ei += 1
+        end
+      end
+    end
+  end
+
+  Result[Qwen3MoeConfig, String].ok(
+    Qwen3MoeConfig.new(
+      dim, n_layers, n_heads, n_kv_heads, head_dim, vocab_size, max_seq,
+      rms_eps, rope_theta, inter_sz, n_exp, top_k, moe_inter,
+      norm_tk, sparse_step, mlp_only, tied, bos_id, eos_ids
+    )
+  )
+end
+
+# Numerically stable softmax top-k MoE routing.
+# Writes full softmax probabilities into `probs[0..n_experts]`, selects the top-k experts
+# in descending probability order (breaking ties toward lower expert index), and optionally
+# renormalizes selected weights to sum to 1.0 when `norm_topk_prob` is true.
+@[nogc]
+def moe_route_softmax_topk(
+  logits: Ptr[F32],
+  probs: Ptr[F32],
+  n_experts: Usize,
+  top_k: Usize,
+  norm_topk_prob: Bool,
+  out_idx: Ptr[Usize],
+  out_w: Ptr[F32]
+) -> Usize
+  if n_experts == 0 or top_k == 0
+    return 0
+  end
+  k = top_k
+  if k > n_experts
+    k = n_experts
+  end
+
+  model.copy_f32(probs, logits, n_experts)
+  model.softmax_inplace(probs, n_experts)
+
+  w_sum: F64 = 0.0
+  sel: Usize = 0
+  while sel < k
+    best_i: Usize = 0
+    best_p: F32 = -1.0.to_f32
+    found = false
+    j: Usize = 0
+    while j < n_experts
+      used = false
+      u: Usize = 0
+      while u < sel
+        if out_idx[u] == j
+          used = true
+          break
+        end
+        u += 1
+      end
+      if !used
+        pj = probs[j]
+        if !found or pj > best_p
+          best_p = pj
+          best_i = j
+          found = true
+        end
+      end
+      j += 1
+    end
+    out_idx[sel] = best_i
+    out_w[sel] = best_p
+    w_sum += best_p.to_f64
+    sel += 1
+  end
+
+  if norm_topk_prob and w_sum > 0.0
+    inv = 1.0 / w_sum
+    s: Usize = 0
+    while s < k
+      out_w[s] = (out_w[s].to_f64 * inv).to_f32
+      s += 1
+    end
+  end
+  k
+end
+
+# Pure LRU metadata entry for budget accounting and testing without a GPU.
+class MoeLruEntry
+  key: U64
+  layer_idx: Usize
+  expert_idx: Usize
+  bytes: U64
+  last_used: U64
+
+  def initialize(@key: U64, @layer_idx: Usize, @expert_idx: Usize, @bytes: U64, @last_used: U64)
+  end
+end
+
+# Fixed-budget LRU metadata tracker for (layer_idx, expert_idx) slots.
+class MoeLruTracker
+  budget_bytes: U64
+  vram_used_bytes: U64
+  tick: U64
+  hits: U64
+  misses: U64
+  evictions: U64
+  promotions: U64
+  entries: Array[MoeLruEntry]
+
+  def initialize(@budget_bytes: U64)
+    @vram_used_bytes = 0
+    @tick = 0
+    @hits = 0
+    @misses = 0
+    @evictions = 0
+    @promotions = 0
+    @entries = Array[MoeLruEntry].new()
+  end
+
+  def next_tick() -> U64
+    @tick += 1
+    @tick
+  end
+
+  def find_index(key: U64) -> I64
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].key == key
+        return i.to_i64
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def contains(layer_idx: Usize, expert_idx: Usize) -> Bool
+    self.find_index(moe_expert_key(layer_idx, expert_idx)) >= 0
+  end
+
+  def can_admit(bytes: U64) -> Bool
+    bytes > 0 and @budget_bytes > 0 and bytes <= @budget_bytes
+  end
+
+  def remaining_bytes() -> U64
+    if @vram_used_bytes >= @budget_bytes
+      return 0
+    end
+    @budget_bytes - @vram_used_bytes
+  end
+
+  def next_victim_index() -> I64
+    if @entries.len == 0
+      return -1
+    end
+    best_idx: Usize = 0
+    best_tick = @entries[0].last_used
+    i: Usize = 1
+    while i < @entries.len
+      if @entries[i].last_used < best_tick
+        best_tick = @entries[i].last_used
+        best_idx = i
+      end
+      i += 1
+    end
+    best_idx.to_i64
+  end
+
+  def touch_hit_at(idx: Usize) -> Void
+    @entries[idx].last_used = self.next_tick()
+    @hits += 1
+  end
+
+  def touch_hit(layer_idx: Usize, expert_idx: Usize) -> Bool
+    idx = self.find_index(moe_expert_key(layer_idx, expert_idx))
+    if idx < 0
+      return false
+    end
+    self.touch_hit_at(idx.to_usize)
+    true
+  end
+
+  def record_miss() -> Void
+    @misses += 1
+  end
+
+  def remove_at_swap(idx: Usize, count_eviction: Bool) -> MoeLruEntry
+    removed = @entries[idx]
+    last = @entries.len - 1
+    if idx < last
+      @entries[idx] = @entries[last]
+    end
+    _ = @entries.pop()
+    if removed.bytes <= @vram_used_bytes
+      @vram_used_bytes -= removed.bytes
+    else
+      @vram_used_bytes = 0
+    end
+    if count_eviction
+      @evictions += 1
+    end
+    removed
+  end
+
+  def evict_one() -> MoeLruEntry?
+    vic = self.next_victim_index()
+    if vic < 0
+      return nil
+    end
+    self.remove_at_swap(vic.to_usize, true)
+  end
+
+  def push_entry(layer_idx: Usize, expert_idx: Usize, bytes: U64) -> Void
+    key = moe_expert_key(layer_idx, expert_idx)
+    @entries.push(MoeLruEntry.new(key, layer_idx, expert_idx, bytes, self.next_tick()))
+    @vram_used_bytes += bytes
+    @promotions += 1
+  end
+
+  # Admit a metadata slot under the byte budget, appending any evicted victims to `evicted_out`.
+  # Returns true if the slot is now resident (hit or newly promoted), false if it cannot fit.
+  def admit_metadata(layer_idx: Usize, expert_idx: Usize, bytes: U64, evicted_out: Array[MoeLruEntry]) -> Bool
+    key = moe_expert_key(layer_idx, expert_idx)
+    existing = self.find_index(key)
+    if existing >= 0
+      self.touch_hit_at(existing.to_usize)
+      return true
+    end
+    @misses += 1
+    if !self.can_admit(bytes)
+      return false
+    end
+    while @entries.len > 0 and self.remaining_bytes() < bytes
+      vic = self.evict_one()
+      if vic != nil
+        evicted_out.push(vic)
+      else
+        break
+      end
+    end
+    if self.remaining_bytes() < bytes
+      return false
+    end
+    self.push_entry(layer_idx, expert_idx, bytes)
+    true
+  end
+
+  def clear_entries() -> Void
+    while @entries.len > 0
+      _ = @entries.pop()
+    end
+    @vram_used_bytes = 0
+  end
+
+  def reset_stats() -> Void
+    @hits = 0
+    @misses = 0
+    @evictions = 0
+    @promotions = 0
+  end
+end
+
+class Qwen3MoeExpertWeights
+  gate_proj: LinearStorage
+  up_proj: LinearStorage
+  down_proj: LinearStorage
+
+  def initialize(@gate_proj: LinearStorage, @up_proj: LinearStorage, @down_proj: LinearStorage)
+  end
+
+  def is_ready() -> Bool
+    @gate_proj.rows > 0 and @gate_proj.cols > 0 and @up_proj.rows > 0 and @up_proj.cols > 0 and @down_proj.rows > 0 and @down_proj.cols > 0
+  end
+
+  def byte_len() -> I64
+    @gate_proj.byte_len() + @up_proj.byte_len() + @down_proj.byte_len()
+  end
+
+  def gpu_byte_estimate(fallback_mode: I32) -> U64
+    linear_gpu_bytes(@gate_proj, fallback_mode) + linear_gpu_bytes(@up_proj, fallback_mode) + linear_gpu_bytes(@down_proj, fallback_mode)
+  end
+
+  def can_run_gpu(tgpu: TensorGpu, fallback_mode: I32) -> Bool
+    if !self.is_ready() or !tgpu.is_valid()
+      return false
+    end
+    gm = fallback_mode
+    if @gate_proj.eff_mode >= 0
+      gm = @gate_proj.eff_mode
+    end
+    um = fallback_mode
+    if @up_proj.eff_mode >= 0
+      um = @up_proj.eff_mode
+    end
+    dm = fallback_mode
+    if @down_proj.eff_mode >= 0
+      dm = @down_proj.eff_mode
+    end
+    tgpu.can_gemv(gm, @gate_proj.rows, @gate_proj.cols) and tgpu.can_gemv(um, @up_proj.rows, @up_proj.cols) and tgpu.can_gemv(dm, @down_proj.rows, @down_proj.cols)
+  end
+
+  def free_mem() -> Void
+    @gate_proj.free_mem()
+    @up_proj.free_mem()
+    @down_proj.free_mem()
+  end
+end
+
+class MoeCachedExpert
+  layer_idx: Usize
+  expert_idx: Usize
+  gate_buf: GpuWeightBuffer
+  up_buf: GpuWeightBuffer
+  down_buf: GpuWeightBuffer
+  byte_size: U64
+
+  def initialize(
+      @layer_idx: Usize,
+      @expert_idx: Usize,
+      @gate_buf: GpuWeightBuffer,
+      @up_buf: GpuWeightBuffer,
+      @down_buf: GpuWeightBuffer,
+      @byte_size: U64
+    )
+  end
+
+  def release(tgpu: TensorGpu?) -> Void
+    if tgpu != nil
+      tgpu.release_weight_buffer(@gate_buf)
+      tgpu.release_weight_buffer(@up_buf)
+      tgpu.release_weight_buffer(@down_buf)
+    else
+      @gate_buf.destroy()
+      @up_buf.destroy()
+      @down_buf.destroy()
+    end
+  end
+end
+
+# Fixed-VRAM-budget LRU cache holding GpuWeightBuffer triples (gate_proj, up_proj, down_proj)
+# for hot routed experts. Cold-miss experts that do not fit or fail to upload fall back to CPU.
+class MoeExpertCache
+  tracker: MoeLruTracker
+  slots: Array[MoeCachedExpert]
+
+  def initialize(budget_bytes: U64)
+    @tracker = MoeLruTracker.new(budget_bytes)
+    @slots = Array[MoeCachedExpert].new()
+  end
+
+  def budget_bytes() -> U64
+    @tracker.budget_bytes
+  end
+
+  def vram_used_bytes() -> U64
+    @tracker.vram_used_bytes
+  end
+
+  def hits() -> U64
+    @tracker.hits
+  end
+
+  def misses() -> U64
+    @tracker.misses
+  end
+
+  def evictions() -> U64
+    @tracker.evictions
+  end
+
+  def promotions() -> U64
+    @tracker.promotions
+  end
+
+  def resident_count() -> Usize
+    @slots.len
+  end
+
+  def contains(layer_idx: Usize, expert_idx: Usize) -> Bool
+    @tracker.contains(layer_idx, expert_idx)
+  end
+
+  def set_budget(new_budget_bytes: U64, tgpu: TensorGpu?) -> Void
+    @tracker.budget_bytes = new_budget_bytes
+    while @slots.len > 0 and @tracker.vram_used_bytes > @tracker.budget_bytes
+      self.evict_lru_slot(tgpu)
+    end
+  end
+
+  def evict_lru_slot(tgpu: TensorGpu?) -> Bool
+    vic = @tracker.next_victim_index()
+    if vic < 0
+      return false
+    end
+    idx = vic.to_usize
+    slot = @slots[idx]
+    slot.release(tgpu)
+    last = @slots.len - 1
+    if idx < last
+      @slots[idx] = @slots[last]
+    end
+    _ = @slots.pop()
+    _ = @tracker.remove_at_swap(idx, true)
+    true
+  end
+
+  def get_or_promote(
+      tgpu: TensorGpu,
+      layer_idx: Usize,
+      expert_idx: Usize,
+      ex: Qwen3MoeExpertWeights,
+      fallback_mode: I32
+    ) -> MoeCachedExpert?
+    key = moe_expert_key(layer_idx, expert_idx)
+    idx = @tracker.find_index(key)
+    if idx >= 0
+      @tracker.touch_hit_at(idx.to_usize)
+      return @slots[idx.to_usize]
+    end
+
+    @tracker.record_miss()
+    if !ex.can_run_gpu(tgpu, fallback_mode)
+      return nil
+    end
+
+    need_bytes = ex.gpu_byte_estimate(fallback_mode)
+    if !@tracker.can_admit(need_bytes)
+      return nil
+    end
+
+    while @slots.len > 0 and (@tracker.remaining_bytes() < need_bytes or !tgpu.can_fit_bytes(need_bytes))
+      if !self.evict_lru_slot(tgpu)
+        break
+      end
+    end
+    if @tracker.remaining_bytes() < need_bytes or !tgpu.can_fit_bytes(need_bytes)
+      return nil
+    end
+
+    gm = fallback_mode
+    if ex.gate_proj.eff_mode >= 0
+      gm = ex.gate_proj.eff_mode
+    end
+    um = fallback_mode
+    if ex.up_proj.eff_mode >= 0
+      um = ex.up_proj.eff_mode
+    end
+    dm = fallback_mode
+    if ex.down_proj.eff_mode >= 0
+      dm = ex.down_proj.eff_mode
+    end
+
+    g_opt = tgpu.upload_weights_mode(ex.gate_proj.f32_data.ptr, ex.gate_proj.q_data.ptr, ex.gate_proj.rows, ex.gate_proj.cols, gm, ex.gate_proj.q_data.len)
+    if g_opt == nil
+      return nil
+    end
+    g_buf = g_opt
+
+    u_opt = tgpu.upload_weights_mode(ex.up_proj.f32_data.ptr, ex.up_proj.q_data.ptr, ex.up_proj.rows, ex.up_proj.cols, um, ex.up_proj.q_data.len)
+    if u_opt == nil
+      tgpu.release_weight_buffer(g_buf)
+      return nil
+    end
+    u_buf = u_opt
+
+    d_opt = tgpu.upload_weights_mode(ex.down_proj.f32_data.ptr, ex.down_proj.q_data.ptr, ex.down_proj.rows, ex.down_proj.cols, dm, ex.down_proj.q_data.len)
+    if d_opt == nil
+      tgpu.release_weight_buffer(g_buf)
+      tgpu.release_weight_buffer(u_buf)
+      return nil
+    end
+    d_buf = d_opt
+
+    actual_bytes = g_buf.size_bytes() + u_buf.size_bytes() + d_buf.size_bytes()
+    if actual_bytes > @tracker.remaining_bytes()
+      tgpu.release_weight_buffer(g_buf)
+      tgpu.release_weight_buffer(u_buf)
+      tgpu.release_weight_buffer(d_buf)
+      return nil
+    end
+
+    slot = MoeCachedExpert.new(layer_idx, expert_idx, g_buf, u_buf, d_buf, actual_bytes)
+    @slots.push(slot)
+    @tracker.push_entry(layer_idx, expert_idx, actual_bytes)
+    slot
+  end
+
+  def clear(tgpu: TensorGpu?) -> Void
+    while @slots.len > 0
+      s_opt = @slots.pop()
+      if s_opt != nil
+        s_opt.release(tgpu)
+      end
+    end
+    @tracker.clear_entries()
+  end
+
+  def reset_stats() -> Void
+    @tracker.reset_stats()
+  end
+end
+
+class Qwen3MoeLayerWeights
+  is_moe: Bool
+  attn_norm: Slice[F32]
+  ffn_norm: Slice[F32]
+  wq: LinearStorage
+  wk: LinearStorage
+  wv: LinearStorage
+  wo: LinearStorage
+  q_norm: Slice[F32]
+  k_norm: Slice[F32]
+  # Dense MLP (when !is_moe)
+  dense_gate: LinearStorage
+  dense_up: LinearStorage
+  dense_down: LinearStorage
+  # Sparse MoE (when is_moe)
+  router_gate: LinearStorage
+  experts: Array[Qwen3MoeExpertWeights]
+
+  def initialize(@is_moe: Bool)
+    @attn_norm = Heap.alloc_slice[F32](0)
+    @ffn_norm = Heap.alloc_slice[F32](0)
+    @wq = empty_moe_linear()
+    @wk = empty_moe_linear()
+    @wv = empty_moe_linear()
+    @wo = empty_moe_linear()
+    @q_norm = Heap.alloc_slice[F32](0)
+    @k_norm = Heap.alloc_slice[F32](0)
+    @dense_gate = empty_moe_linear()
+    @dense_up = empty_moe_linear()
+    @dense_down = empty_moe_linear()
+    @router_gate = empty_moe_linear()
+    @experts = Array[Qwen3MoeExpertWeights].new()
+  end
+
+  def byte_len() -> I64
+    b: I64 = (@attn_norm.len + @ffn_norm.len + @q_norm.len + @k_norm.len).to_i64 * 4
+    b += @wq.byte_len() + @wk.byte_len() + @wv.byte_len() + @wo.byte_len()
+    b += @dense_gate.byte_len() + @dense_up.byte_len() + @dense_down.byte_len()
+    b += @router_gate.byte_len()
+    for ex in @experts
+      b += ex.byte_len()
+    end
+    b
+  end
+
+  def free_mem() -> Void
+    if @attn_norm.len > 0
+      Heap.free_slice(@attn_norm)
+    end
+    if @ffn_norm.len > 0
+      Heap.free_slice(@ffn_norm)
+    end
+    if @q_norm.len > 0
+      Heap.free_slice(@q_norm)
+    end
+    if @k_norm.len > 0
+      Heap.free_slice(@k_norm)
+    end
+    @wq.free_mem()
+    @wk.free_mem()
+    @wv.free_mem()
+    @wo.free_mem()
+    @dense_gate.free_mem()
+    @dense_up.free_mem()
+    @dense_down.free_mem()
+    @router_gate.free_mem()
+    for ex in @experts
+      ex.free_mem()
+    end
+  end
+end
+
+class Qwen3MoeWeights
+  cfg: Qwen3MoeConfig
+  embed_tokens: Slice[F32]
+  layers: Array[Qwen3MoeLayerWeights]
+  out_norm: Slice[F32]
+  lm_head: LinearStorage
+  quant_mode: I32
+  weight_bytes: I64
+  freed: Bool
+
+  def initialize(
+      @cfg: Qwen3MoeConfig,
+      @embed_tokens: Slice[F32],
+      @layers: Array[Qwen3MoeLayerWeights],
+      @out_norm: Slice[F32],
+      @lm_head: LinearStorage,
+      @quant_mode: I32,
+      @weight_bytes: I64
+    )
+    @freed = false
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    if @embed_tokens.len > 0
+      Heap.free_slice(@embed_tokens)
+    end
+    for lw in @layers
+      lw.free_mem()
+    end
+    if @out_norm.len > 0
+      Heap.free_slice(@out_norm)
+    end
+    @lm_head.free_mem()
+  end
+end
+
+def pin_non_expert_weights(w: Qwen3MoeWeights, tgpu: TensorGpu) -> GpuAttachStats
+  on_gpu: Usize = 0
+  on_cpu: Usize = 0
+  mode = w.quant_mode
+  li: Usize = 0
+  while li < w.layers.len
+    lw = w.layers[li]
+    if lw.wq.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.wk.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.wv.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.wo.attach_gpu(tgpu, mode)
+      on_gpu += 1
+    else
+      on_cpu += 1
+    end
+    if lw.is_moe
+      if lw.router_gate.rows > 0 and lw.router_gate.cols > 0
+        if lw.router_gate.attach_gpu(tgpu, mode)
+          on_gpu += 1
+        else
+          on_cpu += 1
+        end
+      end
+    else
+      if lw.dense_gate.attach_gpu(tgpu, mode)
+        on_gpu += 1
+      else
+        on_cpu += 1
+      end
+      if lw.dense_up.attach_gpu(tgpu, mode)
+        on_gpu += 1
+      else
+        on_cpu += 1
+      end
+      if lw.dense_down.attach_gpu(tgpu, mode)
+        on_gpu += 1
+      else
+        on_cpu += 1
+      end
+    end
+    li += 1
+  end
+  if w.lm_head.attach_gpu(tgpu, mode)
+    on_gpu += 1
+  else
+    on_cpu += 1
+  end
+  GpuAttachStats.new(on_gpu, on_cpu)
+end
+
+def detach_non_expert_weights(w: Qwen3MoeWeights, tgpu: TensorGpu) -> Void
+  li: Usize = 0
+  while li < w.layers.len
+    lw = w.layers[li]
+    lw.wq.detach_gpu(tgpu)
+    lw.wk.detach_gpu(tgpu)
+    lw.wv.detach_gpu(tgpu)
+    lw.wo.detach_gpu(tgpu)
+    lw.router_gate.detach_gpu(tgpu)
+    lw.dense_gate.detach_gpu(tgpu)
+    lw.dense_up.detach_gpu(tgpu)
+    lw.dense_down.detach_gpu(tgpu)
+    li += 1
+  end
+  w.lm_head.detach_gpu(tgpu)
+end
+
+def recommended_expert_cache_budget(tgpu: TensorGpu, reserve_bytes: U64 = 0) -> U64
+  if !tgpu.is_valid() or tgpu.vram_budget_bytes == 0
+    return 0
+  end
+  if tgpu.vram_used_bytes >= tgpu.vram_budget_bytes
+    return 0
+  end
+  avail = tgpu.vram_budget_bytes - tgpu.vram_used_bytes
+  if reserve_bytes >= avail
+    return 0
+  end
+  avail - reserve_bytes
+end
+
+def strip_qwen3_prefix(name: String) -> String
+  if str.starts_with(name, "model.")
+    return name.slice(6, name.len).to_string
+  end
+  name
+end
+
+def free_partial_qwen3_load(
+    embed: Slice[F32],
+    out_norm: Slice[F32],
+    lm_head: LinearStorage,
+    layers: Array[Qwen3MoeLayerWeights]
+  ) -> Void
+  if embed.len > 0
+    Heap.free_slice(embed)
+  end
+  if out_norm.len > 0
+    Heap.free_slice(out_norm)
+  end
+  lm_head.free_mem()
+  for lw in layers
+    lw.free_mem()
+  end
+end
+
+def load_qwen3_moe_weights(
+  model_path: String,
+  quant_mode: I32 = quant.gemv_mode_q4k_rep,
+  threads: I32 = 16,
+  max_ctx: Usize = 0,
+  lossless_heads: Bool = false
+) -> Result[Qwen3MoeWeights, String]
+  model_dir = model_path
+  if !fs.is_dir(model_path)
+    model_dir = path.dirname(model_path)
+  end
+  cfg_txt = fs.read_file(path.join(model_dir, "config.json"))
+  if cfg_txt == nil
+    return Result[Qwen3MoeWeights, String].err("missing config.json in #{model_dir}")
+  end
+  cfg = parse_qwen3_moe_config_json(cfg_txt, max_ctx)?
+  shards = safetensors.resolve_safetensors_shards(model_path)?
+
+  head_mode = quant_mode
+  if lossless_heads and quant_mode != quant.gemv_mode_f32
+    head_mode = quant.gemv_mode_hlt1
+  end
+
+  nw = safetensors.normalize_threads(threads)
+  qpool = QuantPool.new(nw)
+  defer qpool.shutdown()
+  ppool = PlanePool.new(nw)
+  defer ppool.shutdown()
+
+  layers = Array[Qwen3MoeLayerWeights].new()
+  for li in 0..cfg.n_layers
+    is_moe = cfg.is_moe_layer(li)
+    lw = Qwen3MoeLayerWeights.new(is_moe)
+    if is_moe
+      for _e in 0..cfg.num_experts
+        lw.experts.push(Qwen3MoeExpertWeights.new(empty_moe_linear(), empty_moe_linear(), empty_moe_linear()))
+      end
+    end
+    layers.push(lw)
+  end
+
+  embed = Heap.alloc_slice[F32](0)
+  out_norm = Heap.alloc_slice[F32](0)
+  lm_head = empty_moe_linear()
+  has_embed = false
+  has_out_norm = false
+  has_lm_head = false
+
+  for sh in shards
+    f_res = fs.open_read(sh)
+    match f_res
+    when .err(e)
+      free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+      return Result[Qwen3MoeWeights, String].err(e)
+    when .ok(f)
+      hdr_res = safetensors.read_header_from_file_opts(f, true)
+      match hdr_res
+      when .err(e)
+        f.close()
+        free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+        return Result[Qwen3MoeWeights, String].err("#{sh}: #{e}")
+      when .ok(hdr)
+        sum = hdr.summary
+        records = Array[HltsRecordRef].new()
+        if hdr.is_hlts
+          rec_res = safetensors.scan_hlts_records(f, sum)
+          match rec_res
+          when .err(e)
+            Heap.free_slice(hdr.hdr_buf)
+            f.close()
+            free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+            return Result[Qwen3MoeWeights, String].err("#{sh}: #{e}")
+          when .ok(recs)
+            records = recs
+          end
+        end
+
+        load_err: String? = nil
+        for ti in 0..sum.tensors.len
+          t = sum.tensors[ti]
+          s = strip_qwen3_prefix(t.name)
+          if s == "embed_tokens.weight"
+            r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim, ppool)
+            match r
+            when .err(e)
+              load_err = e
+              break
+            when .ok(sl)
+              if embed.len > 0
+                Heap.free_slice(embed)
+              end
+              embed = sl
+              has_embed = true
+            end
+          elsif s == "norm.weight"
+            r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)
+            match r
+            when .err(e)
+              load_err = e
+              break
+            when .ok(sl)
+              if out_norm.len > 0
+                Heap.free_slice(out_norm)
+              end
+              out_norm = sl
+              has_out_norm = true
+            end
+          elsif s == "lm_head.weight"
+            r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size, cfg.dim, head_mode, qpool, ppool)
+            match r
+            when .err(e)
+              load_err = e
+              break
+            when .ok(mat)
+              lm_head.free_mem()
+              lm_head = mat
+              has_lm_head = true
+            end
+          elsif str.starts_with(s, "layers.")
+            rest = s.slice(7, s.len).to_string
+            dot = str.index_of(rest, ".")
+            if dot == nil or dot == 0
+              next
+            end
+            lidx_opt = str.parse_u64(rest.slice(0, dot).to_string)
+            if lidx_opt == nil or lidx_opt.to_usize >= cfg.n_layers
+              next
+            end
+            lw = layers[lidx_opt.to_usize]
+            sub = rest.slice(dot + 1, rest.len).to_string
+            if sub == "input_layernorm.weight"
+              r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(sl)
+                if lw.attn_norm.len > 0
+                  Heap.free_slice(lw.attn_norm)
+                end
+                lw.attn_norm = sl
+              end
+            elsif sub == "post_attention_layernorm.weight"
+              r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(sl)
+                if lw.ffn_norm.len > 0
+                  Heap.free_slice(lw.ffn_norm)
+                end
+                lw.ffn_norm = sl
+              end
+            elsif sub == "self_attn.q_norm.weight"
+              r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.head_dim, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(sl)
+                if lw.q_norm.len > 0
+                  Heap.free_slice(lw.q_norm)
+                end
+                lw.q_norm = sl
+              end
+            elsif sub == "self_attn.k_norm.weight"
+              r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.head_dim, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(sl)
+                if lw.k_norm.len > 0
+                  Heap.free_slice(lw.k_norm)
+                end
+                lw.k_norm = sl
+              end
+            elsif sub == "self_attn.q_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.wq.free_mem()
+                lw.wq = mat
+              end
+            elsif sub == "self_attn.k_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.wk.free_mem()
+                lw.wk = mat
+              end
+            elsif sub == "self_attn.v_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.wv.free_mem()
+                lw.wv = mat
+              end
+            elsif sub == "self_attn.o_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.wo.free_mem()
+                lw.wo = mat
+              end
+            elsif sub == "mlp.gate.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], head_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.router_gate.free_mem()
+                lw.router_gate = mat
+              end
+            elsif sub == "mlp.gate_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.dense_gate.free_mem()
+                lw.dense_gate = mat
+              end
+            elsif sub == "mlp.up_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.dense_up.free_mem()
+                lw.dense_up = mat
+              end
+            elsif sub == "mlp.down_proj.weight" and t.shape.len == 2
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lw.dense_down.free_mem()
+                lw.dense_down = mat
+              end
+            elsif str.starts_with(sub, "mlp.experts.") and t.shape.len == 2
+              erest = sub.slice(12, sub.len).to_string
+              edot = str.index_of(erest, ".")
+              if edot != nil and edot > 0
+                eidx_opt = str.parse_u64(erest.slice(0, edot).to_string)
+                if eidx_opt != nil and eidx_opt.to_usize < lw.experts.len
+                  esub = erest.slice(edot + 1, erest.len).to_string
+                  ex = lw.experts[eidx_opt.to_usize]
+                  if esub == "gate_proj.weight"
+                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+                    match r
+                    when .err(e)
+                      load_err = e
+                      break
+                    when .ok(mat)
+                      ex.gate_proj.free_mem()
+                      ex.gate_proj = mat
+                    end
+                  elsif esub == "up_proj.weight"
+                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+                    match r
+                    when .err(e)
+                      load_err = e
+                      break
+                    when .ok(mat)
+                      ex.up_proj.free_mem()
+                      ex.up_proj = mat
+                    end
+                  elsif esub == "down_proj.weight"
+                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+                    match r
+                    when .err(e)
+                      load_err = e
+                      break
+                    when .ok(mat)
+                      ex.down_proj.free_mem()
+                      ex.down_proj = mat
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+
+        Heap.free_slice(hdr.hdr_buf)
+        f.close()
+        if load_err != nil
+          free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+          return Result[Qwen3MoeWeights, String].err(load_err)
+        end
+      end
+    end
+  end
+
+  if !has_lm_head and has_embed
+    lm_head = model.build_linear_for_mode(embed, cfg.vocab_size, cfg.dim, head_mode, qpool)
+    has_lm_head = true
+  end
+
+  if !has_embed or !has_out_norm or !has_lm_head
+    free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+    return Result[Qwen3MoeWeights, String].err("qwen3_moe checkpoint missing embed_tokens, norm, or lm_head")
+  end
+
+  for li in 0..layers.len
+    lw = layers[li]
+    if lw.attn_norm.len != cfg.dim or lw.ffn_norm.len != cfg.dim
+      free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+      return Result[Qwen3MoeWeights, String].err("qwen3_moe layer #{li} missing layernorm weights")
+    end
+    if lw.wq.rows == 0 or lw.wk.rows == 0 or lw.wv.rows == 0 or lw.wo.rows == 0
+      free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+      return Result[Qwen3MoeWeights, String].err("qwen3_moe layer #{li} missing attention projection weights")
+    end
+    if lw.is_moe
+      if lw.router_gate.rows == 0
+        free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+        return Result[Qwen3MoeWeights, String].err("qwen3_moe layer #{li} missing mlp.gate.weight")
+      end
+    else
+      if lw.dense_gate.rows == 0 or lw.dense_up.rows == 0 or lw.dense_down.rows == 0
+        free_partial_qwen3_load(embed, out_norm, lm_head, layers)
+        return Result[Qwen3MoeWeights, String].err("qwen3_moe layer #{li} missing dense MLP weights")
+      end
+    end
+  end
+
+  total_bytes: I64 = (embed.len + out_norm.len).to_i64 * 4 + lm_head.byte_len()
+  for lw in layers
+    total_bytes += lw.byte_len()
+  end
+
+  Result[Qwen3MoeWeights, String].ok(Qwen3MoeWeights.new(cfg, embed, layers, out_norm, lm_head, quant_mode, total_bytes))
+end
+
+class Qwen3MoeState
+  cfg: Qwen3MoeConfig
+  pos: Usize
+  k_caches: Array[Slice[F32]]
+  v_caches: Array[Slice[F32]]
+  x: Slice[F32]
+  xb: Slice[F32]
+  xb2: Slice[F32]
+  logits: Slice[F32]
+  q_buf: Slice[F32]
+  scores: Slice[F32]
+  router_logits: Slice[F32]
+  router_probs: Slice[F32]
+  exp_gate: Slice[F32]
+  exp_up: Slice[F32]
+  exp_out: Slice[F32]
+  qpool: QuantPool
+  tgpu: TensorGpu?
+  use_expert_cache_budget_bytes: U64
+  expert_cache: MoeExpertCache
+  freed: Bool
+
+  def initialize(
+      @cfg: Qwen3MoeConfig,
+      threads: I32 = 16,
+      device_index: I32 = -1,
+      cpu_only: Bool = false,
+      @use_expert_cache_budget_bytes: U64 = 0
+    )
+    @pos = 0
+    @k_caches = Array[Slice[F32]].new()
+    @v_caches = Array[Slice[F32]].new()
+    kv_len = @cfg.max_seq * @cfg.kv_dim()
+    for _li in 0..@cfg.n_layers
+      @k_caches.push(Heap.alloc_slice[F32](kv_len))
+      @v_caches.push(Heap.alloc_slice[F32](kv_len))
+    end
+    @x = Heap.alloc_slice[F32](@cfg.dim)
+    xb_max = math.max_i64(@cfg.dim.to_i64, @cfg.q_dim().to_i64).to_usize
+    @xb = Heap.alloc_slice[F32](xb_max)
+    @xb2 = Heap.alloc_slice[F32](@cfg.dim)
+    @logits = Heap.alloc_slice[F32](@cfg.vocab_size)
+    @q_buf = Heap.alloc_slice[F32](@cfg.q_dim())
+    @scores = Heap.alloc_slice[F32](math.max_i64(@cfg.max_seq.to_i64, 1).to_usize)
+    n_exp_cap = math.max_i64(@cfg.num_experts.to_i64, 1).to_usize
+    @router_logits = Heap.alloc_slice[F32](n_exp_cap)
+    @router_probs = Heap.alloc_slice[F32](n_exp_cap)
+    inter_max = math.max_i64(@cfg.moe_intermediate_size.to_i64, @cfg.dense_hidden_size().to_i64)
+    inter_cap = math.max_i64(inter_max, 1).to_usize
+    @exp_gate = Heap.alloc_slice[F32](inter_cap)
+    @exp_up = Heap.alloc_slice[F32](inter_cap)
+    @exp_out = Heap.alloc_slice[F32](@cfg.dim)
+    @qpool = QuantPool.new(safetensors.normalize_threads(threads))
+    @tgpu = nil
+    if !cpu_only
+      @tgpu = gpu.open_tensor_gpu(device_index)
+    end
+    @expert_cache = MoeExpertCache.new(@use_expert_cache_budget_bytes)
+    @freed = false
+  end
+
+  def using_gpu() -> Bool
+    g = @tgpu
+    g != nil and g.is_valid()
+  end
+
+  def backend_name() -> String
+    g = @tgpu
+    if g != nil and g.is_valid()
+      return g.backend_label()
+    end
+    "CPU (SIMD)"
+  end
+
+  def set_expert_cache_budget(budget_bytes: U64) -> Void
+    @use_expert_cache_budget_bytes = budget_bytes
+    @expert_cache.set_budget(budget_bytes, @tgpu)
+  end
+
+  def reset() -> Void
+    @pos = 0
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    @expert_cache.clear(@tgpu)
+    g = @tgpu
+    if g != nil
+      g.destroy()
+      @tgpu = nil
+    end
+    @qpool.shutdown()
+    for s in @k_caches
+      if s.len > 0
+        Heap.free_slice(s)
+      end
+    end
+    for s in @v_caches
+      if s.len > 0
+        Heap.free_slice(s)
+      end
+    end
+    Heap.free_slice(@x)
+    Heap.free_slice(@xb)
+    Heap.free_slice(@xb2)
+    Heap.free_slice(@logits)
+    Heap.free_slice(@q_buf)
+    Heap.free_slice(@scores)
+    Heap.free_slice(@router_logits)
+    Heap.free_slice(@router_probs)
+    Heap.free_slice(@exp_gate)
+    Heap.free_slice(@exp_up)
+    Heap.free_slice(@exp_out)
+  end
+end
+
+def run_linear_cpu_fallback(qpool: QuantPool, mode: I32, mat: LinearStorage, x: Ptr[F32], y: Ptr[F32]) -> Void
+  eff = mode
+  if mat.eff_mode >= 0
+    eff = mat.eff_mode
+  end
+  qpool.gemv(eff, mat.f32_data.ptr, mat.q_data.ptr, x, y, mat.rows, mat.cols)
+end
+
+def run_expert_swiglu(
+    st: Qwen3MoeState,
+    layer_idx: Usize,
+    expert_idx: Usize,
+    ex: Qwen3MoeExpertWeights,
+    qm: I32,
+    x_ptr: Ptr[F32],
+    out_ptr: Ptr[F32]
+  ) -> Void
+  inter = ex.gate_proj.rows
+  g = st.tgpu
+  if g != nil and g.is_valid() and st.expert_cache.budget_bytes() > 0
+    slot = st.expert_cache.get_or_promote(g, layer_idx, expert_idx, ex, qm)
+    if slot != nil
+      ok_g = g.gemv_resident(slot.gate_buf, x_ptr, st.exp_gate.ptr)
+      ok_u = g.gemv_resident(slot.up_buf, x_ptr, st.exp_up.ptr)
+      if ok_g and ok_u
+        model.swiglu_inplace(st.exp_gate.ptr, st.exp_up.ptr, inter)
+        if g.gemv_resident(slot.down_buf, st.exp_gate.ptr, out_ptr)
+          return
+        end
+        run_linear_cpu_fallback(st.qpool, qm, ex.down_proj, st.exp_gate.ptr, out_ptr)
+        return
+      end
+      if !ok_g
+        run_linear_cpu_fallback(st.qpool, qm, ex.gate_proj, x_ptr, st.exp_gate.ptr)
+      end
+      if !ok_u
+        run_linear_cpu_fallback(st.qpool, qm, ex.up_proj, x_ptr, st.exp_up.ptr)
+      end
+      model.swiglu_inplace(st.exp_gate.ptr, st.exp_up.ptr, inter)
+      run_linear_cpu_fallback(st.qpool, qm, ex.down_proj, st.exp_gate.ptr, out_ptr)
+      return
+    end
+  end
+  run_linear_cpu_fallback(st.qpool, qm, ex.gate_proj, x_ptr, st.exp_gate.ptr)
+  run_linear_cpu_fallback(st.qpool, qm, ex.up_proj, x_ptr, st.exp_up.ptr)
+  model.swiglu_inplace(st.exp_gate.ptr, st.exp_up.ptr, inter)
+  run_linear_cpu_fallback(st.qpool, qm, ex.down_proj, st.exp_gate.ptr, out_ptr)
+end
+
+def qwen3_moe_forward_token(w: Qwen3MoeWeights, st: Qwen3MoeState, tok_id: Usize) -> Result[Bool, String]
+  cfg = w.cfg
+  if st.pos >= cfg.max_seq
+    return Result[Bool, String].err("KV cache limit reached")
+  end
+  if w.layers.len != cfg.n_layers
+    return Result[Bool, String].err("qwen3_moe layer count mismatch")
+  end
+
+  eps = cfg.rms_norm_eps.to_f32
+  qm = w.quant_mode
+  head_dim = cfg.head_dim
+  kv_dim = cfg.kv_dim()
+
+  model.embed_token_into(w.embed_tokens, tok_id, cfg.dim, st.x.ptr)
+
+  k_cap = math.max_i64(cfg.num_experts_per_tok.to_i64, 1).to_usize
+  top_idx = Heap.alloc_slice[Usize](k_cap)
+  top_w = Heap.alloc_slice[F32](k_cap)
+  defer Heap.free_slice(top_idx)
+  defer Heap.free_slice(top_w)
+
+  li: Usize = 0
+  while li < w.layers.len
+    lw = w.layers[li]
+    model.rmsnorm(st.x.ptr, lw.attn_norm.ptr, st.xb.ptr, cfg.dim, eps)
+
+    kp = &st.k_caches[li].ptr[st.pos * kv_dim]
+    vp = &st.v_caches[li].ptr[st.pos * kv_dim]
+    model.run_linear(st.qpool, qm, lw.wq, st.xb.ptr, st.q_buf.ptr, st.tgpu)
+    model.run_linear(st.qpool, qm, lw.wk, st.xb.ptr, kp, st.tgpu)
+    model.run_linear(st.qpool, qm, lw.wv, st.xb.ptr, vp, st.tgpu)
+
+    # Per-head QK-Norm (RMSNorm over head_dim)
+    if lw.q_norm.len == head_dim
+      qh: Usize = 0
+      while qh < cfg.n_heads
+        qp = &st.q_buf.ptr[qh * head_dim]
+        model.rmsnorm(qp, lw.q_norm.ptr, qp, head_dim, eps)
+        qh += 1
+      end
+    end
+    if lw.k_norm.len == head_dim
+      kh: Usize = 0
+      while kh < cfg.n_kv_heads
+        kph = &kp[kh * head_dim]
+        model.rmsnorm(kph, lw.k_norm.ptr, kph, head_dim, eps)
+        kh += 1
+      end
+    end
+
+    model.apply_rope_neox(st.q_buf.ptr, kp, cfg.n_heads, cfg.n_kv_heads, head_dim, st.pos, cfg.rope_theta)
+    model.gqa_attention_decode(st.q_buf.ptr, st.k_caches[li].ptr, st.v_caches[li].ptr, st.xb.ptr, cfg.n_heads, cfg.n_kv_heads, head_dim, st.pos + 1, st.scores.ptr)
+    model.run_linear(st.qpool, qm, lw.wo, st.xb.ptr, st.xb2.ptr, st.tgpu)
+    model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
+
+    model.rmsnorm(st.x.ptr, lw.ffn_norm.ptr, st.xb.ptr, cfg.dim, eps)
+    if lw.is_moe
+      di: Usize = 0
+      while di < cfg.dim
+        st.xb2[di] = 0.0.to_f32
+        di += 1
+      end
+      if lw.router_gate.rows > 0 and lw.experts.len > 0
+        model.run_linear(st.qpool, qm, lw.router_gate, st.xb.ptr, st.router_logits.ptr, st.tgpu)
+        n_sel = moe_route_softmax_topk(
+          st.router_logits.ptr,
+          st.router_probs.ptr,
+          cfg.num_experts,
+          cfg.num_experts_per_tok,
+          cfg.norm_topk_prob,
+          top_idx.ptr,
+          top_w.ptr
+        )
+        si: Usize = 0
+        while si < n_sel
+          eidx = top_idx[si]
+          ew = top_w[si]
+          if eidx < lw.experts.len
+            ex = lw.experts[eidx]
+            if ex.is_ready()
+              run_expert_swiglu(st, li, eidx, ex, qm, st.xb.ptr, st.exp_out.ptr)
+              di = 0
+              while di < cfg.dim
+                st.xb2[di] += ew * st.exp_out[di]
+                di += 1
+              end
+            end
+          end
+          si += 1
+        end
+      end
+      model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
+    else
+      if lw.dense_gate.rows > 0 and lw.dense_up.rows > 0 and lw.dense_down.rows > 0
+        model.run_linear(st.qpool, qm, lw.dense_gate, st.xb.ptr, st.exp_gate.ptr, st.tgpu)
+        model.run_linear(st.qpool, qm, lw.dense_up, st.xb.ptr, st.exp_up.ptr, st.tgpu)
+        model.swiglu_inplace(st.exp_gate.ptr, st.exp_up.ptr, lw.dense_gate.rows)
+        model.run_linear(st.qpool, qm, lw.dense_down, st.exp_gate.ptr, st.xb2.ptr, st.tgpu)
+        model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
+      end
+    end
+    li += 1
+  end
+
+  model.rmsnorm(st.x.ptr, w.out_norm.ptr, st.xb.ptr, cfg.dim, eps)
+  model.run_linear(st.qpool, qm, w.lm_head, st.xb.ptr, st.logits.ptr, st.tgpu)
+  st.pos += 1
+  Result[Bool, String].ok(true)
+end

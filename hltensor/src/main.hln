@@ -17,13 +17,15 @@ import model
 import tokenizer
 import weights
 import sample
+import gpu
 
 def print_usage() -> Void
   puts("hltensor v0.2.0 — Tensor compression, quantization & LLM inference in H")
   puts("")
   puts("Usage:")
-  puts("  hltensor generate <model_dir> [prompt] [flags]   Run Transformer generation from HuggingFace .safetensors")
-  puts("  hltensor chat <model_dir> [flags]                Interactive multi-turn chat over stdin/stdout")
+  puts("  hltensor generate <model_dir|.hlt> [prompt] [flags]")
+  puts("                                                   Run Transformer generation from .safetensors or .hlt")
+  puts("  hltensor chat <model_dir|.hlt> [flags]           Interactive multi-turn chat over stdin/stdout")
   puts("  hltensor inspect <file.safetensors|file.hlt|dir|index.json>")
   puts("                                                   Inspect tensor layout without loading weights")
   puts("  hltensor pack-st <in_path> [out_path] [--quant <q8_0|q4_0|q8_k|q4_k|q8_k_rep|q4_k_rep>] [--no-verify] [-T N]")
@@ -32,15 +34,18 @@ def print_usage() -> Void
   puts("                                                   Stream HLTS archive back to .safetensors")
   puts("  hltensor eval-st <file.safetensors|dir|index.json> [max_tensors] [-T N]")
   puts("                                                   Evaluate Q8_0/Q8_K/Q4_0/Q4_K RMSE & cosine sim")
+  puts("  hltensor gpus                                    List detected Vulkan GPUs (NVIDIA/AMD/Intel/etc.)")
   puts("  hltensor bench [n_elems] [threads]               Benchmark HLT1, Q8/Q4/K-quants, and tiled GEMV")
-  puts("  hltensor bench-model [layers] [dim] [hidden] [threads] [tokens]  Multi-layer LLaMA decode F32 vs Q8_K_REP vs Q4_K_REP")
+  puts("  hltensor bench-model [layers] [dim] [hidden] [threads] [tokens] [--cpu | --gpu N]")
+  puts("                                                   Multi-layer LLaMA decode F32 vs HLT1 vs Q8_K_REP vs Q4_K_REP")
   puts("  hltensor -h | --help                             Show help")
   puts("")
   puts("Inference Flags (generate / chat):")
   puts("  -p, --prompt <text>       Prompt text (for generate)")
   puts("  -s, --system <text>       Optional system prompt")
   puts("  --raw                     Disable automatic chat template formatting")
-  puts("  --quant <mode>            f32 | q8_0 | q4_0 | q8_k | q4_k | q8_k_rep | q4_k_rep (default: q4_k_rep)")
+  puts("  --quant <mode>            f32 | hlt1 | q8_0 | q4_0 | q8_k | q4_k | q8_k_rep | q4_k_rep (default: q4_k_rep)")
+  puts("  --lossless-heads          Keep lm_head (and MoE router gates) in lossless compressed BF16 (HLT1)")
   puts("  -n, --max-tokens <N>      Maximum tokens to generate per turn (default: 256)")
   puts("  --ctx <N>                 Override KV-cache context size limit (default: min(model_max, 4096))")
   puts("  --temp <F>                Sampling temperature (default: 0.0 for generate, 0.7 for chat)")
@@ -50,6 +55,8 @@ def print_usage() -> Void
   puts("  --repeat-penalty <R>      Repetition penalty >= 1.0 (default: 1.1)")
   puts("  --seed <S>                RNG seed (0 = random)")
   puts("  -T, --threads <N>         Worker threads (default: 16)")
+  puts("  --gpu <index>             Select a specific Vulkan GPU index (default: best hardware GPU)")
+  puts("  --cpu                     Disable GPU and force CPU SIMD backend")
   puts("  --stats                   Print prefill/decode timing summary after generation")
 end
 
@@ -467,6 +474,8 @@ end
 def parse_model_quant_flag(s: String) -> I32
   if s == "f32" or s == "fp32"
     return quant.gemv_mode_f32
+  elsif s == "hlt1" or s == "bf16" or s == "bf16_hlt1"
+    return quant.gemv_mode_hlt1
   end
   parse_quant_flag(s)
 end
@@ -529,6 +538,7 @@ class GenCliOpts
   system_prompt: String
   raw_mode: Bool
   quant_mode: I32
+  lossless_heads: Bool
   max_tokens: Usize
   max_ctx: Usize
   temperature: F64
@@ -538,6 +548,8 @@ class GenCliOpts
   repeat_penalty: F64
   seed: U64
   threads: I32
+  gpu_index: I32
+  cpu_only: Bool
   show_stats: Bool
   has_prompt: Bool
 
@@ -547,6 +559,7 @@ class GenCliOpts
     @system_prompt = ""
     @raw_mode = false
     @quant_mode = quant.gemv_mode_q4k_rep
+    @lossless_heads = false
     @max_tokens = 256
     @max_ctx = 0
     @temperature = default_temp
@@ -556,6 +569,8 @@ class GenCliOpts
     @repeat_penalty = 1.1
     @seed = 0
     @threads = 16
+    @gpu_index = -1
+    @cpu_only = false
     @show_stats = false
     @has_prompt = false
   end
@@ -587,6 +602,10 @@ def parse_gen_opts(argv: Array[String], default_temp: F64, allow_pos_prompt: Boo
       next
     elsif arg == "--raw"
       opts.raw_mode = true
+      i += 1
+      next
+    elsif arg == "--lossless-heads"
+      opts.lossless_heads = true
       i += 1
       next
     elsif arg == "--stats"
@@ -703,6 +722,22 @@ def parse_gen_opts(argv: Array[String], default_temp: F64, allow_pos_prompt: Boo
       opts.threads = v.to_i32
       i += 2
       next
+    elsif arg == "--cpu"
+      opts.cpu_only = true
+      i += 1
+      next
+    elsif arg == "--gpu"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--gpu requires a device index")
+      end
+      v = str.parse_i64(argv[i + 1])
+      if v == nil or v < 0
+        return Result[GenCliOpts, String].err("invalid --gpu index '#{argv[i + 1]}'")
+      end
+      opts.gpu_index = v.to_i32
+      opts.cpu_only = false
+      i += 2
+      next
     elsif allow_pos_prompt and !opts.has_prompt and !str.starts_with(arg, "-")
       opts.prompt = arg
       opts.has_prompt = true
@@ -735,6 +770,8 @@ def quant_mode_label(mode: I32) -> String
     return "Q4_K"
   elsif mode == quant.gemv_mode_q8k_rep
     return "Q8_K_REP"
+  elsif mode == quant.gemv_mode_hlt1
+    return "HLT1 (BF16 lossless)"
   end
   "Q4_K_REP"
 end
@@ -759,14 +796,14 @@ def run_generate_cmd(argv: Array[String]) -> I32
       puts("generate error: #{e}")
       return 1
     when .ok(tok)
-      w_res = weights.load_transformer_weights(opts.model_path, opts.quant_mode, opts.threads, opts.max_ctx)
+      w_res = weights.load_transformer_weights(opts.model_path, opts.quant_mode, opts.threads, opts.max_ctx, opts.lossless_heads)
       match w_res
       when .err(e)
         puts("generate error: #{e}")
         return 1
       when .ok(w)
         defer w.free_mem()
-        sess = TransformerSession.new(w, opts.threads)
+        sess = TransformerSession.new(w, opts.threads, opts.gpu_index, opts.cpu_only)
         defer sess.free_mem()
 
         prompt_text = opts.prompt
@@ -785,7 +822,7 @@ def run_generate_cmd(argv: Array[String]) -> I32
           return 1
         when .ok(rep)
           if opts.show_stats
-            puts("[stats] prompt=#{rep.prompt_tokens} tok (#{fmt_fixed2(rep.prefill_ms)} ms) | gen=#{rep.generated_tokens} tok (#{fmt_fixed2(rep.decode_ms)} ms, #{fmt_fixed2(rep.tok_per_sec)} tok/s)")
+            puts("[stats] backend=#{sess.backend_name()} | prompt=#{rep.prompt_tokens} tok (#{fmt_fixed2(rep.prefill_ms)} ms) | gen=#{rep.generated_tokens} tok (#{fmt_fixed2(rep.decode_ms)} ms, #{fmt_fixed2(rep.tok_per_sec)} tok/s)")
           end
         end
       end
@@ -810,7 +847,7 @@ def run_chat_cmd(argv: Array[String]) -> I32
       puts("chat error: #{e}")
       return 1
     when .ok(tok)
-      w_res = weights.load_transformer_weights(opts.model_path, opts.quant_mode, opts.threads, opts.max_ctx)
+      w_res = weights.load_transformer_weights(opts.model_path, opts.quant_mode, opts.threads, opts.max_ctx, opts.lossless_heads)
       match w_res
       when .err(e)
         puts("chat error: #{e}")
@@ -822,8 +859,9 @@ def run_chat_cmd(argv: Array[String]) -> I32
         puts("Loaded #{w.meta.arch_name} (#{cfg.n_layers}L dim=#{cfg.dim} ctx=#{cfg.max_seq} quant=#{quant_mode_label(w.quant_mode)} #{fmt_fixed2(mb)} MiB)")
         puts("Commands: /reset to clear KV cache, /exit or /quit to exit.")
 
-        sess = TransformerSession.new(w, opts.threads)
+        sess = TransformerSession.new(w, opts.threads, opts.gpu_index, opts.cpu_only)
         defer sess.free_mem()
+        puts("Backend: #{sess.backend_name()}")
         sampler = SamplerConfig.new(opts.temperature, opts.top_k, opts.top_p, opts.min_p, opts.repeat_penalty, 64, opts.seed)
         in_reader = BufReader.new(fs.stdin_file())
         defer in_reader.close()
@@ -1146,6 +1184,44 @@ def print_model_row(label: String, r: TransformerBenchReport) -> Void
   puts("  #{label}: weights=#{fmt_fixed2(mb)} MiB, ms/tok=#{fmt_fixed2(r.decode_ms_per_tok)}, tok/s=#{fmt_fixed2(r.tok_per_sec)}, h_cos=#{fmt_fixed4(r.hidden_cos_vs_f32)}, logits_cos=#{fmt_fixed4(r.logits_cos_vs_f32)}, logits_rmse=#{fmt_fixed4(r.logits_rmse_vs_f32)}, top1=#{r.top1_token} (match=#{r.top1_match_f32})")
 end
 
+def run_gpus_cmd() -> I32
+  devs = gpu.list_tensor_gpus()
+  if devs.len == 0
+    puts("No Vulkan compute devices detected. hltensor will use CPU (SIMD).")
+    return 0
+  end
+  best_idx: I32 = -1
+  best_score: I64 = -1
+  i: Usize = 0
+  while i < devs.len
+    if devs[i].score > best_score
+      best_score = devs[i].score
+      best_idx = i.to_i32
+    end
+    i += 1
+  end
+  puts("Detected Vulkan compute devices (#{devs.len}):")
+  i = 0
+  while i < devs.len
+    d = devs[i]
+    mib = d.vram_bytes / 1048576.to_u64
+    tag = ""
+    if i.to_i32 == best_idx
+      tag = " [default]"
+    elsif !d.is_hardware_gpu
+      tag = " [ignored for auto-select; CPU SIMD used instead]"
+    end
+    puts("  [#{d.index}] #{d.name} | vendor=#{d.vendor_name} (0x#{fmt_hex_u32(d.vendor_id)}) | type=#{d.device_type_name} | vram=#{mib} MiB | Vulkan #{d.api_major}.#{d.api_minor}#{tag}")
+    i += 1
+  end
+  if best_idx < 0
+    puts("Auto-selection: no hardware GPU found, falling back to CPU (SIMD).")
+  else
+    puts("Auto-selection: GPU [#{best_idx}] #{devs[best_idx.to_usize].name} (CPU SIMD backup if VRAM exhausted or unavailable).")
+  end
+  0
+end
+
 def run_bench_model(argv: Array[String]) -> I32
   n_layers: Usize = 4
   dim: Usize = 2048
@@ -1154,6 +1230,8 @@ def run_bench_model(argv: Array[String]) -> I32
   bench_toks: Usize = 8
   prefill_toks: Usize = 4
   vocab_size: Usize = 4096
+  gpu_index: I32 = -1
+  cpu_only = false
 
   pos_idx: Usize = 0
   i: Usize = 2
@@ -1164,6 +1242,20 @@ def run_bench_model(argv: Array[String]) -> I32
       if parsed != nil and parsed > 0
         threads = parsed.to_i32
       end
+      i += 2
+      next
+    elsif arg == "--cpu"
+      cpu_only = true
+      i += 1
+      next
+    elsif arg == "--gpu" and i + 1 < argv.len
+      parsed = str.parse_i64(argv[i + 1])
+      if parsed == nil or parsed < 0
+        puts("bench-model error: invalid --gpu index '#{argv[i + 1]}'")
+        return 1
+      end
+      gpu_index = parsed.to_i32
+      cpu_only = false
       i += 2
       next
     end
@@ -1205,11 +1297,16 @@ def run_bench_model(argv: Array[String]) -> I32
   max_seq = prefill_toks + bench_toks + 4
 
   cfg = TransformerConfig.new(dim, hidden_dim, n_layers, n_heads, n_kv_heads, max_seq, vocab_size)
-  suite = model.run_transformer_eval_suite(cfg, prefill_toks, bench_toks, threads)
+  suite = model.run_transformer_eval_suite(cfg, prefill_toks, bench_toks, threads, gpu_index, cpu_only)
 
   puts("Transformer decode benchmark (RMSNorm + RoPE + GQA + SwiGLU):")
+  puts("  backend=#{suite.backend_label}")
   puts("  layers=#{n_layers}, dim=#{dim}, hidden=#{hidden_dim}, heads=#{n_heads}/#{n_kv_heads}, vocab=#{vocab_size}, prefill=#{prefill_toks}, decode_toks=#{bench_toks}, threads=#{threads}, params=#{suite.total_params}")
   print_model_row("F32     ", suite.f32_report)
+  hr = suite.hlt1_report
+  if hr != nil
+    print_model_row("HLT1    ", hr)
+  end
   print_model_row("Q8_K_REP", suite.q8kr_report)
   print_model_row("Q4_K_REP", suite.q4kr_report)
   0
@@ -1229,6 +1326,8 @@ def main() -> I32
     return run_generate_cmd(argv)
   elsif cmd == "chat"
     return run_chat_cmd(argv)
+  elsif cmd == "gpus"
+    return run_gpus_cmd()
   elsif cmd == "bench"
     n: Usize = 16777216
     threads: I32 = 16

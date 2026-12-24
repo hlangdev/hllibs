@@ -8,10 +8,12 @@ import "std/math" as math
 import "std/path" as path
 import "std/result" as result
 import "std/str" as str
+import plane
 import model
 import quant
 import safetensors
 import weights
+import gpu
 
 const nh_layer_mamba: I32 = 0
 const nh_layer_moe: I32 = 1
@@ -297,9 +299,10 @@ class NemotronState
   exp_out: Slice[F32]
   sh_buf: Slice[F32]
   qpool: QuantPool
+  tgpu: TensorGpu?
   freed: Bool
 
-  def initialize(@cfg: NemotronConfig, threads: I32 = 16)
+  def initialize(@cfg: NemotronConfig, threads: I32 = 16, device_index: I32 = -1, cpu_only: Bool = false)
     @pos = 0
     @conv_states = Array[Slice[F32]].new()
     @ssm_states = Array[Slice[F32]].new()
@@ -356,7 +359,24 @@ class NemotronState
     @exp_out = Heap.alloc_slice[F32](@cfg.dim)
     @sh_buf = Heap.alloc_slice[F32](math.max_i64(@cfg.moe_shared_expert_intermediate_size.to_i64, 1).to_usize)
     @qpool = QuantPool.new(safetensors.normalize_threads(threads))
+    @tgpu = nil
+    if !cpu_only
+      @tgpu = gpu.open_tensor_gpu(device_index)
+    end
     @freed = false
+  end
+
+  def using_gpu() -> Bool
+    g = @tgpu
+    g != nil and g.is_valid()
+  end
+
+  def backend_name() -> String
+    g = @tgpu
+    if g != nil and g.is_valid()
+      return g.backend_label()
+    end
+    "CPU (SIMD)"
   end
 
   def reset() -> Void
@@ -378,6 +398,11 @@ class NemotronState
       return
     end
     @freed = true
+    g = @tgpu
+    if g != nil
+      g.destroy()
+      @tgpu = nil
+    end
     @qpool.shutdown()
     for s in @conv_states
       if s.len > 0
@@ -488,7 +513,13 @@ def strip_nemotron_prefix(name: String) -> String
   name
 end
 
-def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[NemotronWeights, String]
+def load_nemotron_weights(
+  model_path: String,
+  quant_mode: I32 = quant.gemv_mode_q4k_rep,
+  threads: I32 = 16,
+  max_ctx: Usize = 0,
+  lossless_heads: Bool = false
+) -> Result[NemotronWeights, String]
   model_dir = model_path
   if !fs.is_dir(model_path)
     model_dir = path.dirname(model_path)
@@ -499,10 +530,16 @@ def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_
   end
   cfg = parse_nemotron_config_json(cfg_txt, max_ctx)?
   shards = safetensors.resolve_safetensors_shards(model_path)?
+  head_mode = quant_mode
+  if lossless_heads and quant_mode != quant.gemv_mode_f32
+    head_mode = quant.gemv_mode_hlt1
+  end
 
   nw = safetensors.normalize_threads(threads)
   qpool = QuantPool.new(nw)
   defer qpool.shutdown()
+  ppool = PlanePool.new(nw)
+  defer ppool.shutdown()
 
   layers = Array[NemotronLayerWeights].new()
   for li in 0..cfg.n_layers
@@ -524,28 +561,41 @@ def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_
 
   for sh in shards
     f = fs.open_read(sh)?
-    hdr = safetensors.read_safetensors_header_from_file(f)?
+    hdr = safetensors.read_header_from_file_opts(f, true)?
     sum = hdr.summary
-    for t in sum.tensors
+    records = Array[HltsRecordRef].new()
+    if hdr.is_hlts
+      rec_res = safetensors.scan_hlts_records(f, sum)
+      match rec_res
+      when .err(e)
+        Heap.free_slice(hdr.hdr_buf)
+        f.close()
+        return Result[NemotronWeights, String].err(e)
+      when .ok(recs)
+        records = recs
+      end
+    end
+    for ti in 0..sum.tensors.len
+      t = sum.tensors[ti]
       s = strip_nemotron_prefix(t.name)
       if s == "embeddings.weight" or s == "embed_tokens.weight"
-        sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim)?
+        sl = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim, ppool)?
         if embed.len > 0
           Heap.free_slice(embed)
         end
         embed = sl
         has_embed = true
       elsif s == "norm_f.weight" or s == "norm.weight"
-        sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.dim)?
+        sl = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)?
         if out_norm.len > 0
           Heap.free_slice(out_norm)
         end
         out_norm = sl
         has_out_norm = true
       elsif s == "lm_head.weight"
-        sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim)?
+        mat = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size, cfg.dim, head_mode, qpool, ppool)?
         lm_head.free_mem()
-        lm_head = weights.build_and_free_temp(sl, cfg.vocab_size, cfg.dim, quant_mode, qpool)
+        lm_head = mat
         has_lm_head = true
       elsif str.starts_with(s, "layers.")
         rest = s.slice(7, s.len).to_string
@@ -560,48 +610,39 @@ def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_
         lw = layers[lidx_opt.to_usize]
         sub = rest.slice(dot + 1, rest.len).to_string
         if sub == "norm.weight"
-          lw.norm = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.dim)?
+          lw.norm = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)?
         elsif sub == "mixer.in_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.in_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.in_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.out_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.out_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.out_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.conv1d.weight"
-          lw.conv_w = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, 0)?
+          lw.conv_w = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, 0, ppool)?
         elsif sub == "mixer.conv1d.bias"
-          lw.conv_b = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, 0)?
+          lw.conv_b = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, 0, ppool)?
         elsif sub == "mixer.A_log"
-          lw.a_log = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads)?
+          lw.a_log = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)?
         elsif sub == "mixer.D"
-          lw.d_skip = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads)?
+          lw.d_skip = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)?
         elsif sub == "mixer.dt_bias"
-          lw.dt_bias = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads)?
+          lw.dt_bias = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)?
         elsif sub == "mixer.norm.weight"
-          lw.mamba_norm = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.mamba_ssm_dim())?
+          lw.mamba_norm = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_ssm_dim(), ppool)?
         elsif sub == "mixer.q_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.wq = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.wq = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.k_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.wk = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.wk = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.v_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.wv = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.wv = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.o_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.wo = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.wo = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.gate.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.gate = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
-        elsif sub == "mixer.e_score_correction_bias"
-          lw.e_bias = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, cfg.n_routed_experts)?
+          lw.gate = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], head_mode, qpool, ppool)?
+        elsif sub == "mixer.gate.e_score_correction_bias" or sub == "mixer.e_score_correction_bias"
+          lw.e_bias = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.n_routed_experts, ppool)?
         elsif sub == "mixer.shared_experts.up_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.shared_up = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.shared_up = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif sub == "mixer.shared_experts.down_proj.weight" and t.shape.len == 2
-          sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-          lw.shared_down = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+          lw.shared_down = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
         elsif str.starts_with(sub, "mixer.experts.") and t.shape.len == 2
           erest = sub.slice(14, sub.len).to_string
           edot = str.index_of(erest, ".")
@@ -611,11 +652,9 @@ def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_
               esub = erest.slice(edot + 1, erest.len).to_string
               ex = lw.experts[eidx_opt.to_usize]
               if esub == "up_proj.weight"
-                sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-                ex.up_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+                ex.up_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
               elsif esub == "down_proj.weight"
-                sl = weights.read_tensor_f32(f, sum.data_offset, sum.file_bytes, t, t.shape[0] * t.shape[1])?
-                ex.down_proj = weights.build_and_free_temp(sl, t.shape[0], t.shape[1], quant_mode, qpool)
+                ex.down_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
               end
             end
           end
@@ -627,7 +666,7 @@ def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_
   end
 
   if !has_lm_head and has_embed
-    lm_head = model.build_linear_for_mode(embed, cfg.vocab_size, cfg.dim, quant_mode, qpool)
+    lm_head = model.build_linear_for_mode(embed, cfg.vocab_size, cfg.dim, head_mode, qpool)
     has_lm_head = true
   end
   if !has_embed or !has_out_norm or !has_lm_head
@@ -672,7 +711,7 @@ def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize)
     lw = w.layers[li]
     model.rmsnorm(st.x.ptr, lw.norm.ptr, st.xb.ptr, cfg.dim, eps)
     if lw.kind == nh_layer_mamba
-      model.run_linear(st.qpool, qm, lw.in_proj, st.xb.ptr, st.in_proj_buf.ptr)
+      model.run_linear(st.qpool, qm, lw.in_proj, st.xb.ptr, st.in_proj_buf.ptr, st.tgpu)
       z_ptr = st.in_proj_buf.ptr
       xbc_ptr = &st.in_proj_buf.ptr[ssm_dim]
       dt_ptr = &st.in_proj_buf.ptr[ssm_dim + xbc_dim]
@@ -684,17 +723,17 @@ def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize)
         st.xbc_act.ptr, st.ssm_y.ptr,
         cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups, cfg.conv_kernel, eps
       )
-      model.run_linear(st.qpool, qm, lw.out_proj, st.ssm_y.ptr, st.xb2.ptr)
+      model.run_linear(st.qpool, qm, lw.out_proj, st.ssm_y.ptr, st.xb2.ptr, st.tgpu)
       model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
     elsif lw.kind == nh_layer_attn
       kp = &st.k_caches[li].ptr[st.pos * kv_dim]
       vp = &st.v_caches[li].ptr[st.pos * kv_dim]
-      model.run_linear(st.qpool, qm, lw.wq, st.xb.ptr, st.q_buf.ptr)
-      model.run_linear(st.qpool, qm, lw.wk, st.xb.ptr, kp)
-      model.run_linear(st.qpool, qm, lw.wv, st.xb.ptr, vp)
+      model.run_linear(st.qpool, qm, lw.wq, st.xb.ptr, st.q_buf.ptr, st.tgpu)
+      model.run_linear(st.qpool, qm, lw.wk, st.xb.ptr, kp, st.tgpu)
+      model.run_linear(st.qpool, qm, lw.wv, st.xb.ptr, vp, st.tgpu)
       # NoPE GQA attention
       model.gqa_attention_decode(st.q_buf.ptr, st.k_caches[li].ptr, st.v_caches[li].ptr, st.xb.ptr, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, st.pos + 1, st.scores.ptr)
-      model.run_linear(st.qpool, qm, lw.wo, st.xb.ptr, st.xb2.ptr)
+      model.run_linear(st.qpool, qm, lw.wo, st.xb.ptr, st.xb2.ptr, st.tgpu)
       model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
     else
       # Sparse MoE with Squared ReLU + shared expert
@@ -702,7 +741,7 @@ def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize)
         st.xb2[di] = 0.0.to_f32
       end
       if lw.gate.rows > 0 and lw.experts.len > 0
-        model.run_linear(st.qpool, qm, lw.gate, st.xb.ptr, st.router_logits.ptr)
+        model.run_linear(st.qpool, qm, lw.gate, st.xb.ptr, st.router_logits.ptr, st.tgpu)
         n_sel = model.moe_route_sigmoid_topk(
           st.router_logits.ptr, lw.e_bias.ptr, lw.e_bias.len > 0,
           st.router_probs.ptr, cfg.n_routed_experts, cfg.num_experts_per_tok,
@@ -714,9 +753,9 @@ def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize)
           ew = top_w[si]
           ex = lw.experts[eidx]
           if ex.up_proj.rows > 0 and ex.down_proj.rows > 0
-            model.run_linear(st.qpool, qm, ex.up_proj, st.xb.ptr, st.exp_buf.ptr)
+            model.run_linear(st.qpool, qm, ex.up_proj, st.xb.ptr, st.exp_buf.ptr, st.tgpu)
             model.relu2_inplace(st.exp_buf.ptr, ex.up_proj.rows)
-            model.run_linear(st.qpool, qm, ex.down_proj, st.exp_buf.ptr, st.exp_out.ptr)
+            model.run_linear(st.qpool, qm, ex.down_proj, st.exp_buf.ptr, st.exp_out.ptr, st.tgpu)
             for di in 0..cfg.dim
               st.xb2[di] += ew * st.exp_out[di]
             end
@@ -724,9 +763,9 @@ def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize)
         end
       end
       if lw.shared_up.rows > 0 and lw.shared_down.rows > 0
-        model.run_linear(st.qpool, qm, lw.shared_up, st.xb.ptr, st.sh_buf.ptr)
+        model.run_linear(st.qpool, qm, lw.shared_up, st.xb.ptr, st.sh_buf.ptr, st.tgpu)
         model.relu2_inplace(st.sh_buf.ptr, lw.shared_up.rows)
-        model.run_linear(st.qpool, qm, lw.shared_down, st.sh_buf.ptr, st.exp_out.ptr)
+        model.run_linear(st.qpool, qm, lw.shared_down, st.sh_buf.ptr, st.exp_out.ptr, st.tgpu)
         model.vec_add_inplace(st.xb2.ptr, st.exp_out.ptr, cfg.dim)
       end
       model.vec_add_inplace(st.x.ptr, st.xb2.ptr, cfg.dim)
@@ -734,7 +773,7 @@ def nemotron_forward_token(w: NemotronWeights, st: NemotronState, tok_id: Usize)
   end
 
   model.rmsnorm(st.x.ptr, w.out_norm.ptr, st.xb.ptr, cfg.dim, eps)
-  model.run_linear(st.qpool, qm, w.lm_head, st.xb.ptr, st.logits.ptr)
+  model.run_linear(st.qpool, qm, w.lm_head, st.xb.ptr, st.logits.ptr, st.tgpu)
   st.pos += 1
   Result[Bool, String].ok(true)
 end

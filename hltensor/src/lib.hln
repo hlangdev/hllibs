@@ -12,7 +12,10 @@ import tokenizer
 import weights
 import sample
 import gpu
+import gpu_graph
+import vram_planner
 import nemotron
+import qwen3_moe
 
 const quant_block_size: Usize = quant.quant_block_size
 const q8_block_bytes: Usize = quant.q8_block_bytes
@@ -37,6 +40,7 @@ const gemv_mode_q8k: I32 = quant.gemv_mode_q8k
 const gemv_mode_q4k: I32 = quant.gemv_mode_q4k
 const gemv_mode_q8k_rep: I32 = quant.gemv_mode_q8k_rep
 const gemv_mode_q4k_rep: I32 = quant.gemv_mode_q4k_rep
+const gemv_mode_hlt1: I32 = quant.gemv_mode_hlt1
 
 @[nogc]
 def bf16_to_f32(u: U16) -> F32
@@ -256,6 +260,24 @@ def dequantize_q4k_rep(src_rep: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
   quant.dequantize_q4k_rep(src_rep, n_elems, dst)
 end
 
+def pack_hlg1_from_bf16(raw_bf16: Ptr[U8], rows: Usize, cols: Usize) -> Slice[U8]
+  quant.pack_hlg1_from_bf16(raw_bf16, rows, cols)
+end
+
+def pack_hlg1_from_f32(src_f32: Ptr[F32], rows: Usize, cols: Usize) -> Slice[U8]
+  quant.pack_hlg1_from_f32(src_f32, rows, cols)
+end
+
+@[nogc]
+def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -> Bool
+  quant.unpack_hlg1_to_bf16(hlg_bytes, n_elems, dst_bf16)
+end
+
+@[nogc]
+def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bool
+  quant.dequantize_hlg1(hlg_bytes, n_elems, dst_f32)
+end
+
 def repack_dispatch(mode: I32, src_q: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8], threads: I32) -> Usize
   quant.repack_dispatch(mode, src_q, n_elems, dst_rep, threads)
 end
@@ -301,8 +323,15 @@ def eval_safetensors_file(path: String, max_tensors: Usize, threads: I32 = 16) -
   safetensors.eval_safetensors_file(path, max_tensors, threads)
 end
 
-def run_transformer_eval_suite(cfg: TransformerConfig, prefill_toks: Usize, bench_toks: Usize, threads: I32 = 16) -> TransformerEvalSuite
-  model.run_transformer_eval_suite(cfg, prefill_toks, bench_toks, threads)
+def run_transformer_eval_suite(
+  cfg: TransformerConfig,
+  prefill_toks: Usize,
+  bench_toks: Usize,
+  threads: I32 = 16,
+  device_index: I32 = -1,
+  cpu_only: Bool = false
+) -> TransformerEvalSuite
+  model.run_transformer_eval_suite(cfg, prefill_toks, bench_toks, threads, device_index, cpu_only)
 end
 
 def load_tokenizer_json(path: String) -> Result[BpeTokenizer, String]
@@ -317,8 +346,14 @@ def load_config_json(cfg_path: String, max_ctx: Usize = 0) -> Result[CheckpointM
   weights.load_config_json(cfg_path, max_ctx)
 end
 
-def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[TransformerWeights, String]
-  weights.load_transformer_weights(model_path, quant_mode, threads, max_ctx)
+def load_transformer_weights(
+  model_path: String,
+  quant_mode: I32 = quant.gemv_mode_q4k_rep,
+  threads: I32 = 16,
+  max_ctx: Usize = 0,
+  lossless_heads: Bool = false
+) -> Result[TransformerWeights, String]
+  weights.load_transformer_weights(model_path, quant_mode, threads, max_ctx, lossless_heads)
 end
 
 def new_sampler_config(
@@ -333,8 +368,8 @@ def new_sampler_config(
   SamplerConfig.new(temperature, top_k, top_p, min_p, repeat_penalty, repeat_last_n, seed)
 end
 
-def new_transformer_session(w: TransformerWeights, threads: I32 = 16) -> TransformerSession
-  TransformerSession.new(w, threads)
+def new_transformer_session(w: TransformerWeights, threads: I32 = 16, device_index: I32 = -1, cpu_only: Bool = false) -> TransformerSession
+  TransformerSession.new(w, threads, device_index, cpu_only)
 end
 
 def format_chat_prompt(arch_name: String, tok: BpeTokenizer, system_prompt: String, user_prompt: String) -> String
@@ -356,14 +391,62 @@ def generate_from_session(
   sample.generate_from_session(sess, tok, prompt_ids, max_new_tokens, sampler, stream_stdout)
 end
 
-def open_tensor_gpu(device_index: I32 = -1) -> TensorGpu?
-  gpu.open_tensor_gpu(device_index)
+def list_tensor_gpus() -> Array[TensorGpuDeviceInfo]
+  gpu.list_tensor_gpus()
+end
+
+def open_tensor_gpu(device_index: I32 = -1, allow_software: Bool = false) -> TensorGpu?
+  gpu.open_tensor_gpu(device_index, allow_software)
 end
 
 def parse_nemotron_config_json(src: String, max_ctx: Usize = 0) -> Result[NemotronConfig, String]
   nemotron.parse_nemotron_config_json(src, max_ctx)
 end
 
-def load_nemotron_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[NemotronWeights, String]
-  nemotron.load_nemotron_weights(model_path, quant_mode, threads, max_ctx)
+def load_nemotron_weights(
+  model_path: String,
+  quant_mode: I32 = quant.gemv_mode_q4k_rep,
+  threads: I32 = 16,
+  max_ctx: Usize = 0,
+  lossless_heads: Bool = false
+) -> Result[NemotronWeights, String]
+  nemotron.load_nemotron_weights(model_path, quant_mode, threads, max_ctx, lossless_heads)
+end
+
+def open_gpu_graph(
+  cfg: TransformerConfig,
+  layers: Array[TransformerLayerWeights],
+  out_norm: Slice[F32],
+  lm_head: LinearStorage,
+  mode: I32,
+  tgpu: TensorGpu
+) -> GpuGraph?
+  gpu_graph.open_gpu_graph(cfg, layers, out_norm, lm_head, mode, tgpu)
+end
+
+def plan_vram_allocation(
+  specs: Array[TensorSpec],
+  vram_budget_bytes: U64,
+  base_mode: I32 = quant.gemv_mode_q4k_rep,
+  allow_cpu_overflow: Bool = true
+) -> VramPlan
+  vram_planner.plan_vram_allocation(specs, vram_budget_bytes, base_mode, allow_cpu_overflow)
+end
+
+def format_vram_plan_summary(plan: VramPlan) -> String
+  vram_planner.format_vram_plan_summary(plan)
+end
+
+def parse_qwen3_moe_config_json(src: String, max_ctx: Usize = 0) -> Result[Qwen3MoeConfig, String]
+  qwen3_moe.parse_qwen3_moe_config_json(src, max_ctx)
+end
+
+def load_qwen3_moe_weights(
+  model_path: String,
+  quant_mode: I32 = quant.gemv_mode_q4k_rep,
+  threads: I32 = 16,
+  max_ctx: Usize = 0,
+  lossless_heads: Bool = false
+) -> Result[Qwen3MoeWeights, String]
+  qwen3_moe.load_qwen3_moe_weights(model_path, quant_mode, threads, max_ctx, lossless_heads)
 end

@@ -1,0 +1,481 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# In-memory C library comparison benchmarks for hl-zbench (--vs) loaded dynamically
+# at runtime via dlopen/dlsym (zero link-time dependencies).
+# Eliminates fork/exec/shell and tmpfs file-I/O overhead so external codecs
+# (libzstd, liblz4, zlib, libbz2, liblzma) are timed and memcmp-verified under
+# the exact same warmed-up in-memory harness as HLT1 and hl-zip.
+
+import "std/time" as time
+import fmt
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+extern "C" def ext_dlopen(path: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
+@[cfg(not(os = "windows"))]
+@[nogc]
+extern "C" def ext_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+@[cfg(not(os = "windows"))]
+@[nogc]
+extern "C" def ext_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+
+@[cfg(os = "windows")]
+@[nogc]
+def open_shared_lib(c1: Ptr[U8], c2: Ptr[U8], c3: Ptr[U8]) -> Ptr[U8]?
+  _ = c1
+  _ = c2
+  _ = c3
+  nil
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def open_shared_lib(c1: Ptr[U8], c2: Ptr[U8], c3: Ptr[U8]) -> Ptr[U8]?
+  # RTLD_LAZY = 1
+  h = ext_dlopen(c1, 1)
+  if h != nil
+    return h
+  end
+  h = ext_dlopen(c2, 1)
+  if h != nil
+    return h
+  end
+  ext_dlopen(c3, 1)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def load_sym(handle: Ptr[U8], sym: Ptr[U8]) -> Ptr[U8]?
+  _ = handle
+  _ = sym
+  nil
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def load_sym(handle: Ptr[U8], sym: Ptr[U8]) -> Ptr[U8]?
+  ext_dlsym(handle, sym)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def close_shared_lib(handle: Ptr[U8]) -> Void
+  _ = handle
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def close_shared_lib(handle: Ptr[U8]) -> Void
+  _ = ext_dlclose(handle)
+end
+
+struct ExtCodecStats
+  label: String
+  raw_len: Usize
+  comp_len: Usize
+  comp_ns: I64
+  dec_ns: I64
+  comp_iters: I32
+  dec_iters: I32
+end
+
+const zstd_c_compression_level: I32 = 100
+const zstd_c_nb_workers: I32 = 400
+
+@[nogc]
+def free_zstd_cctx_helper(fn_free: @[nogc] Fn(Ptr[U8]) -> Usize, cctx: Ptr[U8]) -> Void
+  _ = fn_free(cctx)
+end
+
+def run_zstd_inmem_level(
+  fn_create_cctx: @[nogc] Fn() -> Ptr[U8]?,
+  fn_free_cctx: @[nogc] Fn(Ptr[U8]) -> Usize,
+  fn_set_param: @[nogc] Fn(Ptr[U8], I32, I32) -> Usize,
+  fn_comp2: @[nogc] Fn(Ptr[U8], Ptr[U8], Usize, Ptr[U8], Usize) -> Usize,
+  fn_decomp: @[nogc] Fn(Ptr[U8], Usize, Ptr[U8], Usize) -> Usize,
+  fn_bound: @[nogc] Fn(Usize) -> Usize,
+  fn_is_err: @[nogc] Fn(Usize) -> U32,
+  data: Slice[U8],
+  level: I32,
+  workers: I32,
+  label: String
+) -> ExtCodecStats?
+  cctx_opt = fn_create_cctx()
+  if cctx_opt == nil
+    return nil
+  end
+  cctx = cctx_opt
+  defer free_zstd_cctx_helper(fn_free_cctx, cctx)
+
+  _ = fn_set_param(cctx, zstd_c_compression_level, level)
+  if workers > 1
+    _ = fn_set_param(cctx, zstd_c_nb_workers, workers)
+  else
+    _ = fn_set_param(cctx, zstd_c_nb_workers, 0)
+  end
+
+  cap = fn_bound(data.len)
+  if cap < data.len + 1024
+    cap = data.len + 1024
+  end
+  cbuf = Heap.alloc_slice[U8](cap)
+  dbuf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(cbuf)
+  defer Heap.free_slice(dbuf)
+
+  # Warmup + byte-exact roundtrip verification
+  clen = fn_comp2(cctx, cbuf.ptr, cap, data.ptr, data.len)
+  if fn_is_err(clen) != 0 or clen == 0
+    return nil
+  end
+  dlen = fn_decomp(dbuf.ptr, data.len, cbuf.ptr, clen)
+  if fn_is_err(dlen) != 0 or dlen != data.len
+    return nil
+  end
+  if data.len > 0 and fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) != 0
+    return nil
+  end
+
+  comp_ns: I64 = 0
+  comp_iters: I32 = 0
+  max_c_iters: I32 = 32
+  if level >= 9
+    max_c_iters = 4
+  end
+  while comp_iters < 1 or (comp_ns < 100000000 and comp_iters < max_c_iters)
+    t0 = time.monotonic_ns()
+    c_it = fn_comp2(cctx, cbuf.ptr, cap, data.ptr, data.len)
+    t1 = time.monotonic_ns()
+    if fn_is_err(c_it) != 0
+      return nil
+    end
+    clen = c_it
+    comp_ns += (t1 - t0)
+    comp_iters += 1
+  end
+
+  dec_ns: I64 = 0
+  dec_iters: I32 = 0
+  while dec_iters < 1 or (dec_ns < 100000000 and dec_iters < 32)
+    t2 = time.monotonic_ns()
+    d_it = fn_decomp(dbuf.ptr, data.len, cbuf.ptr, clen)
+    t3 = time.monotonic_ns()
+    if fn_is_err(d_it) != 0 or d_it != data.len
+      return nil
+    end
+    dec_ns += (t3 - t2)
+    dec_iters += 1
+  end
+
+  ExtCodecStats.new(label, data.len, clen, comp_ns, dec_ns, comp_iters, dec_iters)
+end
+
+def bench_zstd_inmem(data: Slice[U8], threads: I32, out: Array[ExtCodecStats]) -> Bool
+  h_opt = open_shared_lib("libzstd.so.1", "libzstd.so", "libzstd.dylib")
+  if h_opt == nil
+    return false
+  end
+  h = h_opt
+  defer close_shared_lib(h)
+
+  s_cc = load_sym(h, "ZSTD_createCCtx")
+  s_fc = load_sym(h, "ZSTD_freeCCtx")
+  s_sp = load_sym(h, "ZSTD_CCtx_setParameter")
+  s_c2 = load_sym(h, "ZSTD_compress2")
+  s_dc = load_sym(h, "ZSTD_decompress")
+  s_bd = load_sym(h, "ZSTD_compressBound")
+  s_er = load_sym(h, "ZSTD_isError")
+  if s_cc == nil or s_fc == nil or s_sp == nil or s_c2 == nil or s_dc == nil or s_bd == nil or s_er == nil
+    return false
+  end
+
+  fn_cc = bitcast[@[nogc] Fn() -> Ptr[U8]?](s_cc)
+  fn_fc = bitcast[@[nogc] Fn(Ptr[U8]) -> Usize](s_fc)
+  fn_sp = bitcast[@[nogc] Fn(Ptr[U8], I32, I32) -> Usize](s_sp)
+  fn_c2 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Usize, Ptr[U8], Usize) -> Usize](s_c2)
+  fn_dc = bitcast[@[nogc] Fn(Ptr[U8], Usize, Ptr[U8], Usize) -> Usize](s_dc)
+  fn_bd = bitcast[@[nogc] Fn(Usize) -> Usize](s_bd)
+  fn_er = bitcast[@[nogc] Fn(Usize) -> U32](s_er)
+
+  r1_st = run_zstd_inmem_level(fn_cc, fn_fc, fn_sp, fn_c2, fn_dc, fn_bd, fn_er, data, 1, 1, "libzstd -1 -T1")
+  if r1_st != nil
+    out.push(r1_st)
+  end
+  if threads > 1
+    r1_mt = run_zstd_inmem_level(fn_cc, fn_fc, fn_sp, fn_c2, fn_dc, fn_bd, fn_er, data, 1, threads, "libzstd -1 -T#{threads}")
+    if r1_mt != nil
+      out.push(r1_mt)
+    end
+  end
+  r3 = run_zstd_inmem_level(fn_cc, fn_fc, fn_sp, fn_c2, fn_dc, fn_bd, fn_er, data, 3, threads, "libzstd -3 -T#{threads}")
+  if r3 != nil
+    out.push(r3)
+  end
+  r9 = run_zstd_inmem_level(fn_cc, fn_fc, fn_sp, fn_c2, fn_dc, fn_bd, fn_er, data, 9, threads, "libzstd -9 -T#{threads}")
+  if r9 != nil
+    out.push(r9)
+  end
+  r1_st != nil
+end
+
+def bench_lz4_inmem(data: Slice[U8], out: Array[ExtCodecStats]) -> Bool
+  if data.len > 2000000000
+    return false
+  end
+  h_opt = open_shared_lib("liblz4.so.1", "liblz4.so", "liblz4.dylib")
+  if h_opt == nil
+    return false
+  end
+  h = h_opt
+  defer close_shared_lib(h)
+
+  s_bd = load_sym(h, "LZ4_compressBound")
+  s_cd = load_sym(h, "LZ4_compress_default")
+  s_hc = load_sym(h, "LZ4_compress_HC")
+  s_ds = load_sym(h, "LZ4_decompress_safe")
+  if s_bd == nil or s_cd == nil or s_ds == nil
+    return false
+  end
+
+  fn_bd = bitcast[@[nogc] Fn(I32) -> I32](s_bd)
+  fn_cd = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, I32) -> I32](s_cd)
+  fn_ds = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, I32) -> I32](s_ds)
+
+  in_sz = data.len.to_i32
+  cap = fn_bd(in_sz)
+  if cap <= 0
+    return false
+  end
+  cbuf = Heap.alloc_slice[U8](cap.to_usize)
+  dbuf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(cbuf)
+  defer Heap.free_slice(dbuf)
+
+  clen = fn_cd(data.ptr, cbuf.ptr, in_sz, cap)
+  if clen <= 0
+    return false
+  end
+  dlen = fn_ds(cbuf.ptr, dbuf.ptr, clen, in_sz)
+  if dlen != in_sz or (data.len > 0 and fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) != 0)
+    return false
+  end
+
+  comp_ns: I64 = 0
+  comp_iters: I32 = 0
+  while comp_iters < 1 or (comp_ns < 80000000 and comp_iters < 32)
+    t0 = time.monotonic_ns()
+    clen = fn_cd(data.ptr, cbuf.ptr, in_sz, cap)
+    t1 = time.monotonic_ns()
+    comp_ns += (t1 - t0)
+    comp_iters += 1
+  end
+  dec_ns: I64 = 0
+  dec_iters: I32 = 0
+  while dec_iters < 1 or (dec_ns < 80000000 and dec_iters < 64)
+    t2 = time.monotonic_ns()
+    _ = fn_ds(cbuf.ptr, dbuf.ptr, clen, in_sz)
+    t3 = time.monotonic_ns()
+    dec_ns += (t3 - t2)
+    dec_iters += 1
+  end
+  out.push(ExtCodecStats.new("liblz4 -1", data.len, clen.to_usize, comp_ns, dec_ns, comp_iters, dec_iters))
+
+  if s_hc != nil
+    fn_hc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, I32, I32) -> I32](s_hc)
+    clen_hc = fn_hc(data.ptr, cbuf.ptr, in_sz, cap, 9)
+    if clen_hc > 0
+      d_hc = fn_ds(cbuf.ptr, dbuf.ptr, clen_hc, in_sz)
+      if d_hc == in_sz and (data.len == 0 or fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) == 0)
+        c_ns: I64 = 0
+        c_it: I32 = 0
+        while c_it < 1 or (c_ns < 80000000 and c_it < 8)
+          t0 = time.monotonic_ns()
+          clen_hc = fn_hc(data.ptr, cbuf.ptr, in_sz, cap, 9)
+          t1 = time.monotonic_ns()
+          c_ns += (t1 - t0)
+          c_it += 1
+        end
+        d_ns: I64 = 0
+        d_it: I32 = 0
+        while d_it < 1 or (d_ns < 80000000 and d_it < 64)
+          t2 = time.monotonic_ns()
+          _ = fn_ds(cbuf.ptr, dbuf.ptr, clen_hc, in_sz)
+          t3 = time.monotonic_ns()
+          d_ns += (t3 - t2)
+          d_it += 1
+        end
+        out.push(ExtCodecStats.new("liblz4 -9 (HC)", data.len, clen_hc.to_usize, c_ns, d_ns, c_it, d_it))
+      end
+    end
+  end
+  true
+end
+
+def bench_zlib_inmem(data: Slice[U8], out: Array[ExtCodecStats]) -> Bool
+  h_opt = open_shared_lib("libz.so.1", "libz.so", "libz.dylib")
+  if h_opt == nil
+    return false
+  end
+  h = h_opt
+  defer close_shared_lib(h)
+
+  s_bd = load_sym(h, "compressBound")
+  s_c2 = load_sym(h, "compress2")
+  s_uc = load_sym(h, "uncompress")
+  if s_bd == nil or s_c2 == nil or s_uc == nil
+    return false
+  end
+
+  fn_bd = bitcast[@[nogc] Fn(Usize) -> Usize](s_bd)
+  fn_c2 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Usize], Ptr[U8], Usize, I32) -> I32](s_c2)
+  fn_uc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Usize], Ptr[U8], Usize) -> I32](s_uc)
+
+  cap = fn_bd(data.len)
+  if cap < data.len + 1024
+    cap = data.len + 1024
+  end
+  cbuf = Heap.alloc_slice[U8](cap)
+  dbuf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(cbuf)
+  defer Heap.free_slice(dbuf)
+
+  levels: Array[I32] = [1, 6]
+  li: Usize = 0
+  any_ok = false
+  while li < levels.len
+    lv = levels[li]
+    clen: Usize = cap
+    if fn_c2(cbuf.ptr, &clen, data.ptr, data.len, lv) == 0
+      dlen: Usize = data.len
+      if fn_uc(dbuf.ptr, &dlen, cbuf.ptr, clen) == 0 and dlen == data.len and (data.len == 0 or fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) == 0)
+        c_ns: I64 = 0
+        c_it: I32 = 0
+        while c_it < 1 or (c_ns < 80000000 and c_it < 8)
+          clen = cap
+          t0 = time.monotonic_ns()
+          _ = fn_c2(cbuf.ptr, &clen, data.ptr, data.len, lv)
+          t1 = time.monotonic_ns()
+          c_ns += (t1 - t0)
+          c_it += 1
+        end
+        d_ns: I64 = 0
+        d_it: I32 = 0
+        while d_it < 1 or (d_ns < 80000000 and d_it < 16)
+          dlen = data.len
+          t2 = time.monotonic_ns()
+          _ = fn_uc(dbuf.ptr, &dlen, cbuf.ptr, clen)
+          t3 = time.monotonic_ns()
+          d_ns += (t3 - t2)
+          d_it += 1
+        end
+        out.push(ExtCodecStats.new("zlib -#{lv}", data.len, clen, c_ns, d_ns, c_it, d_it))
+        any_ok = true
+      end
+    end
+    li += 1
+  end
+  any_ok
+end
+
+def bench_bz2_inmem(data: Slice[U8], out: Array[ExtCodecStats]) -> Bool
+  if data.len > 2000000000
+    return false
+  end
+  h_opt = open_shared_lib("libbz2.so.1.0", "libbz2.so.1", "libbz2.so")
+  if h_opt == nil
+    return false
+  end
+  h = h_opt
+  defer close_shared_lib(h)
+
+  s_cp = load_sym(h, "BZ2_bzBuffToBuffCompress")
+  s_dc = load_sym(h, "BZ2_bzBuffToBuffDecompress")
+  if s_cp == nil or s_dc == nil
+    return false
+  end
+
+  fn_cp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U32], Ptr[U8], U32, I32, I32, I32) -> I32](s_cp)
+  fn_dc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U32], Ptr[U8], U32, I32, I32) -> I32](s_dc)
+
+  cap = data.len + (data.len / 50) + 1024
+  cbuf = Heap.alloc_slice[U8](cap)
+  dbuf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(cbuf)
+  defer Heap.free_slice(dbuf)
+
+  clen: U32 = cap.to_u32
+  t0 = time.monotonic_ns()
+  if fn_cp(cbuf.ptr, &clen, data.ptr, data.len.to_u32, 9, 0, 30) != 0
+    return false
+  end
+  t1 = time.monotonic_ns()
+
+  dlen: U32 = data.len.to_u32
+  t2 = time.monotonic_ns()
+  if fn_dc(dbuf.ptr, &dlen, cbuf.ptr, clen, 0, 0) != 0 or dlen.to_usize != data.len
+    return false
+  end
+  t3 = time.monotonic_ns()
+  if data.len > 0 and fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) != 0
+    return false
+  end
+  out.push(ExtCodecStats.new("libbz2 -9", data.len, clen.to_usize, t1 - t0, t3 - t2, 1, 1))
+  true
+end
+
+def bench_lzma_inmem(data: Slice[U8], out: Array[ExtCodecStats]) -> Bool
+  h_opt = open_shared_lib("liblzma.so.5", "liblzma.so", "liblzma.dylib")
+  if h_opt == nil
+    return false
+  end
+  h = h_opt
+  defer close_shared_lib(h)
+
+  s_enc = load_sym(h, "lzma_easy_buffer_encode")
+  s_dec = load_sym(h, "lzma_stream_buffer_decode")
+  if s_enc == nil or s_dec == nil
+    return false
+  end
+
+  fn_enc = bitcast[@[nogc] Fn(U32, I32, Ptr[U8]?, Ptr[U8], Usize, Ptr[U8], Ptr[Usize], Usize) -> I32](s_enc)
+  fn_dec = bitcast[@[nogc] Fn(Ptr[U64], U32, Ptr[U8]?, Ptr[U8], Ptr[Usize], Usize, Ptr[U8], Ptr[Usize], Usize) -> I32](s_dec)
+
+  cap = data.len + (data.len / 16) + 4096
+  cbuf = Heap.alloc_slice[U8](cap)
+  dbuf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(cbuf)
+  defer Heap.free_slice(dbuf)
+
+  out_pos: Usize = 0
+  t0 = time.monotonic_ns()
+  # preset = 6, check = 4 (LZMA_CHECK_CRC64)
+  if fn_enc(6, 4, nil, data.ptr, data.len, cbuf.ptr, &out_pos, cap) != 0 or out_pos == 0
+    return false
+  end
+  t1 = time.monotonic_ns()
+
+  memlimit: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+  in_pos: Usize = 0
+  dec_pos: Usize = 0
+  t2 = time.monotonic_ns()
+  if fn_dec(&memlimit, 0, nil, cbuf.ptr, &in_pos, out_pos, dbuf.ptr, &dec_pos, data.len) != 0 or dec_pos != data.len
+    return false
+  end
+  t3 = time.monotonic_ns()
+  if data.len > 0 and fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) != 0
+    return false
+  end
+
+  memlimit = 0xFFFFFFFFFFFFFFFF.to_u64
+  in_pos = 0
+  dec_pos = 0
+  t2b = time.monotonic_ns()
+  if fn_dec(&memlimit, 0, nil, cbuf.ptr, &in_pos, out_pos, dbuf.ptr, &dec_pos, data.len) == 0 and dec_pos == data.len
+    t3b = time.monotonic_ns()
+    out.push(ExtCodecStats.new("liblzma -6", data.len, out_pos, t1 - t0, (t3 - t2) + (t3b - t2b), 1, 2))
+  else
+    out.push(ExtCodecStats.new("liblzma -6", data.len, out_pos, t1 - t0, t3 - t2, 1, 1))
+  end
+  true
+end
