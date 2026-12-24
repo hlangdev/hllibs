@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# JSON exporter and 24-bit ANSI truecolor terminal chart renderer.
+
+import str
+import graph
+import render_svg
+
+def json_esc(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == 34
+      out.push(92)
+      out.push(34)
+    elsif c == 92
+      out.push(92)
+      out.push(92)
+    elsif c == 10
+      out.push(92)
+      out.push(110)
+    elsif c == 13
+      out.push(92)
+      out.push(114)
+    elsif c == 9
+      out.push(92)
+      out.push(116)
+    elsif c < 32
+      out.push(32)
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def hex_digit(c: U8) -> I32
+  if c >= 48 and c <= 57
+    return (c - 48).to_i32
+  end
+  if c >= 97 and c <= 102
+    return (c - 87).to_i32
+  end
+  if c >= 65 and c <= 70
+    return (c - 55).to_i32
+  end
+  0
+end
+
+def esc_seq(code: String) -> String
+  buf = Array[U8].new()
+  buf.push(27)
+  cb = code.slice(0, code.len)
+  i: Usize = 0
+  while i < cb.len
+    buf.push(cb[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def ansi_fg_hex(hex: String) -> String
+  if hex.len != 7 or hex[0] != 35
+    return ""
+  end
+  r = hex_digit(hex[1]) * 16 + hex_digit(hex[2])
+  g = hex_digit(hex[3]) * 16 + hex_digit(hex[4])
+  b = hex_digit(hex[5]) * 16 + hex_digit(hex[6])
+  esc_seq("[38;2;#{r};#{g};#{b}m")
+end
+
+def render_json(report: graph.RepoReport) -> String
+  out = Array[String].new()
+  out.push("{")
+  out.push("  \"repo\": \"#{json_esc(report.repo_name)}\",")
+  out.push("  \"license_policy\": \"#{json_esc(report.license_policy)}\",")
+  out.push("  \"repo_license\": \"#{json_esc(report.repo_license)}\",")
+  out.push("  \"repo_license_status\": \"#{json_esc(report.repo_license_status)}\",")
+  out.push("  \"repo_rejected\": #{render_svg.pick(report.repo_rejected, "true", "false")},")
+  out.push("  \"repo_reject_reason\": \"#{json_esc(report.repo_reject_reason)}\",")
+  out.push("  \"hv_sandbox\": #{render_svg.pick(report.hv_active, "true", "false")},")
+  out.push("  \"summary\": {")
+  out.push("    \"files\": #{report.total_files},")
+  out.push("    \"bytes\": #{report.total_bytes},")
+  out.push("    \"total_lines\": #{report.total_lines},")
+  out.push("    \"code_lines\": #{report.total_code},")
+  out.push("    \"comment_lines\": #{report.total_comment},")
+  out.push("    \"blank_lines\": #{report.total_blank},")
+  out.push("    \"skipped_binaries\": #{report.skipped_binaries},")
+  out.push("    \"rejected_licenses\": #{report.rejected_licenses}")
+  out.push("  },")
+
+  # Languages
+  out.push("  \"languages\": [")
+  i: Usize = 0
+  while i < report.lang_stats.len
+    st = report.lang_stats[i]
+    ld = report.catalog[st.lang_id.to_usize]
+    comma = render_svg.pick(i + 1 < report.lang_stats.len, ",", "")
+    out.push("    {\"id\": #{ld.id}, \"name\": \"#{json_esc(ld.name)}\", \"slug\": \"#{json_esc(ld.slug)}\", \"color\": \"#{ld.color}\", \"text_color\": \"#{ld.text_color}\", \"category\": \"#{json_esc(ld.category)}\", \"is_new\": #{render_svg.pick(ld.is_new, "true", "false")}, \"files\": #{st.files}, \"bytes\": #{st.bytes}, \"total_lines\": #{st.total_lines}, \"code_lines\": #{st.code_lines}, \"comment_lines\": #{st.comment_lines}, \"blank_lines\": #{st.blank_lines}}#{comma}")
+    i += 1
+  end
+  out.push("  ],")
+
+  # Builds
+  out.push("  \"builds\": [")
+  bi: Usize = 0
+  while bi < report.builds.len
+    bn = report.builds[bi]
+    ts = Array[String].new()
+    ti: Usize = 0
+    while ti < bn.targets.len
+      ts.push("\"#{json_esc(bn.targets[ti])}\"")
+      ti += 1
+    end
+    comma = render_svg.pick(bi + 1 < report.builds.len, ",", "")
+    out.push("    {\"system\": \"#{json_esc(bn.system_name)}\", \"manifest\": \"#{json_esc(bn.manifest_path)}\", \"targets\": [#{str.join(ts, ", ")}]}#{comma}")
+    bi += 1
+  end
+  out.push("  ],")
+
+  # Language flows
+  out.push("  \"flows\": [")
+  fi: Usize = 0
+  while fi < report.lang_flows.len
+    fl = report.lang_flows[fi]
+    src = report.catalog[fl.from_lang.to_usize]
+    dst = report.catalog[fl.to_lang.to_usize]
+    comma = render_svg.pick(fi + 1 < report.lang_flows.len, ",", "")
+    out.push("    {\"from_id\": #{fl.from_lang}, \"from\": \"#{json_esc(src.name)}\", \"from_color\": \"#{src.color}\", \"to_id\": #{fl.to_lang}, \"to\": \"#{json_esc(dst.name)}\", \"to_color\": \"#{dst.color}\", \"kind\": \"#{json_esc(fl.kind)}\", \"count\": #{fl.count}}#{comma}")
+    fi += 1
+  end
+  out.push("  ],")
+
+  # Files (capped at 400 for compact JSON)
+  fmax = report.files.len
+  if fmax > 400
+    fmax = 400
+  end
+  out.push("  \"files\": [")
+  xi: Usize = 0
+  while xi < fmax
+    f = report.files[xi]
+    comma = render_svg.pick(xi + 1 < fmax, ",", "")
+    out.push("    {\"id\": #{f.id}, \"path\": \"#{json_esc(f.rel_path)}\", \"name\": \"#{json_esc(f.base_name)}\", \"group\": \"#{json_esc(f.dir_group)}\", \"lang_id\": #{f.lang_id}, \"bytes\": #{f.bytes}, \"code\": #{f.code_lines}, \"comment\": #{f.comment_lines}, \"blank\": #{f.blank_lines}, \"license\": \"#{json_esc(f.license_label)}\", \"license_status\": \"#{json_esc(f.license_status)}\"}#{comma}")
+    xi += 1
+  end
+  out.push("  ],")
+
+  # Edges
+  emax = report.edges.len
+  if emax > 600
+    emax = 600
+  end
+  out.push("  \"edges\": [")
+  ei: Usize = 0
+  while ei < emax
+    e = report.edges[ei]
+    comma = render_svg.pick(ei + 1 < emax, ",", "")
+    out.push("    {\"from\": #{e.from_file_id}, \"to\": #{e.to_file_id}, \"from_lang\": #{e.from_lang}, \"to_lang\": #{e.to_lang}, \"kind\": \"#{json_esc(e.kind)}\", \"label\": \"#{json_esc(e.label)}\"}#{comma}")
+    ei += 1
+  end
+  out.push("  ],")
+
+  # Rejected items
+  out.push("  \"rejected\": [")
+  ri: Usize = 0
+  while ri < report.rejected.len
+    rj = report.rejected[ri]
+    comma = render_svg.pick(ri + 1 < report.rejected.len, ",", "")
+    out.push("    {\"path\": \"#{json_esc(rj.rel_path)}\", \"category\": \"#{json_esc(rj.category)}\", \"reason\": \"#{json_esc(rj.reason)}\"}#{comma}")
+    ri += 1
+  end
+  out.push("  ]")
+  out.push("}")
+  str.join(out, "\n") + "\n"
+end
+
+def render_terminal_summary(report: graph.RepoReport, use_color: Bool) -> String
+  out = Array[String].new()
+  reset = render_svg.pick(use_color, esc_seq("[0m"), "")
+  bold = render_svg.pick(use_color, esc_seq("[1m"), "")
+  dim = render_svg.pick(use_color, esc_seq("[2m"), "")
+
+  hv_str = render_svg.pick(report.hv_active, "HV dual-plane sandbox", "direct analyzer")
+  out.push("#{bold}prism#{reset} — #{bold}#{report.repo_name}#{reset} #{dim}(#{hv_str}, policy=#{report.license_policy})#{reset}")
+  out.push("  Files: #{report.total_files}  |  Code: #{report.total_code}  |  Comments: #{report.total_comment}  |  Blank: #{report.total_blank}  |  Links: #{report.edges.len}")
+  out.push("  License: #{report.repo_license} (#{report.repo_license_status})  |  Skipped binaries: #{report.skipped_binaries}  |  Rejected licenses: #{report.rejected_licenses}")
+  if report.repo_rejected
+    out.push("  REJECTED REPO: #{report.repo_reject_reason}")
+  end
+  out.push("")
+
+  if report.lang_stats.len > 0
+    max_code = report.lang_stats[0].code_lines
+    if max_code <= 0
+      max_code = 1
+    end
+    lim = report.lang_stats.len
+    if lim > 16
+      lim = 16
+    end
+    i: Usize = 0
+    while i < lim
+      st = report.lang_stats[i]
+      ld = report.catalog[st.lang_id.to_usize]
+      bar_len = (st.code_lines * 32) / max_code
+      if bar_len < 1 and st.code_lines > 0
+        bar_len = 1
+      end
+      bar = str.repeat("█", bar_len)
+      fg = render_svg.pick(use_color, ansi_fg_hex(ld.color), "")
+      # Pad language name cleanly
+      nm = ld.name
+      while nm.len < 14
+        nm = nm + " "
+      end
+      pct = render_svg.fmt_pct(st.code_lines, report.total_code)
+      while pct.len < 6
+        pct = " " + pct
+      end
+      flbl = render_svg.pick(st.files == 1, "file", "files")
+      out.push("  #{fg}#{bar}#{reset} #{nm} #{pct}  #{st.code_lines} lines (#{st.files} #{flbl}) #{dim}#{ld.color}#{reset}")
+      i += 1
+    end
+    out.push("")
+  end
+
+  if report.lang_flows.len > 0
+    out.push("  #{bold}How parts talk:#{reset}")
+    fi: Usize = 0
+    while fi < report.lang_flows.len and fi < 10
+      fl = report.lang_flows[fi]
+      src = report.catalog[fl.from_lang.to_usize]
+      dst = report.catalog[fl.to_lang.to_usize]
+      sfg = render_svg.pick(use_color, ansi_fg_hex(src.color), "")
+      dfg = render_svg.pick(use_color, ansi_fg_hex(dst.color), "")
+      out.push("    #{sfg}#{src.name}#{reset} --[#{fl.kind} x#{fl.count}]--> #{dfg}#{dst.name}#{reset}")
+      fi += 1
+    end
+    out.push("")
+  end
+
+  if report.builds.len > 0
+    out.push("  #{bold}Build manifests:#{reset}")
+    bi: Usize = 0
+    while bi < report.builds.len and bi < 8
+      bn = report.builds[bi]
+      out.push("    • #{bn.system_name}: #{bn.manifest_path}")
+      bi += 1
+    end
+  end
+
+  str.join(out, "\n") + "\n"
+end

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- Added 6 `@[nogc]` theme presets (`theme_cinema()`, `theme_bauhaus()`, `theme_linen()`, `theme_telemetry()`, `theme_bento()`, `theme_monochrome()`) alongside unified preset lookup/cycling helpers (`theme_preset_count`, `theme_by_index`, `theme_preset_name`, `theme_preset_slug`, `theme_index_from_name`, `theme_by_name`, `theme_list_help`) in `theme.hln`, re-exported from `ui.hln` and `lib.hln`.
+- Updated `Ui` controls (`header_bar`, `badge`, `tabs`, `button`, `compact_button`, `accent_button`) to adapt corner radius to `@theme.corner_radius` (preserving existing `10px` presets while supporting sharp `0px` Bauhaus, `4px` Telemetry/Monochrome, `12px` Cinema, and `14px` Bento geometry).
+- Added `theme_midnight()` (deep obsidian slate palette with luminous cyan/indigo accents) and `theme_warm_paper()` (warm editorial off-white palette with forest green accents) in `theme.hln`, re-exported from `ui.hln`.
+- Added dashboard and data-visualization widgets on `Ui` (`widgets_ext.hln` + `ui.hln`): `stat_card`, `pill_tag`, `stacked_bar`, `donut_chart`, `treemap`, `node_graph`, and `search_input`, along with the `BarSegment`, `TreemapItem`, `GraphNode`, and `GraphEdge` data structs.
+- Added headless unit and pixel-readback tests covering the new themes and dashboard visualization widgets.
+
 ## 0.2.0
 
 - Split low-level rendering/typography/GPU detection into `hlgraphics` and Wayland/X11 windowing into `hlwin`, linked in `h.toml` via `hlpkg`.

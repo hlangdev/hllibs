@@ -8,6 +8,7 @@ import "color"
 import "font8x8"
 import "font"
 import "canvas"
+import "instrument"
 import "gpu"
 import "render3d"
 import "vk_shaders"
@@ -536,4 +537,342 @@ def test_sqrt_shadow_bounds_lerp_nan_and_r3d_sin() -> Void
   s_huge = r3d_sin(10000.0.to_f32)
   t.assert(s_huge >= -1.01.to_f32 and s_huge <= 1.01.to_f32, "r3d_sin(10000) finite in [-1, 1]")
   t.assert(r3d_sin(2000000000.0.to_f32) == 0.0.to_f32, "r3d_sin(2e9) guarded")
+end
+
+def test_font_inter_mono_and_retina_buckets() -> Void
+  # Verify 16-step Retina bucket mapping (0..63)
+  t.assert_eq(ft_choose_bucket(10, false), 0.to_usize, "10px sans reg -> 0")
+  t.assert_eq(ft_choose_bucket(15, false), 5.to_usize, "15px sans reg -> 5")
+  t.assert_eq(ft_choose_bucket(24, false), 10.to_usize, "24px sans reg -> 10")
+  t.assert_eq(ft_choose_bucket(32, false), 12.to_usize, "32px sans reg -> 12")
+  t.assert_eq(ft_choose_bucket(48, false), 15.to_usize, "48px sans reg -> 15")
+  t.assert_eq(ft_choose_bucket(16, true), 22.to_usize, "16px sans bold -> 22")
+  t.assert_eq(ft_choose_bucket(48, true), 31.to_usize, "48px sans bold -> 31")
+  t.assert_eq(ft_choose_bucket_ex(10, false, true), 32.to_usize, "10px mono reg -> 32")
+  t.assert_eq(ft_choose_bucket_ex(32, false, true), 44.to_usize, "32px mono reg -> 44")
+  t.assert_eq(ft_choose_bucket_ex(48, true, true), 63.to_usize, "48px mono bold -> 63")
+  t.assert_eq(ft_bucket_px(0), 10, "bucket 0 == 10px")
+  t.assert_eq(ft_bucket_px(5), 15, "bucket 5 == 15px")
+  t.assert_eq(ft_bucket_px(12), 32, "bucket 12 == 32px")
+  t.assert_eq(ft_bucket_px(15), 48, "bucket 15 == 48px")
+  t.assert_eq(ft_bucket_px(44), 32, "mono bucket 44 == 32px")
+  t.assert_eq(ft_bucket_px(63), 48, "mono bold bucket 63 == 48px")
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  t.assert(fe.ready, "font engine ready")
+  lbl = font_engine_label(&fe)
+  t.assert(lbl.len > 0, "font label non-empty")
+
+  w: I32 = 420
+  h: I32 = 220
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc font test fb")
+  defer t_free(raw)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  canvas_clear(&c, rgb(12, 14, 18))
+
+  # 1. Mono discovery + monospace fixed advance + byte-level draw/measure APIs
+  mono_s = "01:42.88 HZ"
+  m_w = font_measure_mono_bytes(&fe, mono_s.cstr, mono_s.len, 16, false)
+  m_cw = canvas_measure_mono_px(&c, mono_s, 16, false)
+  t.assert(m_w > 50, "mono bytes width positive")
+  t.assert_eq(m_w, m_cw, "canvas_measure_mono_px matches font_measure_mono_bytes")
+
+  clip = Rect.new(0, 0, w, h)
+  drawn_m = font_draw_mono_bytes(&fe, c.pixels, c.stride, clip, 12, 12, mono_s.cstr, mono_s.len, 16, false, rgb(240, 245, 250))
+  t.assert_eq(drawn_m, m_w, "font_draw_mono_bytes returns measured width")
+
+  if fe.face_mono != nil
+    wi = canvas_measure_mono_px(&c, "iiii", 16, false)
+    ww = canvas_measure_mono_px(&c, "WWWW", 16, false)
+    t.assert_eq(wi, ww, "monospace face has equal advance for iiii and WWWW")
+  end
+
+  # 2. Tracked silkscreen text (positive tracking increases width by (N - 1) * tracking_px)
+  trk_s = "SIGNAL"
+  w_t0 = font_measure_tracked_bytes(&fe, trk_s.cstr, trk_s.len, 14, true, false, 0)
+  w_t3 = font_measure_tracked_bytes(&fe, trk_s.cstr, trk_s.len, 14, true, false, 3)
+  t.assert_eq(w_t3, w_t0 + 5 * 3, "tracked width adds (N - 1) * tracking_px")
+  t.assert_eq(canvas_measure_tracked_px(&c, trk_s, 14, true, false, 3), w_t3, "canvas_measure_tracked_px parity")
+  drawn_t = font_draw_tracked_bytes(&fe, c.pixels, c.stride, clip, 12, 42, trk_s.cstr, trk_s.len, 14, true, false, 3, rgb(255, 220, 120))
+  t.assert_eq(drawn_t, w_t3, "font_draw_tracked_bytes returns measured width")
+  canvas_draw_mono_px(&c, 180, 12, "99.9%", 14, true, rgb(120, 235, 190))
+  canvas_draw_tracked_px(&c, 180, 42, "CALIBRATED", 11, true, true, 2, rgb(200, 210, 225))
+
+  # 3. 32px & 48px Retina bucket measurements and rendering
+  w14 = canvas_measure_text_px(&c, "VIGIL", 14, true)
+  w24 = canvas_measure_text_px(&c, "VIGIL", 24, true)
+  w32 = canvas_measure_text_px(&c, "VIGIL", 32, true)
+  w48 = canvas_measure_text_px(&c, "VIGIL", 48, true)
+  t.assert(w14 > 0 and w14 < w24 and w24 < w32 and w32 < w48, "14 < 24 < 32 < 48 Retina widths strictly grow")
+
+  canvas_draw_text_px(&c, 12, 74, "32PX", 32, true, rgb(255, 255, 255))
+  canvas_draw_mono_px(&c, 12, 126, "48PX", 48, true, rgb(255, 255, 255))
+
+  lit_32: U32 = 0
+  y: I32 = 72
+  while y < 120
+    x: I32 = 12
+    while x < 200
+      p = argb_to_color(canvas_get_pixel(&c, x, y))
+      if p.r > 160 and p.g > 160 and p.b > 160
+        lit_32 += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(lit_32 > 180, "32px Retina glyphs rendered crisp visible pixels")
+
+  lit_48: U32 = 0
+  y = 124
+  while y < 205
+    x: I32 = 12
+    while x < 240
+      p = argb_to_color(canvas_get_pixel(&c, x, y))
+      if p.r > 160 and p.g > 160 and p.b > 160
+        lit_48 += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(lit_48 > 320, "48px Retina mono glyphs rendered crisp visible pixels")
+
+  # 4. Graceful font8x8 fallback when c.font == nil
+  canvas_set_font(&c, nil)
+  canvas_clear(&c, rgb(0, 0, 0))
+  fb_mw = canvas_measure_mono_px(&c, "AB", 16, false)
+  fb_tw = canvas_measure_tracked_px(&c, "AB", 16, false, true, 4)
+  t.assert_eq(fb_mw, 32, "font8x8 mono fallback 2 chars @ 16px == 32")
+  t.assert_eq(fb_tw, 36, "font8x8 tracked fallback adds tracking_px")
+  canvas_draw_mono_px(&c, 10, 10, "AB", 16, false, rgb(255, 255, 255))
+  canvas_draw_tracked_px(&c, 10, 40, "CD", 16, false, true, 4, rgb(255, 255, 255))
+  fb_lit: U32 = 0
+  y = 10
+  while y < 70
+    x: I32 = 10
+    while x < 80
+      p = argb_to_color(canvas_get_pixel(&c, x, y))
+      if p.r > 200
+        fb_lit += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(fb_lit > 40, "font8x8 mono and tracked fallback render pixels")
+end
+
+def test_instrument_primitives_and_icons() -> Void
+  # Presets check
+  ti = instrument_plate_titanium()
+  ce = instrument_plate_ceramic()
+  t.assert(ti.dark_mode, "titanium preset is dark_mode")
+  t.assert(!ce.dark_mode, "ceramic preset is light mode")
+  t.assert_eq(ti.grain, 3.to_u8, "titanium grain == 3")
+  t.assert_eq(ce.grain, 2.to_u8, "ceramic grain == 2")
+  t.assert_eq(ti.radius, 7, "titanium radius == 7")
+  t.assert_eq(ce.radius, 7, "ceramic radius == 7")
+
+  w: I32 = 420
+  h: I32 = 340
+  pad: Usize = 256
+  fb_len = (w * h).to_usize
+  total_u32 = pad + fb_len + pad
+  raw = t_calloc(total_u32, 4)
+  t.assert(raw != nil, "alloc instrument fb")
+  defer t_free(raw)
+
+  buf = bitcast[Ptr[U32]](raw)
+  canary: U32 = 0xDEADBEEF.to_u32
+  i: Usize = 0
+  while i < total_u32
+    buf[i] = canary
+    i += 1
+  end
+
+  c = canvas_init(&buf[pad], w, h)
+
+  # 1. Anodized bead-blast chassis with micro-dot grid
+  canvas_fill_anodized_chassis(&c, Rect.new(0, 0, w, h), color_from_hex(0x181B22), color_from_hex(0x101318), 3, 24, 24)
+  # Grain produces deterministic pixel variation along the same scanline
+  p_g0 = canvas_get_pixel(&c, 5, 5)
+  diff_grain: U32 = 0
+  gx: I32 = 6
+  while gx < 40
+    if canvas_get_pixel(&c, gx, 5) != p_g0
+      diff_grain += 1
+    end
+    gx += 1
+  end
+  t.assert(diff_grain > 10, "anodized bead-blast grain varies deterministically")
+
+  # 2. Machined titanium panel: top inner catch-light brighter than bottom inner shade
+  pan_ti = Rect.new(16, 16, 180, 96)
+  canvas_fill_machined_panel(&c, pan_ti, ti)
+  ti_top_lip = argb_to_color(canvas_get_pixel(&c, 106, 17))
+  ti_mid = argb_to_color(canvas_get_pixel(&c, 106, 64))
+  ti_bot_lip = argb_to_color(canvas_get_pixel(&c, 106, 110))
+  t.assert(ti_top_lip.r > ti_mid.r, "titanium panel top inner catch-light brighter than interior")
+  t.assert(ti_mid.r > ti_bot_lip.r, "titanium panel bottom inner shade darker than interior")
+
+  # Machined ceramic panel
+  pan_ce = Rect.new(212, 16, 190, 96)
+  canvas_fill_machined_panel(&c, pan_ce, ce)
+  ce_top_lip = argb_to_color(canvas_get_pixel(&c, 307, 17))
+  ce_bot_lip = argb_to_color(canvas_get_pixel(&c, 307, 110))
+  t.assert(ce_top_lip.r > ce_bot_lip.r, "ceramic panel top catch-light brighter than bottom shade")
+
+  # 3. CNC-milled recessed well: top inner shadow darker than interior + bright outer bottom catch-light
+  well_r = Rect.new(30, 34, 152, 42)
+  canvas_fill_recessed_well(
+    &c, well_r, 5,
+    color_from_hex(0x282E3A),
+    color_from_hex(0x101319),
+    rgba(0, 0, 0, 170),
+    rgba(255, 255, 255, 110)
+  )
+  w_top_sh = argb_to_color(canvas_get_pixel(&c, 106, 35))
+  w_mid = argb_to_color(canvas_get_pixel(&c, 106, 55))
+  w_bot_lip = argb_to_color(canvas_get_pixel(&c, 106, 76))
+  t.assert(w_top_sh.r < w_mid.r, "recessed well top inner cast shadow darker than center")
+  t.assert(w_bot_lip.r > ti_mid.r, "recessed well outer bottom catch-light brighter than panel")
+
+  # 4. Tactile keycaps: unpressed vs pressed differ visibly
+  k_up = Rect.new(224, 34, 76, 34)
+  k_dn = Rect.new(312, 34, 76, 34)
+  canvas_fill_tactile_keycap(
+    &c, k_up, 5,
+    color_from_hex(0x2B313E), color_from_hex(0x1E222B),
+    rgba(255, 255, 255, 70), color_from_hex(0x0E1016), false
+  )
+  canvas_fill_tactile_keycap(
+    &c, k_dn, 5,
+    color_from_hex(0x2B313E), color_from_hex(0x1E222B),
+    rgba(255, 255, 255, 70), color_from_hex(0x0E1016), true
+  )
+  up_top = argb_to_color(canvas_get_pixel(&c, 262, 35))
+  dn_top = argb_to_color(canvas_get_pixel(&c, 350, 36))
+  t.assert(up_top.r > dn_top.r, "unpressed keycap top catch-light brighter than pressed recessed top")
+
+  # 5. Pinpoint optical jewel LED
+  canvas_draw_led_dot(&c, 36, 94, 3.2.to_f32, color_from_hex(0x22E58B), color_from_hex(0x090B0E))
+  led_core = argb_to_color(canvas_get_pixel(&c, 36, 94))
+  t.assert(led_core.g > 180, "LED jewel core emits bright emerald green")
+
+  # 6. Calibrated ruler scale ticks
+  canvas_fill_rect(&c, Rect.new(54, 86, 130, 18), color_from_hex(0x12151C))
+  canvas_draw_scale_ticks(&c, 58, 88, 121, 4, 4, 12, 6, rgb(240, 240, 240), rgb(130, 140, 155))
+  maj_end = argb_to_color(canvas_get_pixel(&c, 58, 98))
+  maj_right = argb_to_color(canvas_get_pixel(&c, 178, 98))
+  t.assert(maj_end.r > 220 and maj_right.r > 220, "scale ticks hit exact start and end major marks")
+
+  # 7. Corner hardware registration micro-pins
+  before_pin = canvas_get_pixel(&c, 22, 22)
+  canvas_draw_corner_pins(&c, pan_ti, 6, rgba(0, 0, 0, 190), rgba(255, 255, 255, 85))
+  after_pin = canvas_get_pixel(&c, 22, 22)
+  t.assert(after_pin != before_pin, "corner registration pins rendered inside panel corners")
+
+  # 8. Rotary knobs (dark + light, distinct values)
+  canvas_fill_rect(&c, Rect.new(16, 124, 180, 90), color_from_hex(0x14171E))
+  canvas_draw_rotary_knob(&c, 62, 168, 28, 0.25.to_f32, color_from_hex(0xE63946), true)
+  canvas_draw_rotary_knob(&c, 142, 168, 28, 0.85.to_f32, color_from_hex(0xE63946), true)
+  canvas_fill_rect(&c, Rect.new(212, 124, 90, 90), color_from_hex(0xEFECE4))
+  canvas_draw_rotary_knob(&c, 257, 168, 28, 0.65.to_f32, color_from_hex(0xE63946), false)
+  # Count red accent pixels on 0.85 knob vs 0.25 knob (0.85 has much longer active arc!)
+  red_lo: U32 = 0
+  red_hi: U32 = 0
+  ky: I32 = 136
+  while ky < 200
+    kx: I32 = 0
+    while kx < 64
+      p1 = argb_to_color(canvas_get_pixel(&c, 30 + kx, ky))
+      if p1.r > 180 and p1.g < 90
+        red_lo += 1
+      end
+      p2 = argb_to_color(canvas_get_pixel(&c, 110 + kx, ky))
+      if p2.r > 180 and p2.g < 90
+        red_hi += 1
+      end
+      kx += 1
+    end
+    ky += 1
+  end
+  t.assert(red_lo > 20 and red_hi > red_lo, "rotary knob active accent arc grows with value01")
+
+  # 9. Multi-facet geometric H emblem (dark + light tiles)
+  canvas_draw_h_emblem(&c, 314, 134, 40, color_from_hex(0xE11D48), true)
+  canvas_draw_h_emblem(&c, 364, 134, 40, color_from_hex(0xE11D48), false)
+  emb_hi = argb_to_color(canvas_get_pixel(&c, 326, 146))
+  emb_lo = argb_to_color(canvas_get_pixel(&c, 326, 162))
+  t.assert(emb_hi.r > 160 and emb_lo.r > 80 and emb_hi.r > emb_lo.r, "H emblem has distinct faceted top specular vs bottom shadow")
+
+  # 10. All 15 analytic SDF vector icons (0..14) produce clear anti-aliased coverage
+  canvas_fill_rect(&c, Rect.new(0, 224, w, 116), color_from_hex(0x0E1016))
+  iid: I32 = 0
+  while iid < 15
+    col_i = iid % 8
+    row_i = iid / 8
+    ix = 16 + col_i * 48
+    iy = 236 + row_i * 48
+    canvas_draw_icon(&c, iid, ix, iy, 24, rgb(245, 247, 250))
+    icon_lit: U32 = 0
+    sy: I32 = 0
+    while sy < 24
+      sx: I32 = 0
+      while sx < 24
+        ip = argb_to_color(canvas_get_pixel(&c, ix + sx, iy + sy))
+        if ip.r > 120 and ip.g > 120 and ip.b > 120
+          icon_lit += 1
+        end
+        sx += 1
+      end
+      sy += 1
+    end
+    t.assert(icon_lit >= 20, "SDF icon renders visible pixels")
+    iid += 1
+  end
+
+  # 11. Edge-case resilience (0x0, negative, tiny, OOB rects, NaN knob/LED, invalid icon IDs)
+  nan_f = 0.0.to_f32 / 0.0.to_f32
+  canvas_fill_anodized_chassis(&c, Rect.new(0, 0, 0, 0), rgb(10, 10, 10), rgb(20, 20, 20), 3, 20, 0)
+  canvas_fill_anodized_chassis(&c, Rect.new(-50, -50, 20, 20), rgb(10, 10, 10), rgb(20, 20, 20), 3, 20, 16)
+  canvas_fill_machined_panel(&c, Rect.new(0, 0, 0, 10), ti)
+  canvas_fill_machined_panel(&c, Rect.new(10, 10, 2, 2), ti)
+  canvas_fill_machined_panel(&c, Rect.new(w + 50, h + 50, 40, 40), ti)
+  canvas_fill_recessed_well(&c, Rect.new(-10, -10, 20, 20), 4, rgb(10, 10, 10), rgb(20, 20, 20), rgba(0, 0, 0, 100), rgba(255, 255, 255, 60))
+  canvas_fill_recessed_well(&c, Rect.new(0, 0, 0, 0), 4, rgb(10, 10, 10), rgb(20, 20, 20), rgba(0, 0, 0, 100), rgba(255, 255, 255, 60))
+  canvas_fill_tactile_keycap(&c, Rect.new(0, 0, 2, 2), 4, rgb(30, 30, 30), rgb(20, 20, 20), rgba(255, 255, 255, 40), rgb(0, 0, 0), false)
+  canvas_fill_tactile_keycap(&c, Rect.new(0, 0, 2, 2), 4, rgb(30, 30, 30), rgb(20, 20, 20), rgba(255, 255, 255, 40), rgb(0, 0, 0), true)
+  canvas_draw_led_dot(&c, 50, 50, nan_f, rgb(255, 0, 0), rgb(0, 0, 0))
+  canvas_draw_led_dot(&c, -100, -100, 4.0.to_f32, rgb(255, 0, 0), rgb(0, 0, 0))
+  canvas_draw_scale_ticks(&c, 0, 0, 0, 4, 2, 8, 4, rgb(255, 255, 255), rgb(128, 128, 128))
+  canvas_draw_scale_ticks(&c, 0, 0, 50, 0, 0, 8, 4, rgb(255, 255, 255), rgb(128, 128, 128))
+  canvas_draw_rotary_knob(&c, 50, 50, 20, nan_f, rgb(255, 0, 0), true)
+  canvas_draw_rotary_knob(&c, 50, 50, 0, 0.5.to_f32, rgb(255, 0, 0), true)
+  canvas_draw_rotary_knob(&c, -40, -40, 20, -3.0.to_f32, rgb(255, 0, 0), false)
+  canvas_draw_corner_pins(&c, Rect.new(10, 10, 4, 4), 4, rgb(0, 0, 0), rgb(255, 255, 255))
+  canvas_draw_h_emblem(&c, 0, 0, 0, rgb(255, 0, 0), true)
+  canvas_draw_h_emblem(&c, -20, -20, 24, rgb(255, 0, 0), true)
+  canvas_draw_icon(&c, -1, 10, 10, 24, rgb(255, 255, 255))
+  canvas_draw_icon(&c, 15, 10, 10, 24, rgb(255, 255, 255))
+  canvas_draw_icon(&c, 5, 10, 10, 0, rgb(255, 255, 255))
+  canvas_draw_icon(&c, 5, -50, -50, 24, rgb(255, 255, 255))
+
+  # Zero OOB writes into leading/trailing canary regions
+  bad_canary: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_canary += 1
+    end
+    k += 1
+  end
+  t.assert_eq(bad_canary, 0.to_usize, "zero OOB writes across all instrument primitives and edge cases")
 end

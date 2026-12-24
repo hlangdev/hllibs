@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import test
+import str
+import langs
+import guard
+import analyze
+import graph
+import render_svg
+import render_json
+import render_html
+import render_tui
+import render_gui
+import fs
+
+def test_featured_languages() -> Void
+  cat = langs.build_languages()
+  test.assert_eq_i64(langs.detect_lang_id("src/main.hln").to_i64, 0, "H extension")
+  test.assert_eq_i64(langs.detect_lang_id("worker.hlv").to_i64, 1, "HV extension")
+  test.assert_eq_i64(langs.detect_lang_id("app.blood").to_i64, 2, "Blood extension")
+  test.assert_eq_i64(langs.detect_lang_id("package.blood").to_i64, 2, "Blood manifest")
+  test.assert_eq_i64(langs.detect_lang_id("ring.fire").to_i64, 3, "Fire extension")
+  test.assert_eq_i64(langs.detect_lang_id("scores.aln").to_i64, 4, "Alien .aln")
+  test.assert_eq_i64(langs.detect_lang_id("app.al").to_i64, 4, "Alien .al")
+  test.assert_eq_i64(langs.detect_lang_id("shaders/blur.metal").to_i64, 5, "Metal extension")
+
+  test.assert_eq_str(cat[0].name, "H", "H name")
+  test.assert_eq_str(cat[0].color, "#9b1b4a", "H color")
+  test.assert_eq_str(cat[1].name, "HV", "HV name")
+  test.assert_eq_str(cat[1].color, "#1f6feb", "HV color")
+  test.assert_eq_str(cat[2].name, "Blood", "Blood name")
+  test.assert_eq_str(cat[2].color, "#dc1f3a", "Blood color")
+  test.assert_eq_str(cat[3].name, "Fire", "Fire name")
+  test.assert_eq_str(cat[3].color, "#ff6b1a", "Fire color")
+  test.assert_eq_str(cat[4].name, "Alien", "Alien name")
+  test.assert_eq_str(cat[4].color, "#14b8a6", "Alien color")
+  test.assert_eq_str(cat[5].name, "Metal", "Metal name")
+  test.assert_eq_str(cat[5].color, "#8f14e9", "Metal color")
+end
+
+def test_major_languages_and_builds() -> Void
+  test.assert_eq_i64(langs.detect_lang_id("core.c").to_i64, 6, "C")
+  test.assert_eq_i64(langs.detect_lang_id("engine.cpp").to_i64, 7, "C++")
+  test.assert_eq_i64(langs.detect_lang_id("lib.rs").to_i64, 8, "Rust")
+  test.assert_eq_i64(langs.detect_lang_id("server.go").to_i64, 9, "Go")
+  test.assert_eq_i64(langs.detect_lang_id("build.zig").to_i64, 10, "Zig")
+  test.assert_eq_i64(langs.detect_lang_id("app.ts").to_i64, 33, "TypeScript")
+  test.assert_eq_i64(langs.detect_lang_id("script.py").to_i64, 41, "Python")
+  test.assert_eq_i64(langs.detect_lang_id("Makefile").to_i64, 76, "Makefile")
+  test.assert_eq_str(langs.is_build_manifest("CMakeLists.txt"), "CMake", "CMake manifest")
+  test.assert_eq_str(langs.is_build_manifest("Cargo.toml"), "Cargo", "Cargo manifest")
+  test.assert_eq_str(langs.is_build_manifest("package.blood"), "Blood Pkg", "Blood manifest")
+end
+
+def test_binary_rejection() -> Void
+  test.assert_eq_bool(guard.is_binary_ext("libfoo.a"), true, ".a binary")
+  test.assert_eq_bool(guard.is_binary_ext("app.exe"), true, ".exe binary")
+  test.assert_eq_bool(guard.is_binary_ext("mod.so"), true, ".so binary")
+  test.assert_eq_bool(guard.is_binary_ext("kernel.air"), true, ".air binary")
+  test.assert_eq_bool(guard.is_binary_ext("main.hln"), false, ".hln source")
+
+  elf = Array[U8].new()
+  elf.push(0x7F)
+  elf.push(0x45)
+  elf.push(0x4C)
+  elf.push(0x46)
+  test.assert_eq_str(guard.sniff_binary_magic(elf.as_slice), "ELF binary", "ELF magic")
+
+  ar_s = "!<arch>\nlibfoo.o/"
+  test.assert_eq_str(guard.sniff_binary_magic(ar_s.slice(0, ar_s.len)), "Static archive (.a/.lib)", "archive magic")
+
+  wasm = Array[U8].new()
+  wasm.push(0x00)
+  wasm.push(0x61)
+  wasm.push(0x73)
+  wasm.push(0x6D)
+  test.assert_eq_str(guard.sniff_binary_magic(wasm.as_slice), "WebAssembly binary", "WASM magic")
+end
+
+def test_license_rejection() -> Void
+  ok1 = guard.classify_license_text("// SPDX-License-Identifier: Apache-2.0\n", "open", false)
+  test.assert_eq_bool(ok1.is_rejected, false, "Apache-2.0 allowed")
+  test.assert_eq_str(ok1.status, "open", "Apache-2.0 status")
+
+  ok2 = guard.classify_license_text("# SPDX-License-Identifier: MIT\n", "strict", false)
+  test.assert_eq_bool(ok2.is_rejected, false, "MIT allowed under strict")
+
+  bad1 = guard.classify_license_text("// Copyright 2026 Acme. All Rights Reserved.\n", "open", false)
+  test.assert_eq_bool(bad1.is_rejected, true, "All Rights Reserved rejected")
+  test.assert_eq_str(bad1.status, "closed", "All Rights Reserved status")
+
+  bad2 = guard.classify_license_text("# Proprietary and Confidential - Internal Use Only\n", "open", false)
+  test.assert_eq_bool(bad2.is_rejected, true, "Proprietary rejected")
+
+  bad3 = guard.classify_license_text("// SPDX-License-Identifier: LicenseRef-Custom-Strict\n", "open", false)
+  test.assert_eq_bool(bad3.is_rejected, true, "Custom LicenseRef rejected")
+  test.assert_eq_str(bad3.status, "non_osi", "Custom LicenseRef status")
+
+  bad4 = guard.classify_license_text("# SPDX-License-Identifier: LicenseRef-NonCommercial-1.0\n", "open", false)
+  test.assert_eq_bool(bad4.is_rejected, true, "Noncommercial LicenseRef rejected")
+
+  bad5 = guard.classify_license_text("# SPDX-License-Identifier: Unlicensed\n", "open", false)
+  test.assert_eq_bool(bad5.is_rejected, true, "Unlicensed SPDX rejected")
+
+  warn1 = guard.classify_license_text("// Proprietary and Confidential\n", "warn", false)
+  test.assert_eq_bool(warn1.is_rejected, false, "warn mode does not reject")
+  test.assert_eq_str(warn1.status, "closed", "warn mode preserves status")
+
+  strict_un = guard.classify_license_text("def hello() -> Int\n  1\nend\n", "strict", false)
+  test.assert_eq_bool(strict_un.is_rejected, true, "strict rejects unlabeled")
+
+  mit_full = "MIT License\nCopyright (c) 2026 Test. All rights reserved.\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files"
+  ok3 = guard.classify_license_text(mit_full, "open", true)
+  test.assert_eq_bool(ok3.is_rejected, false, "MIT with ARR boilerplate allowed")
+  test.assert_eq_str(ok3.label, "MIT", "MIT detected")
+end
+
+def test_edge_extraction() -> Void
+  h_src = "# comment\nimport graph\nextern \"C\" def foo() -> I32\n"
+  hm = analyze.analyze_source(h_src, 0, 2)
+  test.assert_eq_i64(hm.comment_lines, 1, "H comments")
+  test.assert_eq_i64(hm.code_lines, 2, "H code")
+  test.assert(hm.edges.len >= 2, "H edges")
+
+  b_src = "// blood mod\nnamespace app.core\nuse net.http\nextern fn c_fn()\n"
+  bm = analyze.analyze_source(b_src, 2, 1)
+  test.assert_eq_i64(bm.comment_lines, 1, "Blood comments")
+  test.assert(bm.edges.len >= 2, "Blood edges")
+
+  f_src = "-- fire\nimport ring\ndef f() uses [Files.Read] := 1\n"
+  fm = analyze.analyze_source(f_src, 3, 3)
+  test.assert_eq_i64(fm.comment_lines, 1, "Fire comments")
+  test.assert(fm.edges.len >= 2, "Fire edges")
+
+  a_src = "; alien\n(import \"lib/core.aln\")\n"
+  am = analyze.analyze_source(a_src, 4, 10)
+  test.assert_eq_i64(am.comment_lines, 1, "Alien comments")
+  test.assert(am.edges.len >= 1, "Alien edges")
+
+  m_src = "// metal shader\n#include <metal_stdlib>\nkernel void blur() {}\n"
+  mm = analyze.analyze_source(m_src, 5, 1)
+  test.assert_eq_i64(mm.comment_lines, 1, "Metal comments")
+  test.assert(mm.edges.len >= 2, "Metal edges")
+end
+
+def test_renders() -> Void
+  r = graph.RepoReport.new("demo", ".", "open")
+  r.repo_license = "Apache-2.0"
+  r.repo_license_status = "open"
+  st = graph.LangStat.new(2)
+  st.files = 3
+  st.code_lines = 120
+  r.lang_stats.push(st)
+  r.total_files = 3
+  r.total_code = 120
+
+  svg = render_svg.render_svg(r)
+  test.assert(str.contains(svg, "#dc1f3a"), "SVG contains Blood color")
+  test.assert(str.contains(svg, "Blood"), "SVG contains Blood name")
+
+  js = render_json.render_json(r)
+  test.assert(str.contains(js, "\"repo\": \"demo\""), "JSON repo name")
+  test.assert(str.contains(js, "\"#dc1f3a\""), "JSON Blood color")
+
+  html = render_html.render_html(r)
+  test.assert(str.contains(html, "<!doctype html>"), "HTML doctype")
+  test.assert(str.contains(html, "color-scheme"), "HTML color-scheme")
+  test.assert(str.contains(html, "treemapSvg"), "HTML treemap")
+
+  tui_plain = render_tui.render_tui_snapshot(r, 120, 34, 0, false)
+  test.assert(str.contains(tui_plain, "PRISM"), "TUI snapshot header")
+  test.assert(str.contains(tui_plain, "demo"), "TUI snapshot repo name")
+  test.assert(str.contains(tui_plain, "Blood"), "TUI snapshot language")
+
+  tui_ansi = render_tui.render_tui_snapshot(r, 120, 34, 0, true)
+  test.assert(str.contains(tui_ansi, "[0;"), "TUI ANSI snapshot escape sequences")
+
+  shot_path = "build/test_prism_gui.png"
+  ok_png = render_gui.render_gui_screenshot(r, shot_path, 960, 640, 0, true)
+  test.assert_eq_bool(ok_png, true, "GUI headless PNG render succeeded")
+  test.assert_eq_bool(fs.exists(shot_path), true, "GUI headless PNG file created")
+end
+
+def test_resolve_import_no_ext_collision() -> Void
+  r = graph.RepoReport.new("demo", ".", "open")
+  e0 = Array[analyze.RawEdge].new()
+  e1 = Array[analyze.RawEdge].new()
+  e2 = Array[analyze.RawEdge].new()
+  e3 = Array[analyze.RawEdge].new()
+  e4 = Array[analyze.RawEdge].new()
+  r.files.push(graph.FileNode.new(0, "apps/hlcheck/h.toml", "h.toml", "apps", 80, 10, 1, 1, 0, 0, "open", "open", e0))
+  r.files.push(graph.FileNode.new(1, "src/c.toml", "c.toml", "src", 80, 10, 1, 1, 0, 0, "open", "open", e1))
+  r.files.push(graph.FileNode.new(2, "src/parser.rs", "parser.rs", "src", 8, 10, 1, 1, 0, 0, "open", "open", e2))
+  r.files.push(graph.FileNode.new(3, "pkg/utils.py", "utils.py", "pkg", 41, 10, 1, 1, 0, 0, "open", "open", e3))
+  r.files.push(graph.FileNode.new(4, "include/net.h", "net.h", "include", 6, 10, 1, 1, 0, 0, "open", "open", e4))
+  r.files[0].raw_edges.push(analyze.RawEdge.new("include", "stdint.h"))
+  r.files[0].raw_edges.push(analyze.RawEdge.new("include", "stdio.h"))
+  r.files[0].raw_edges.push(analyze.RawEdge.new("include", "missing.c"))
+  r.files[0].raw_edges.push(analyze.RawEdge.new("import", "crate::pkg::parser"))
+  r.files[0].raw_edges.push(analyze.RawEdge.new("import", "pkg.utils"))
+  r.files[0].raw_edges.push(analyze.RawEdge.new("include", "include/net.h"))
+  graph.build_dependency_graph(r)
+  test.assert_eq_i64(r.edges.len.to_i64, 3, "only real module/header imports resolve")
+  test.assert_eq_i64(r.edges[0].to_file_id.to_i64, 2, "crate::pkg::parser resolves to parser.rs")
+  test.assert_eq_i64(r.edges[1].to_file_id.to_i64, 3, "pkg.utils resolves to utils.py")
+  test.assert_eq_i64(r.edges[2].to_file_id.to_i64, 4, "include/net.h resolves to net.h")
+end
+
+def test_job_scaling_up_to_64_cores() -> Void
+  test.assert_eq_i64(graph.clamp_jobs(0).to_i64, 1, "clamp_jobs floors at 1")
+  test.assert_eq_i64(graph.clamp_jobs(-4).to_i64, 1, "clamp_jobs floors negatives at 1")
+  test.assert_eq_i64(graph.clamp_jobs(64).to_i64, 64, "clamp_jobs allows 64")
+  test.assert_eq_i64(graph.clamp_jobs(128).to_i64, 64, "clamp_jobs caps at 64")
+  test.assert(graph.default_cpu_jobs() >= 1 and graph.default_cpu_jobs() <= 64, "auto CPU jobs in 1..64")
+  test.assert_eq_i64(graph.resolve_job_count(64, 10, false).to_i64, 1, "tiny repo stays single-threaded")
+  test.assert_eq_i64(graph.resolve_job_count(64, 1000, false).to_i64, 64, "large direct scan scales to 64 cores")
+  test.assert_eq_i64(graph.resolve_job_count(64, 1600, true).to_i64, 64, "large HV sandbox scan scales to 64 cores")
+  test.assert_eq_i64(graph.resolve_job_count(64, 224, true).to_i64, 10, "medium HV scan batches 24 files per worker")
+  test.assert_eq_i64(graph.resolve_job_count(1, 2000, true).to_i64, 1, "explicit -j 1 stays single-threaded")
+end
+
+def main() -> I32
+  test_featured_languages()
+  test_major_languages_and_builds()
+  test_binary_rejection()
+  test_license_rejection()
+  test_edge_extraction()
+  test_renders()
+  test_resolve_import_no_ext_collision()
+  test_job_scaling_up_to_64_cores()
+  test.report_summary("tests/prism_test.hln", test.hl_test_checks - test.hl_test_fails, test.hl_test_fails)
+  if test.hl_test_fails > 0
+    return 1
+  end
+  0
+end

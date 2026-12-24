@@ -112,7 +112,7 @@ end
 class DemoState
   active_tab: I32
   count: I32
-  dark_mode: Bool
+  theme_idx: I32
   show_metrics: Bool
   accent_mix: F32
   speed: F32
@@ -153,7 +153,7 @@ class DemoState
   def initialize()
     @active_tab = 0
     @count = 7
-    @dark_mode = true
+    @theme_idx = 0
     @show_metrics = true
     @accent_mix = 35.0.to_f32
     @speed = 72.0.to_f32
@@ -277,21 +277,18 @@ def render_demo(
   end
 
   u.header_bar("hlgui", "hlwin + hlgraphics + hlshaders (Vulkan GPU)") do |bar|
-    theme_lbl = "Light"
-    if !st.dark_mode
-      theme_lbl = "Dark"
-    end
+    theme_lbl = "Theme: #{theme_preset_name(st.theme_idx)}"
     b1_w = canvas_measure_text_px(&bar.canvas, st.backend_label, 12, true) + 26
     b2_w = canvas_measure_text_px(&bar.canvas, vendor_str, 12, true) + 26
     b3_w = canvas_measure_text_px(&bar.canvas, theme_lbl, 12, true) + 22
-    if b3_w < 64
-      b3_w = 64
+    if b3_w < 84
+      b3_w = 84
     end
     bar.push_right(b1_w + b2_w + b3_w + 16)
     bar.badge(st.backend_label, u.theme.accent)
     bar.badge(vendor_str, vendor_col)
     if bar.compact_button(theme_lbl)
-      st.dark_mode = !st.dark_mode
+      st.theme_idx = (st.theme_idx + 1) % theme_preset_count()
     end
   end
 
@@ -634,7 +631,35 @@ def render_demo(
           end
         end
         p.separator()
-        st.dark_mode = p.toggle("Dark slate theme", st.dark_mode)
+        p.muted_label("Theme Preset (#{theme_preset_name(st.theme_idx)}):")
+        p.hstack(30, 6) do |tr1|
+          if tr1.compact_button("Cinema")
+            st.theme_idx = 5
+          end
+          if tr1.compact_button("Bauhaus")
+            st.theme_idx = 6
+          end
+          if tr1.compact_button("Linen")
+            st.theme_idx = 7
+          end
+          if tr1.compact_button("Telemetry")
+            st.theme_idx = 8
+          end
+        end
+        p.hstack(30, 6) do |tr2|
+          if tr2.compact_button("Bento")
+            st.theme_idx = 9
+          end
+          if tr2.compact_button("Mono")
+            st.theme_idx = 10
+          end
+          if tr2.compact_button("Dark")
+            st.theme_idx = 0
+          end
+          if tr2.compact_button("Light")
+            st.theme_idx = 1
+          end
+        end
         st.show_metrics = p.checkbox("Show live buffer fill meter", st.show_metrics)
         st.speed = p.slider("Buffer fill target", st.speed, 0.0.to_f32, 100.0.to_f32)
         st.accent_mix = p.slider("Gradient hue shift", st.accent_mix, 0.0.to_f32, 100.0.to_f32)
@@ -855,6 +880,12 @@ def main() -> I32
     elsif a == "--backend" and ai + 1 < args.len
       requested = parse_backend_name(args[ai + 1])
       ai += 1
+    elsif a == "--theme" and ai + 1 < args.len
+      ti = theme_index_from_name(args[ai + 1])
+      if ti >= 0
+        st.theme_idx = ti
+      end
+      ai += 1
     end
     ai += 1
   end
@@ -881,13 +912,14 @@ def main() -> I32
 
     c = canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
     canvas_set_font(&c, &fe)
-    u = Ui.new(c, theme_dark(), inp)
+    th_h = theme_by_index(st.theme_idx)
+    u = Ui.new(c, th_h, inp)
 
     if bench_frames > 0
       t0 = now_us()
       bf: I32 = 0
       while bf < bench_frames
-        u.begin_frame(c, theme_dark(), inp)
+        u.begin_frame(c, th_h, inp)
         _ = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
         u.end_frame()
         bf += 1
@@ -902,7 +934,7 @@ def main() -> I32
       return 0
     end
 
-    u.begin_frame(c, theme_dark(), inp)
+    u.begin_frame(c, th_h, inp)
     _ = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
     u.end_frame()
     if !canvas_save_ppm(&u.canvas, headless_out)
@@ -933,7 +965,7 @@ def main() -> I32
   end
   c0 = canvas_init(p0_opt, pb0.width, pb0.height)
   canvas_set_font(&c0, &fe)
-  u = Ui.new(c0, theme_dark(), inp)
+  u = Ui.new(c0, theme_by_index(st.theme_idx), inp)
   win_ptr = &win
   u.set_clipboard_hooks(
     fn(s: String) -> Void do
@@ -960,10 +992,7 @@ def main() -> I32
       end
       st.dt_sec = dt_f
 
-      th = theme_dark()
-      if !st.dark_mode
-        th = theme_light()
-      end
+      th = theme_by_index(st.theme_idx)
       st.scale_pct = window_scale_percent(&win)
       st.frames_rendered = frames + 1
 

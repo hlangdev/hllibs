@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Standalone vector SVG chart generator using exact language brand colors.
+
+import str
+import math
+import graph
+
+def pick(cond: Bool, a: String, b: String) -> String
+  if cond
+    return a
+  end
+  b
+end
+
+def xml_esc(s: String) -> String
+  r = str.replace_all(s, "&", "&amp;")
+  r = str.replace_all(r, "<", "&lt;")
+  r = str.replace_all(r, ">", "&gt;")
+  r = str.replace_all(r, "\"", "&quot;")
+  r = str.replace_all(r, "'", "&#39;")
+  r
+end
+
+def fmt_f2(v: F64) -> String
+  # Format float with 2 decimal places without pulling in printf
+  neg = v < 0.0
+  a = v
+  if neg
+    a = -v
+  end
+  scaled = (a * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  fstr = "#{frac}"
+  if frac < 10
+    fstr = "0#{frac}"
+  end
+  if neg
+    return "-#{whole}.#{fstr}"
+  end
+  "#{whole}.#{fstr}"
+end
+
+def fmt_pct(part: I64, total: I64) -> String
+  if total <= 0
+    return "0.0%"
+  end
+  scaled = (part * 1000) / total
+  w = scaled / 10
+  d = scaled % 10
+  "#{w}.#{d}%"
+end
+
+def fmt_num(n: I64) -> String
+  if n >= 1000000
+    return "#{n / 1000000}.#{(n % 1000000) / 100000}M"
+  end
+  if n >= 1000
+    return "#{n / 1000}.#{(n % 1000) / 100}k"
+  end
+  "#{n}"
+end
+
+def render_donut_arc(cx: F64, cy: F64, r_out: F64, r_in: F64, a0: F64, a1: F64, color: String, title: String) -> String
+  sweep = a1 - a0
+  if sweep <= 0.002
+    return ""
+  end
+  # Full circle fallback uses two rings
+  pi2 = 6.283185307179586
+  if sweep >= pi2 - 0.002
+    return "<circle cx=\"#{fmt_f2(cx)}\" cy=\"#{fmt_f2(cy)}\" r=\"#{fmt_f2((r_out + r_in) / 2.0)}\" fill=\"none\" stroke=\"#{color}\" stroke-width=\"#{fmt_f2(r_out - r_in)}\"><title>#{xml_esc(title)}</title></circle>"
+  end
+  large = 0
+  if sweep > 3.141592653589793
+    large = 1
+  end
+  x1 = cx + r_out * math.cos_f64(a0)
+  y1 = cy + r_out * math.sin_f64(a0)
+  x2 = cx + r_out * math.cos_f64(a1)
+  y2 = cy + r_out * math.sin_f64(a1)
+  x3 = cx + r_in * math.cos_f64(a1)
+  y3 = cy + r_in * math.sin_f64(a1)
+  x4 = cx + r_in * math.cos_f64(a0)
+  y4 = cy + r_in * math.sin_f64(a0)
+  "<path d=\"M #{fmt_f2(x1)} #{fmt_f2(y1)} A #{fmt_f2(r_out)} #{fmt_f2(r_out)} 0 #{large} 1 #{fmt_f2(x2)} #{fmt_f2(y2)} L #{fmt_f2(x3)} #{fmt_f2(y3)} A #{fmt_f2(r_in)} #{fmt_f2(r_in)} 0 #{large} 0 #{fmt_f2(x4)} #{fmt_f2(y4)} Z\" fill=\"#{color}\" stroke=\"#0f172a\" stroke-width=\"1.2\"><title>#{xml_esc(title)}</title></path>"
+end
+
+def render_svg(report: graph.RepoReport) -> String
+  out = Array[String].new()
+  width = 1120
+  max_bars: Usize = 12
+  bar_count = report.lang_stats.len
+  if bar_count > max_bars
+    bar_count = max_bars
+  end
+  flow_count = report.lang_flows.len
+  if flow_count > 10
+    flow_count = 10
+  end
+  build_count = report.builds.len
+  if build_count > 6
+    build_count = 6
+  end
+
+  top_section_h: I64 = 470
+  if (bar_count.to_i64 * 28 + 180) > top_section_h
+    top_section_h = bar_count.to_i64 * 28 + 180
+  end
+  bot_y = top_section_h + 24
+  bot_h: I64 = 240
+  if flow_count.to_i64 * 22 + 76 > bot_h
+    bot_h = flow_count.to_i64 * 22 + 76
+  end
+  if build_count.to_i64 * 32 + 76 > bot_h
+    bot_h = build_count.to_i64 * 32 + 76
+  end
+  height = bot_y + bot_h + 52
+
+  out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 #{width} #{height}\" width=\"#{width}\" height=\"#{height}\" font-family=\"system-ui,-apple-system,'Segoe UI',Roboto,sans-serif\">")
+  out.push("<rect width=\"#{width}\" height=\"#{height}\" rx=\"16\" fill=\"#0b1120\"/>")
+  out.push("<rect x=\"1\" y=\"1\" width=\"#{width - 2}\" height=\"#{height - 2}\" rx=\"15\" fill=\"none\" stroke=\"#1e293b\" stroke-width=\"1.5\"/>")
+
+  # Header
+  out.push("<text x=\"36\" y=\"50\" font-size=\"26\" font-weight=\"700\" fill=\"#f8fafc\">#{xml_esc(report.repo_name)}</text>")
+  out.push("<text x=\"36\" y=\"76\" font-size=\"13\" fill=\"#94a3b8\">#{report.total_files} files · #{fmt_num(report.total_code)} code lines · #{report.lang_stats.len} languages · #{report.edges.len} module links</text>")
+
+  # License + HV badges
+  lic_bg = "#334155"
+  if report.repo_license_status == "open"
+    lic_bg = "#14532d"
+  elsif report.repo_license_status == "closed" or report.repo_license_status == "non_osi"
+    lic_bg = "#7f1d1d"
+  end
+  lic_text = "License: " + report.repo_license
+  if lic_text.len > 28
+    lic_text = lic_text.slice(0, 28).to_string
+  end
+  out.push("<rect x=\"700\" y=\"30\" width=\"210\" height=\"28\" rx=\"14\" fill=\"#{lic_bg}\" stroke=\"#475569\" stroke-width=\"1\"/>")
+  out.push("<text x=\"805\" y=\"49\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#f8fafc\">#{xml_esc(lic_text)}</text>")
+
+  hv_bg = pick(report.hv_active, "#1d4ed8", "#334155")
+  hv_lbl = pick(report.hv_active, "HV Sandbox: Active", "Direct Mode")
+  out.push("<rect x=\"922\" y=\"30\" width=\"162\" height=\"28\" rx=\"14\" fill=\"#{hv_bg}\" stroke=\"#60a5fa\" stroke-opacity=\"0.4\" stroke-width=\"1\"/>")
+  out.push("<text x=\"1003\" y=\"49\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#f8fafc\">#{hv_lbl}</text>")
+
+  # Stacked proportional language bar
+  bar_x: F64 = 36.0
+  bar_w: F64 = 1048.0
+  bar_y = 100
+  out.push("<clipPath id=\"stackClip\"><rect x=\"36\" y=\"#{bar_y}\" width=\"1048\" height=\"24\" rx=\"12\"/></clipPath>")
+  out.push("<rect x=\"36\" y=\"#{bar_y}\" width=\"1048\" height=\"24\" rx=\"12\" fill=\"#1e293b\"/>")
+  out.push("<g clip-path=\"url(#stackClip)\">")
+  cur_x = bar_x
+  si: Usize = 0
+  while si < report.lang_stats.len
+    st = report.lang_stats[si]
+    if report.total_code > 0 and st.code_lines > 0
+      seg_w = (st.code_lines.to_f64 / report.total_code.to_f64) * bar_w
+      if seg_w < 1.5
+        seg_w = 1.5
+      end
+      ld = report.catalog[st.lang_id.to_usize]
+      out.push("<rect x=\"#{fmt_f2(cur_x)}\" y=\"#{bar_y}\" width=\"#{fmt_f2(seg_w)}\" height=\"24\" fill=\"#{ld.color}\"><title>#{xml_esc(ld.name)}: #{fmt_pct(st.code_lines, report.total_code)} (#{st.code_lines} lines)</title></rect>")
+      cur_x += seg_w
+    end
+    si += 1
+  end
+  out.push("</g>")
+
+  # Donut Chart card
+  out.push("<rect x=\"36\" y=\"148\" width=\"380\" height=\"#{top_section_h - 148}\" rx=\"12\" fill=\"#111827\" stroke=\"#1f2937\" stroke-width=\"1\"/>")
+  out.push("<text x=\"58\" y=\"178\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">Language Share</text>")
+  cx: F64 = 226.0
+  cy: F64 = 312.0
+  pi2 = 6.283185307179586
+  ang: F64 = -1.5707963267948966
+  if report.total_code > 0
+    di: Usize = 0
+    while di < report.lang_stats.len
+      st = report.lang_stats[di]
+      if st.code_lines > 0
+        frac = st.code_lines.to_f64 / report.total_code.to_f64
+        next_ang = ang + frac * pi2
+        ld = report.catalog[st.lang_id.to_usize]
+        out.push(render_donut_arc(cx, cy, 108.0, 62.0, ang, next_ang, ld.color, "#{ld.name}: #{fmt_pct(st.code_lines, report.total_code)}"))
+        ang = next_ang
+      end
+      di += 1
+    end
+  else
+    out.push("<circle cx=\"226\" cy=\"312\" r=\"85\" fill=\"none\" stroke=\"#334155\" stroke-width=\"44\"/>")
+  end
+  out.push("<text x=\"226\" y=\"306\" text-anchor=\"middle\" font-size=\"26\" font-weight=\"700\" fill=\"#f8fafc\">#{fmt_num(report.total_code)}</text>")
+  out.push("<text x=\"226\" y=\"329\" text-anchor=\"middle\" font-size=\"12\" fill=\"#94a3b8\">code lines</text>")
+
+  # Horizontal Language Bars card
+  out.push("<rect x=\"436\" y=\"148\" width=\"648\" height=\"#{top_section_h - 148}\" rx=\"12\" fill=\"#111827\" stroke=\"#1f2937\" stroke-width=\"1\"/>")
+  out.push("<text x=\"458\" y=\"178\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">Languages &amp; Brand Colors</text>")
+  bi: Usize = 0
+  while bi < bar_count
+    st = report.lang_stats[bi]
+    ld = report.catalog[st.lang_id.to_usize]
+    ry = 204 + bi.to_i64 * 28
+    # Swatch + label
+    out.push("<rect x=\"458\" y=\"#{ry - 10}\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#{ld.color}\" stroke=\"#475569\" stroke-width=\"0.6\"/>")
+    out.push("<text x=\"478\" y=\"#{ry}\" font-size=\"13\" font-weight=\"600\" fill=\"#f1f5f9\">#{xml_esc(ld.name)}</text>")
+    # Bar track + fill
+    max_code = report.lang_stats[0].code_lines
+    if max_code <= 0
+      max_code = 1
+    end
+    bw = (st.code_lines.to_f64 / max_code.to_f64) * 340.0
+    if bw < 3.0 and st.code_lines > 0
+      bw = 3.0
+    end
+    out.push("<rect x=\"608\" y=\"#{ry - 10}\" width=\"340\" height=\"12\" rx=\"6\" fill=\"#1e293b\"/>")
+    out.push("<rect x=\"608\" y=\"#{ry - 10}\" width=\"#{fmt_f2(bw)}\" height=\"12\" rx=\"6\" fill=\"#{ld.color}\"/>")
+    out.push("<text x=\"960\" y=\"#{ry}\" font-size=\"12\" fill=\"#cbd5e1\">#{fmt_pct(st.code_lines, report.total_code)} · #{fmt_num(st.code_lines)} (#{st.files})</text>")
+    bi += 1
+  end
+
+  # Bottom left: Cross-language communication flow
+  out.push("<rect x=\"36\" y=\"#{bot_y}\" width=\"560\" height=\"#{bot_h}\" rx=\"12\" fill=\"#111827\" stroke=\"#1f2937\" stroke-width=\"1\"/>")
+  out.push("<text x=\"58\" y=\"#{bot_y + 30}\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">How Parts Talk to Each Other</text>")
+  if flow_count == 0
+    out.push("<text x=\"58\" y=\"#{bot_y + 68}\" font-size=\"13\" fill=\"#64748b\">No cross-language or module links detected.</text>")
+  else
+    fi: Usize = 0
+    while fi < flow_count
+      fl = report.lang_flows[fi]
+      src = report.catalog[fl.from_lang.to_usize]
+      dst = report.catalog[fl.to_lang.to_usize]
+      fy = bot_y + 58 + fi.to_i64 * 22
+      out.push("<rect x=\"58\" y=\"#{fy - 11}\" width=\"110\" height=\"18\" rx=\"9\" fill=\"#{src.color}\"/>")
+      out.push("<text x=\"113\" y=\"#{fy + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"700\" fill=\"#{src.text_color}\">#{xml_esc(src.name)}</text>")
+      out.push("<line x1=\"174\" y1=\"#{fy - 2}\" x2=\"282\" y2=\"#{fy - 2}\" stroke=\"#64748b\" stroke-width=\"1.5\"/>")
+      out.push("<polygon points=\"282,#{fy - 6} 290,#{fy - 2} 282,#{fy + 2}\" fill=\"#94a3b8\"/>")
+      out.push("<text x=\"230\" y=\"#{fy - 6}\" text-anchor=\"middle\" font-size=\"10\" fill=\"#94a3b8\">#{xml_esc(fl.kind)} (#{fl.count})</text>")
+      out.push("<rect x=\"296\" y=\"#{fy - 11}\" width=\"110\" height=\"18\" rx=\"9\" fill=\"#{dst.color}\"/>")
+      out.push("<text x=\"351\" y=\"#{fy + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"700\" fill=\"#{dst.text_color}\">#{xml_esc(dst.name)}</text>")
+      out.push("<text x=\"420\" y=\"#{fy + 2}\" font-size=\"11\" fill=\"#94a3b8\">#{fl.count} link#{pick(fl.count == 1, "", "s")}</text>")
+      fi += 1
+    end
+  end
+
+  # Bottom right: Build pipeline + Guardrails summary
+  out.push("<rect x=\"616\" y=\"#{bot_y}\" width=\"468\" height=\"#{bot_h}\" rx=\"12\" fill=\"#111827\" stroke=\"#1f2937\" stroke-width=\"1\"/>")
+  out.push("<text x=\"638\" y=\"#{bot_y + 30}\" font-size=\"15\" font-weight=\"700\" fill=\"#e2e8f0\">Build Graph &amp; Guardrails</text>")
+  if build_count == 0
+    out.push("<text x=\"638\" y=\"#{bot_y + 64}\" font-size=\"13\" fill=\"#64748b\">No build manifests detected.</text>")
+  else
+    bidx: Usize = 0
+    while bidx < build_count
+      bn = report.builds[bidx]
+      by = bot_y + 60 + bidx.to_i64 * 28
+      out.push("<rect x=\"638\" y=\"#{by - 12}\" width=\"96\" height=\"20\" rx=\"5\" fill=\"#1e293b\" stroke=\"#38bdf8\" stroke-opacity=\"0.5\"/>")
+      out.push("<text x=\"686\" y=\"#{by + 2}\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"600\" fill=\"#7dd3fc\">#{xml_esc(bn.system_name)}</text>")
+      mp = bn.manifest_path
+      if mp.len > 42
+        mp = "..." + mp.slice(mp.len - 39, mp.len).to_string
+      end
+      out.push("<text x=\"744\" y=\"#{by + 2}\" font-size=\"12\" fill=\"#cbd5e1\">#{xml_esc(mp)}</text>")
+      bidx += 1
+    end
+  end
+  # Guardrail summary pill at bottom of right card
+  gy = bot_y + bot_h - 42
+  out.push("<rect x=\"638\" y=\"#{gy}\" width=\"204\" height=\"26\" rx=\"6\" fill=\"#1e293b\"/>")
+  out.push("<text x=\"740\" y=\"#{gy + 17}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#fbbf24\">Skipped binaries: #{report.skipped_binaries}</text>")
+  rej_col = pick(report.rejected_licenses > 0, "#f87171", "#4ade80")
+  out.push("<rect x=\"854\" y=\"#{gy}\" width=\"208\" height=\"26\" rx=\"6\" fill=\"#1e293b\"/>")
+  out.push("<text x=\"958\" y=\"#{gy + 17}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#{rej_col}\">Rejected licenses: #{report.rejected_licenses}</text>")
+
+  # Footer
+  out.push("<text x=\"36\" y=\"#{height - 18}\" font-size=\"11\" fill=\"#64748b\">Generated by prism (H + HV dual-plane analyzer) · Policy: #{xml_esc(report.license_policy)}</text>")
+  out.push("</svg>")
+  str.join(out, "\n")
+end

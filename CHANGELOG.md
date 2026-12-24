@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `hlgui`: Added 6 `@[nogc]` theme presets (`theme_cinema()`, `theme_bauhaus()`, `theme_linen()`, `theme_telemetry()`, `theme_bento()`, `theme_monochrome()`) plus unified preset registry helpers (`theme_preset_count`, `theme_by_index`, `theme_preset_name`, `theme_preset_slug`, `theme_index_from_name`, `theme_by_name`, `theme_list_help`) and theme-aware widget corner radii across `header_bar`, `badge`, `tabs`, and buttons (`src/theme.hln`, `src/ui.hln`, `src/lib.hln`, `examples/demo.hln`).
+- `hl_prism`: Added Apache-2.0 multi-language repository architecture analyzer and visualizer (82 languages with canonical brand colors, binary/license guardrails, HTML/SVG/JSON exports, native `hlgui` desktop dashboard with all 11 theme presets, 24-bit `hl_tui` terminal dashboard, and pure-H cross-platform `HVHM` worker IPC with optional `prism_worker.hlv`).
+- `hlgui`: Added `theme_midnight()` and `theme_warm_paper()` presets (`src/theme.hln`), `BarSegment`, `TreemapItem`, `GraphNode`, `GraphEdge`, and interactive data-visualization / dashboard widgets (`stat_card`, `pill_tag`, `stacked_bar`, `donut_chart`, `treemap`, `node_graph`, `search_input`) in `src/widgets_ext.hln` and `src/ui.hln` (re-exported via `src/lib.hln`), with deterministic pixel-readback tests.
+- `hl_tui`: Added `StackedSegment` / `draw_stacked_bar` and `HBarItem` / `draw_hbar_chart` (`src/charts.hln`), `draw_stat_card`, `draw_key_hints`, `draw_markdown`, and `TuiGraphNode` / `TuiGraphEdge` / `draw_dep_graph` (`src/widgets.hln`, re-exported in `src/lib.hln`), plus `tests/dashboard_widgets_test.hln` and the 4-tab `examples/dashboard_demo.hln` showcase.
+- API Signature Index: Added pure-H `tools/gen_sig.hln` and `make sig` generating `hllibs.sig` across all 31 packages (160 modules, 8,300+ public symbols) for fast single-pass API lookup.
+
 ## 0.5.2
 
 ### Added

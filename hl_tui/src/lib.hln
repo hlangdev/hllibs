@@ -39,9 +39,13 @@ type BorderStyle = widgets.BorderStyle
 type TextInputState = widgets.TextInputState
 type TreeItem = widgets.TreeItem
 type ViewportState = widgets.ViewportState
+type TuiGraphNode = widgets.TuiGraphNode
+type TuiGraphEdge = widgets.TuiGraphEdge
 
 type BarItem = charts.BarItem
 type BrailleCanvas = charts.BrailleCanvas
+type StackedSegment = charts.StackedSegment
+type HBarItem = charts.HBarItem
 
 # --- Colors, Styles, Cells, & Diff Renderer ---
 
@@ -277,6 +281,22 @@ def draw_tree(buf: Buffer, area: Rect, items: Array[TreeItem], selected_idx: I32
   widgets.draw_tree(buf, area, items, selected_idx, scroll_offset, style, sel_style)
 end
 
+def draw_stat_card(buf: Buffer, area: Rect, title: String, value: String, subtitle: String, accent: Color, border: BorderStyle = BorderStyle.rounded) -> Void
+  widgets.draw_stat_card(buf, area, title, value, subtitle, accent, border)
+end
+
+def draw_key_hints(buf: Buffer, area: Rect, keys: Array[String], labels: Array[String], key_style: Style, label_style: Style) -> Void
+  widgets.draw_key_hints(buf, area, keys, labels, key_style, label_style)
+end
+
+def draw_markdown(buf: Buffer, area: Rect, md_text: String, scroll: I32, base_style: Style, heading_style: Style, code_style: Style) -> I32
+  widgets.draw_markdown(buf, area, md_text, scroll, base_style, heading_style, code_style)
+end
+
+def draw_dep_graph(buf: Buffer, area: Rect, nodes: Array[TuiGraphNode], edges: Array[TuiGraphEdge], selected_idx: I32, scroll: I32, style: Style, accent_style: Style) -> Void
+  widgets.draw_dep_graph(buf, area, nodes, edges, selected_idx, scroll, style, accent_style)
+end
+
 # --- Charts & Braille Canvas ---
 
 def draw_sparkline(buf: Buffer, area: Rect, values: Array[F64], style: Style = cell.style_default()) -> Void
@@ -289,6 +309,14 @@ end
 
 def draw_gauge(buf: Buffer, area: Rect, ratio: F64, label: String, filled_style: Style, empty_style: Style) -> Void
   charts.draw_gauge(buf, area, ratio, label, filled_style, empty_style)
+end
+
+def draw_stacked_bar(buf: Buffer, area: Rect, segments: Array[StackedSegment], show_legend: Bool = true) -> Void
+  charts.draw_stacked_bar(buf, area, segments, show_legend)
+end
+
+def draw_hbar_chart(buf: Buffer, area: Rect, items: Array[HBarItem], max_val: F64, label_w: I32, selected_idx: I32 = -1, scroll_offset: I32 = 0) -> Void
+  charts.draw_hbar_chart(buf, area, items, max_val, label_w, selected_idx, scroll_offset)
 end
 
 # --- Terminal & Input ---

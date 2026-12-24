@@ -1,0 +1,248 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H cross-platform HVHM pipe-IPC host client for spawning an optional
+# sandboxed HV worker binary without requiring an external hv_os.o archive.
+
+import "std/result" as result
+
+const hvhm_magic: U32 = 0x4856484D
+
+@[cfg(not(windows))] extern "C" def hvp_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+@[cfg(not(windows))] extern "C" def hvp_fork() -> I32 = "fork"
+@[cfg(not(windows))] extern "C" def hvp_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(not(windows))] extern "C" def hvp_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(not(windows))] extern "C" def hvp_close(fd: I32) -> I32 = "close"
+@[cfg(not(windows))] extern "C" def hvp_execv(p: Ptr[U8], argv: Ptr[Ptr[U8]]) -> I32 = "execv"
+@[cfg(not(windows))] extern "C" def hvp_setenv(name: Ptr[U8], val: Ptr[U8], ov: I32) -> I32 = "setenv"
+@[cfg(not(windows))] extern "C" def hvp_waitpid(pid: I32, st: Ptr[I32], opts: I32) -> I32 = "waitpid"
+@[cfg(not(windows))] extern "C" def hvp_exit(code: I32) -> Void = "_exit"
+
+@[repr(C)]
+struct HostConn
+  proc_handle: I64
+  tx_handle: I64
+  rx_handle: I64
+
+  @[nogc]
+  def zero() -> HostConn
+    HostConn.new(-1, -1, -1)
+  end
+end
+
+struct HostFrame
+  msg_type: U32
+  data: Array[U8]
+end
+
+@[nogc]
+priv def wr_u32_le(dst: Ptr[U8], off: Usize, v: U32) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+  dst[off + 2] = ((v >> 16) & 0xFF).to_u8
+  dst[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def rd_u32_le(src: Ptr[U8], off: Usize) -> U32
+  src[off].to_u32 | (src[off + 1].to_u32 << 8) | (src[off + 2].to_u32 << 16) | (src[off + 3].to_u32 << 24)
+end
+
+@[cfg(not(windows))]
+priv def write_all(fd: I32, buf: Ptr[U8], n: Usize) -> Bool
+  sent: Usize = 0
+  while sent < n
+    w = hvp_write(fd, &buf[sent], n - sent)
+    if w <= 0
+      return false
+    end
+    sent += w.to_usize
+  end
+  true
+end
+
+@[cfg(not(windows))]
+priv def read_all(fd: I32, buf: Ptr[U8], n: Usize) -> Bool
+  got: Usize = 0
+  while got < n
+    r = hvp_read(fd, &buf[got], n - got)
+    if r <= 0
+      return false
+    end
+    got += r.to_usize
+  end
+  true
+end
+
+@[cfg(not(windows))]
+priv def posix_send_frame(conn: HostConn, msg_type: U32, data: Slice[U8]) -> Bool
+  hdr = StaticArray[U8, 16].zero()
+  wr_u32_le(&hdr[0], 0, hvhm_magic)
+  wr_u32_le(&hdr[0], 4, msg_type)
+  wr_u32_le(&hdr[0], 8, data.len.to_u32)
+  wr_u32_le(&hdr[0], 12, 0)
+  fd = conn.tx_handle.to_i32
+  if !write_all(fd, &hdr[0], 16)
+    return false
+  end
+  if data.len > 0
+    return write_all(fd, &data[0], data.len)
+  end
+  true
+end
+
+@[cfg(windows)]
+priv def posix_send_frame(conn: HostConn, msg_type: U32, data: Slice[U8]) -> Bool
+  _ = conn
+  _ = msg_type
+  _ = data
+  false
+end
+
+@[cfg(not(windows))]
+priv def posix_recv_frame(conn: HostConn) -> result.Result[HostFrame, String]
+  hdr = StaticArray[U8, 16].zero()
+  fd = conn.rx_handle.to_i32
+  if !read_all(fd, &hdr[0], 16)
+    return result.Result[HostFrame, String].err("hv_host read header failed")
+  end
+  if rd_u32_le(&hdr[0], 0) != hvhm_magic
+    return result.Result[HostFrame, String].err("hv_host bad magic")
+  end
+  mt = rd_u32_le(&hdr[0], 4)
+  pl = rd_u32_le(&hdr[0], 8).to_usize
+  if pl > 65536
+    return result.Result[HostFrame, String].err("hv_host frame too large")
+  end
+  buf = StaticArray[U8, 65536].zero()
+  if pl > 0
+    if !read_all(fd, &buf[0], pl)
+      return result.Result[HostFrame, String].err("hv_host read payload failed")
+    end
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < pl
+    out.push(buf[i])
+    i += 1
+  end
+  result.Result[HostFrame, String].ok(HostFrame.new(mt, out))
+end
+
+@[cfg(windows)]
+priv def posix_recv_frame(conn: HostConn) -> result.Result[HostFrame, String]
+  _ = conn
+  result.Result[HostFrame, String].err("hv_host unavailable on windows")
+end
+
+@[cfg(not(windows))]
+priv def posix_close_conn(conn: Ptr[HostConn]) -> I32
+  if conn.tx_handle >= 0
+    _ = hvp_close(conn.tx_handle.to_i32)
+    conn.tx_handle = -1
+  end
+  if conn.rx_handle >= 0
+    _ = hvp_close(conn.rx_handle.to_i32)
+    conn.rx_handle = -1
+  end
+  if conn.proc_handle > 0
+    st: I32 = 0
+    _ = hvp_waitpid(conn.proc_handle.to_i32, &st, 0)
+    conn.proc_handle = -1
+  end
+  0
+end
+
+@[cfg(windows)]
+priv def posix_close_conn(conn: Ptr[HostConn]) -> I32
+  _ = conn
+  -1
+end
+
+struct HostWorker
+  conn: HostConn
+  active: Bool
+
+  def send(msg_type: U32, data: Slice[U8]) -> result.Result[Bool, String]
+    if !@active
+      return result.Result[Bool, String].err("worker not active")
+    end
+    if data.len > 65536
+      return result.Result[Bool, String].err("payload exceeds 65536 bytes")
+    end
+    if !posix_send_frame(@conn, msg_type, data)
+      return result.Result[Bool, String].err("hv_host send failed")
+    end
+    result.Result[Bool, String].ok(true)
+  end
+
+  def recv() -> result.Result[HostFrame, String]
+    if !@active
+      return result.Result[HostFrame, String].err("worker not active")
+    end
+    posix_recv_frame(@conn)
+  end
+
+  mut def close() -> I32
+    if !@active
+      return -1
+    end
+    @active = false
+    posix_close_conn(&@conn)
+  end
+end
+
+@[cfg(not(windows))]
+def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String]
+  to_child = StaticArray[I32, 2].zero()
+  from_child = StaticArray[I32, 2].zero()
+  if hvp_pipe(&to_child[0]) != 0
+    return result.Result[HostWorker, String].err("pipe failed")
+  end
+  if hvp_pipe(&from_child[0]) != 0
+    _ = hvp_close(to_child[0])
+    _ = hvp_close(to_child[1])
+    return result.Result[HostWorker, String].err("pipe failed")
+  end
+  rx_s = "#{to_child[0]}"
+  tx_s = "#{from_child[1]}"
+  wp_c = worker_path.cstr
+  a1_c = arg1.cstr
+  rx_c = rx_s.cstr
+  tx_c = tx_s.cstr
+  has_arg = arg1.len > 0
+
+  pid = hvp_fork()
+  if pid < 0
+    _ = hvp_close(to_child[0])
+    _ = hvp_close(to_child[1])
+    _ = hvp_close(from_child[0])
+    _ = hvp_close(from_child[1])
+    return result.Result[HostWorker, String].err("fork failed")
+  end
+  if pid == 0
+    _ = hvp_close(to_child[1])
+    _ = hvp_close(from_child[0])
+    _ = hvp_setenv("HV_HOST_RX_FD".cstr, rx_c, 1)
+    _ = hvp_setenv("HV_HOST_TX_FD".cstr, tx_c, 1)
+    if has_arg
+      argv3: StaticArray[Ptr[U8]?, 3] = [wp_c, a1_c, nil]
+      _ = hvp_execv(wp_c, bitcast[Ptr[Ptr[U8]]](&argv3[0]))
+    else
+      argv2: StaticArray[Ptr[U8]?, 2] = [wp_c, nil]
+      _ = hvp_execv(wp_c, bitcast[Ptr[Ptr[U8]]](&argv2[0]))
+    end
+    hvp_exit(127)
+  end
+  _ = hvp_close(to_child[0])
+  _ = hvp_close(from_child[1])
+  c = HostConn.new(pid.to_i64, to_child[1].to_i64, from_child[0].to_i64)
+  result.Result[HostWorker, String].ok(HostWorker.new(c, true))
+end
+
+@[cfg(windows)]
+def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String]
+  _ = worker_path
+  _ = arg1
+  result.Result[HostWorker, String].err("hv_host worker spawn requires POSIX")
+end

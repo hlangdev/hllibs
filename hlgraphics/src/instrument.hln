@@ -1,0 +1,1497 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Machined Instrument physical 2D rendering primitives (@[nogc]):
+# matte bead-blasted anodized titanium & warm ceramic surfaces, CNC-recessed
+# pockets, tactile keycaps, pinpoint optical jewel LEDs, calibrated scale ticks,
+# CNC-knurled rotary dials, corner registration micro-pins, faceted geometric H
+# emblem, and analytic SDF vector icons.
+
+import "color"
+import "canvas"
+
+priv const inst_pi: F32 = 3.14159265
+priv const inst_two_pi: F32 = 6.28318530
+priv const inst_half_pi: F32 = 1.57079632
+
+struct InstrumentSurface
+  top_col: Color
+  bot_col: Color
+  border_col: Color
+  rim_hi: Color
+  rim_lo: Color
+  shadow_col: Color
+  grain: U8
+  radius: I32
+  dark_mode: Bool
+end
+
+@[nogc]
+def instrument_plate_titanium() -> InstrumentSurface
+  InstrumentSurface.new(
+    color_from_hex(0x1A1D24),
+    color_from_hex(0x14171D),
+    color_from_hex(0x2B303B),
+    rgba(255, 255, 255, 26),
+    rgba(0, 0, 0, 90),
+    rgba(0, 0, 0, 155),
+    3,
+    7,
+    true
+  )
+end
+
+@[nogc]
+def instrument_plate_ceramic() -> InstrumentSurface
+  InstrumentSurface.new(
+    color_from_hex(0xF7F5F0),
+    color_from_hex(0xEEEAE2),
+    color_from_hex(0xC9C3B8),
+    rgba(255, 255, 255, 215),
+    rgba(40, 34, 26, 22),
+    rgba(24, 20, 14, 34),
+    2,
+    7,
+    false
+  )
+end
+
+@[nogc]
+priv def inst_abs(v: F32) -> F32
+  if v < 0.0.to_f32
+    return 0.0.to_f32 - v
+  end
+  v
+end
+
+@[nogc]
+priv def inst_min(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def inst_max(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def inst_clamp01(v: F32) -> F32
+  if !(v >= 0.0.to_f32)
+    return 0.0.to_f32
+  elsif v > 1.0.to_f32
+    return 1.0.to_f32
+  end
+  v
+end
+
+@[nogc]
+priv def inst_clamp_u8(v: I32) -> U8
+  if v < 0
+    return 0
+  elsif v > 255
+    return 255
+  end
+  v.to_u8
+end
+
+@[nogc]
+priv def inst_sin(x_in: F32) -> F32
+  if !(x_in == x_in)
+    return 0.0.to_f32
+  end
+  if x_in > 1000000000.0.to_f32 or x_in < (0.0.to_f32 - 1000000000.0.to_f32)
+    return 0.0.to_f32
+  end
+  x = x_in
+  if x > inst_pi or x < (0.0.to_f32 - inst_pi)
+    xd = x_in.to_f64
+    two_pi_d = 6.28318530717958647692
+    k = (xd / two_pi_d).to_i64
+    x = (xd - k.to_f64 * two_pi_d).to_f32
+  end
+  while x > inst_pi
+    x = x - inst_two_pi
+  end
+  while x < (0.0.to_f32 - inst_pi)
+    x = x + inst_two_pi
+  end
+  if x > inst_half_pi
+    x = inst_pi - x
+  elsif x < (0.0.to_f32 - inst_half_pi)
+    x = (0.0.to_f32 - inst_pi) - x
+  end
+  x2 = x * x
+  x * (1.0.to_f32 - x2 * (0.16666667.to_f32 - x2 * (0.00833333.to_f32 - x2 * (0.00019841.to_f32 - x2 * 0.00000276.to_f32))))
+end
+
+@[nogc]
+priv def inst_cos(x: F32) -> F32
+  inst_sin(x + inst_half_pi)
+end
+
+@[nogc]
+priv def inst_atan_unit(z: F32) -> F32
+  z2 = z * z
+  z * (0.9998660.to_f32 - z2 * (0.3302995.to_f32 - z2 * (0.1801410.to_f32 - z2 * (0.0851330.to_f32 - z2 * 0.0208351.to_f32))))
+end
+
+@[nogc]
+priv def inst_atan2(y: F32, x: F32) -> F32
+  if !(x == x) or !(y == y)
+    return 0.0.to_f32
+  end
+  ax = inst_abs(x)
+  ay = inst_abs(y)
+  if ax == 0.0.to_f32 and ay == 0.0.to_f32
+    return 0.0.to_f32
+  end
+  if ax >= ay
+    a = inst_atan_unit(y / x)
+    if x < 0.0.to_f32
+      if y >= 0.0.to_f32
+        return a + inst_pi
+      end
+      return a - inst_pi
+    end
+    return a
+  end
+  a = inst_atan_unit(x / y)
+  if y > 0.0.to_f32
+    return inst_half_pi - a
+  end
+  (0.0.to_f32 - inst_half_pi) - a
+end
+
+# Deterministic bead-blast anodized luma grain (zero color noise, zero banding).
+@[nogc]
+priv def inst_grain_delta(x: I32, y: I32, grain: U8) -> I32
+  if grain == 0
+    return 0
+  end
+  h = (x.to_u32 * 0x27D4EB2D.to_u32) ^ (y.to_u32 * 0x165667B1.to_u32)
+  h = (h ^ (h >> 15)) * 0x85EBCA6B.to_u32
+  h = h ^ (h >> 13)
+  span = (grain.to_u32 * 2) + 1
+  (h % span).to_i32 - grain.to_i32
+end
+
+@[nogc]
+priv def inst_shade_grain(col: Color, x: I32, y: I32, grain: U8) -> Color
+  if grain == 0
+    return col
+  end
+  d = inst_grain_delta(x, y, grain)
+  if d == 0
+    return col
+  end
+  Color.new(
+    inst_clamp_u8(col.r.to_i32 + d),
+    inst_clamp_u8(col.g.to_i32 + d),
+    inst_clamp_u8(col.b.to_i32 + d),
+    col.a
+  )
+end
+
+@[nogc]
+priv def inst_scale_luma(col: Color, factor: F32) -> Color
+  Color.new(
+    inst_clamp_u8((col.r.to_f32 * factor + 0.5.to_f32).to_i32),
+    inst_clamp_u8((col.g.to_f32 * factor + 0.5.to_f32).to_i32),
+    inst_clamp_u8((col.b.to_f32 * factor + 0.5.to_f32).to_i32),
+    col.a
+  )
+end
+
+@[nogc]
+priv def inst_sd_segment(px: F32, py: F32, ax: F32, ay: F32, bx: F32, by: F32) -> F32
+  pax = px - ax
+  pay = py - ay
+  bax = bx - ax
+  bay = by - ay
+  denom = bax * bax + bay * bay
+  h: F32 = 0.0.to_f32
+  if denom > 0.0000001.to_f32
+    h = inst_clamp01((pax * bax + pay * bay) / denom)
+  end
+  dx = pax - bax * h
+  dy = pay - bay * h
+  fast_sqrt_f32(dx * dx + dy * dy)
+end
+
+@[nogc]
+priv def inst_sd_circle(px: F32, py: F32, cx: F32, cy: F32, r: F32) -> F32
+  dx = px - cx
+  dy = py - cy
+  fast_sqrt_f32(dx * dx + dy * dy) - r
+end
+
+@[nogc]
+priv def inst_sd_triangle(
+    px: F32,
+    py: F32,
+    ax: F32,
+    ay: F32,
+    bx: F32,
+    by: F32,
+    cx: F32,
+    cy: F32
+  ) -> F32
+  e0x = bx - ax
+  e0y = by - ay
+  e1x = cx - bx
+  e1y = cy - by
+  e2x = ax - cx
+  e2y = ay - cy
+
+  v0x = px - ax
+  v0y = py - ay
+  v1x = px - bx
+  v1y = py - by
+  v2x = px - cx
+  v2y = py - cy
+
+  d0 = inst_sd_segment(px, py, ax, ay, bx, by)
+  d1 = inst_sd_segment(px, py, bx, by, cx, cy)
+  d2 = inst_sd_segment(px, py, cx, cy, ax, ay)
+  dist = inst_min(d0, inst_min(d1, d2))
+
+  # Signed winding test for interior
+  s = e0x * e2y - e0y * e2x
+  c0 = e0x * v0y - e0y * v0x
+  c1 = e1x * v1y - e1y * v1x
+  c2 = e2x * v2y - e2y * v2x
+  if (s >= 0.0.to_f32 and c0 <= 0.0.to_f32 and c1 <= 0.0.to_f32 and c2 <= 0.0.to_f32) or (s <= 0.0.to_f32 and c0 >= 0.0.to_f32 and c1 >= 0.0.to_f32 and c2 >= 0.0.to_f32)
+    return 0.0.to_f32 - dist
+  end
+  dist
+end
+
+@[nogc]
+priv def inst_sd_chamfer_box(
+    px: F32,
+    py: F32,
+    x0: F32,
+    y0: F32,
+    x1: F32,
+    y1: F32,
+    chamfer: F32,
+    cut_tl_br: Bool
+  ) -> F32
+  cx = (x0 + x1) * 0.5.to_f32
+  cy = (y0 + y1) * 0.5.to_f32
+  hx = (x1 - x0) * 0.5.to_f32
+  hy = (y1 - y0) * 0.5.to_f32
+  d_box = sdf_rounded_box(px, py, cx, cy, hx, hy, 0.0.to_f32)
+  if chamfer <= 0.0.to_f32
+    return d_box
+  end
+  inv_s2: F32 = 0.70710678.to_f32
+  if cut_tl_br
+    # Clip top-left corner: (px - x0) + (py - y0) >= chamfer
+    d_tl = (chamfer - ((px - x0) + (py - y0))) * inv_s2
+    # Clip bottom-right corner: (x1 - px) + (y1 - py) >= chamfer
+    d_br = (chamfer - ((x1 - px) + (y1 - py))) * inv_s2
+    return inst_max(d_box, inst_max(d_tl, d_br))
+  end
+  # Clip top-right and bottom-left corners
+  d_tr = (chamfer - ((x1 - px) + (py - y0))) * inv_s2
+  d_bl = (chamfer - ((px - x0) + (y1 - py))) * inv_s2
+  inst_max(d_box, inst_max(d_tr, d_bl))
+end
+
+# Smooth studio vertical gradient + micro-anodized bead-blast grain + optional micro-dot grid.
+@[nogc]
+def canvas_fill_anodized_chassis(
+    c: Ptr[Canvas],
+    r: Rect,
+    top_col: Color,
+    bot_col: Color,
+    grain: U8,
+    dot_alpha: U8,
+    dot_step: I32
+  ) -> Void
+  if r.w <= 0 or r.h <= 0 or c.stride <= 0
+    return
+  end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  denom = (r.h - 1).to_f32
+  if denom < 1.0.to_f32
+    denom = 1.0.to_f32
+  end
+
+  mid_col = color_lerp(top_col, bot_col, 0.5.to_f32)
+  luma = (mid_col.r.to_i32 * 77 + mid_col.g.to_i32 * 150 + mid_col.b.to_i32 * 29) >> 8
+  dot_col = rgba(255, 255, 255, dot_alpha)
+  if luma >= 128
+    dot_col = rgba(28, 24, 18, dot_alpha)
+  end
+  draw_dots = dot_alpha > 0 and dot_step >= 4
+  dot_off = dot_step / 2
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    t = (y - r.y).to_f32 / denom
+    row_col = color_lerp(top_col, bot_col, t)
+    row_off = y * c.stride
+    dot_row = draw_dots and (((y - r.y) % dot_step) == dot_off)
+    x = vis.x
+    while x < x_end
+      sc = inst_shade_grain(row_col, x, y, grain)
+      idx = (row_off + x).to_usize
+      if sc.a == 255
+        c.pixels[idx] = color_to_argb(sc)
+      elsif sc.a > 0
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], sc, sc.a)
+      end
+      if dot_row and (((x - r.x) % dot_step) == dot_off)
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], dot_col, dot_col.a)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# Machined faceplate: grounded dual shadow, SDF rounded bead-blasted surface,
+# crisp 1px seam border, overhead 1px top inner catch-light, and subtle bottom shade lip.
+@[nogc]
+def canvas_fill_machined_panel(c: Ptr[Canvas], r: Rect, surf: InstrumentSurface) -> Void
+  if r.w <= 0 or r.h <= 0 or c.stride <= 0
+    return
+  end
+
+  rad_i = clamp_rounded_radius(r, surf.radius)
+  if surf.shadow_col.a > 0
+    amb_a = ((surf.shadow_col.a.to_u32 * 52) / 100).to_u8
+    if amb_a > 0
+      amb_col = Color.new(surf.shadow_col.r, surf.shadow_col.g, surf.shadow_col.b, amb_a)
+      canvas_fill_shadow(c, r, rad_i, 8, 3, amb_col)
+    end
+    canvas_fill_shadow(c, r, rad_i, 2, 1, surf.shadow_col)
+  end
+
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
+  cy = r.y.to_f32 + r.h.to_f32 * 0.5.to_f32
+  hx = r.w.to_f32 * 0.5.to_f32
+  hy = r.h.to_f32 * 0.5.to_f32
+  rad = rad_i.to_f32
+  denom_h = (r.h - 1).to_f32
+  if denom_h < 1.0.to_f32
+    denom_h = 1.0.to_f32
+  end
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  top_lip_y = r.y + 1
+  bot_lip_y = r.y + r.h - 2
+  mid_y0 = r.y + rad_i + 1
+  mid_y1 = r.y + r.h - rad_i - 1
+  in_x0 = r.x + 1
+  in_x1 = r.x + r.w - 1
+
+  while y < y_end
+    tv = (y - r.y).to_f32 / denom_h
+    row_base = color_lerp(surf.top_col, surf.bot_col, tv)
+    row_off = y * c.stride
+    is_top_lip = (y == top_lip_y) and surf.rim_hi.a > 0 and r.h >= 3
+    is_bot_lip = (y == bot_lip_y) and surf.rim_lo.a > 0 and r.h >= 4
+
+    if y >= mid_y0 and y < mid_y1 and !is_top_lip and !is_bot_lip
+      x = vis.x
+      while x < x_end
+        idx = (row_off + x).to_usize
+        if surf.border_col.a > 0 and (x < in_x0 or x >= in_x1)
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], surf.border_col, surf.border_col.a)
+        else
+          sc = inst_shade_grain(row_base, x, y, surf.grain)
+          if sc.a == 255
+            c.pixels[idx] = color_to_argb(sc)
+          elsif sc.a > 0
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], sc, sc.a)
+          end
+        end
+        x += 1
+      end
+    else
+      py = y.to_f32 + 0.5.to_f32
+      x = vis.x
+      while x < x_end
+        px = x.to_f32 + 0.5.to_f32
+        d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
+        if d < 0.75.to_f32
+          cov = inst_clamp01(0.75.to_f32 - d)
+          idx = (row_off + x).to_usize
+          if surf.border_col.a > 0 and d > (0.0.to_f32 - 1.0.to_f32)
+            a_b = (surf.border_col.a.to_f32 * cov + 0.5.to_f32).to_u8
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], surf.border_col, a_b)
+          else
+            sc = inst_shade_grain(row_base, x, y, surf.grain)
+            if sc.a > 0
+              a_f = (sc.a.to_f32 * cov + 0.5.to_f32).to_u8
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], sc, a_f)
+            end
+            in_cov = inst_clamp01((0.0.to_f32 - 0.5.to_f32) - d)
+            if is_top_lip and in_cov > 0.0.to_f32
+              a_hi = (surf.rim_hi.a.to_f32 * in_cov + 0.5.to_f32).to_u8
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], surf.rim_hi, a_hi)
+            elsif is_bot_lip and in_cov > 0.0.to_f32
+              a_lo = (surf.rim_lo.a.to_f32 * in_cov + 0.5.to_f32).to_u8
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], surf.rim_lo, a_lo)
+            end
+          end
+        end
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+# CNC-milled recessed pocket: outer 1px bottom catch-light, 1px seam border,
+# recessed well fill, and realistic 3px inner top/left cast shadow.
+@[nogc]
+def canvas_fill_recessed_well(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    well_bg: Color,
+    border: Color,
+    inner_shadow: Color,
+    bottom_catch: Color
+  ) -> Void
+  if r.w <= 0 or r.h <= 0 or c.stride <= 0
+    return
+  end
+  clip = canvas_clip(c)
+  rad_i = clamp_rounded_radius(r, radius)
+  cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
+  cy = r.y.to_f32 + r.h.to_f32 * 0.5.to_f32
+  hx = r.w.to_f32 * 0.5.to_f32
+  hy = r.h.to_f32 * 0.5.to_f32
+  rad = rad_i.to_f32
+
+  # Outer 1px bright bottom catch-light catching overhead light on the lower lip
+  if bottom_catch.a > 0
+    lip_y = r.y + r.h
+    if lip_y >= clip.y and lip_y < (clip.y + clip.h)
+      lx0 = r.x
+      if clip.x > lx0
+        lx0 = clip.x
+      end
+      lx1 = r.x + r.w
+      if (clip.x + clip.w) < lx1
+        lx1 = clip.x + clip.w
+      end
+      py_above = (lip_y - 1).to_f32 + 0.5.to_f32
+      row_off = lip_y * c.stride
+      x = lx0
+      while x < lx1
+        px = x.to_f32 + 0.5.to_f32
+        d_above = sdf_rounded_box(px, py_above, cx, cy, hx, hy, rad)
+        if d_above < 0.5.to_f32
+          cov_lip = inst_clamp01(0.5.to_f32 - d_above)
+          a_lip = (bottom_catch.a.to_f32 * cov_lip + 0.5.to_f32).to_u8
+          if a_lip > 0
+            idx = (row_off + x).to_usize
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], bottom_catch, a_lip)
+          end
+        end
+        x += 1
+      end
+    end
+  end
+
+  vis = rect_intersect(r, clip)
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    top_d = y - (r.y + 1)
+    wt: F32 = 0.0.to_f32
+    if top_d == 0
+      wt = 1.0.to_f32
+    elsif top_d == 1
+      wt = 0.55.to_f32
+    elsif top_d == 2
+      wt = 0.22.to_f32
+    end
+
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
+      if d < 0.75.to_f32
+        cov = inst_clamp01(0.75.to_f32 - d)
+        idx = (row_off + x).to_usize
+        if border.a > 0 and d > (0.0.to_f32 - 1.0.to_f32)
+          a_b = (border.a.to_f32 * cov + 0.5.to_f32).to_u8
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], border, a_b)
+        else
+          if well_bg.a > 0
+            a_bg = (well_bg.a.to_f32 * cov + 0.5.to_f32).to_u8
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], well_bg, a_bg)
+          end
+          if inner_shadow.a > 0
+            left_d = x - (r.x + 1)
+            wl: F32 = 0.0.to_f32
+            if left_d == 0
+              wl = 0.55.to_f32
+            elsif left_d == 1
+              wl = 0.22.to_f32
+            end
+            w_sh = 1.0.to_f32 - (1.0.to_f32 - wt) * (1.0.to_f32 - wl)
+            if w_sh > 0.0.to_f32
+              in_cov = inst_clamp01((0.0.to_f32 - 0.5.to_f32) - d)
+              a_sh = (inner_shadow.a.to_f32 * w_sh * in_cov + 0.5.to_f32).to_u8
+              if a_sh > 0
+                c.pixels[idx] = blend_argb_over(c.pixels[idx], inner_shadow, a_sh)
+              end
+            end
+          end
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# Physical machined tactile keycap / switch: raised 2px grounded plinth when
+# released, flush with recessed top shadow when pressed.
+@[nogc]
+def canvas_fill_tactile_keycap(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    top_col: Color,
+    bot_col: Color,
+    rim_hi: Color,
+    border: Color,
+    pressed: Bool
+  ) -> Void
+  if r.w <= 0 or r.h <= 0 or c.stride <= 0
+    return
+  end
+  rad_i = clamp_rounded_radius(r, radius)
+  base_luma = (bot_col.r.to_i32 * 77 + bot_col.g.to_i32 * 150 + bot_col.b.to_i32 * 29) >> 8
+
+  if !pressed
+    # Subtle grounded contact shadow beneath keycap base
+    sh_a: U8 = 105
+    if base_luma >= 128
+      sh_a = 38
+    end
+    canvas_fill_shadow(c, r, rad_i, 3, 2, rgba(0, 0, 0, sh_a))
+
+    # 2px physical underside plinth skirt
+    if r.h >= 6
+      plinth_fill = inst_scale_luma(bot_col, 0.72.to_f32)
+      plinth_r = Rect.new(r.x, r.y + 2, r.w, r.h - 2)
+      canvas_fill_rounded_rect(c, plinth_r, rad_i, plinth_fill, 1, border)
+
+      cap_r = Rect.new(r.x, r.y, r.w, r.h - 2)
+      cap_rad = clamp_rounded_radius(cap_r, rad_i)
+      canvas_fill_rounded_gradient(c, cap_r, cap_rad, top_col, bot_col, false, 1, border, rim_hi)
+    else
+      canvas_fill_rounded_gradient(c, r, rad_i, top_col, bot_col, false, 1, border, rim_hi)
+    end
+    return
+  end
+
+  # Pressed state: sits flush with subtle recessed top cast shadow
+  cap_r = r
+  if r.h >= 5
+    cap_r = Rect.new(r.x, r.y + 1, r.w, r.h - 1)
+  end
+  cap_rad = clamp_rounded_radius(cap_r, rad_i)
+  p_top = inst_scale_luma(bot_col, 0.92.to_f32)
+  p_bot = inst_scale_luma(top_col, 0.94.to_f32)
+  canvas_fill_rounded_gradient(c, cap_r, cap_rad, p_top, p_bot, false, 1, border, rgba(0, 0, 0, 0))
+
+  # Subtle 2px inner recessed top shadow inside pressed cap
+  vis = rect_intersect(cap_r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  cx = cap_r.x.to_f32 + cap_r.w.to_f32 * 0.5.to_f32
+  cy = cap_r.y.to_f32 + cap_r.h.to_f32 * 0.5.to_f32
+  hx = cap_r.w.to_f32 * 0.5.to_f32
+  hy = cap_r.h.to_f32 * 0.5.to_f32
+  f_rad = cap_rad.to_f32
+  sh_col = rgba(0, 0, 0, 72)
+  if base_luma >= 128
+    sh_col = rgba(24, 20, 14, 42)
+  end
+  y0 = cap_r.y + 1
+  y1 = cap_r.y + 3
+  if y0 < vis.y
+    y0 = vis.y
+  end
+  if y1 > (vis.y + vis.h)
+    y1 = vis.y + vis.h
+  end
+  y = y0
+  x_end = vis.x + vis.w
+  while y < y1
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    w_row: F32 = 1.0.to_f32
+    if y == (cap_r.y + 2)
+      w_row = 0.45.to_f32
+    end
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      d = sdf_rounded_box(px, py, cx, cy, hx, hy, f_rad)
+      if d <= (0.0.to_f32 - 1.0.to_f32)
+        in_cov = inst_clamp01((0.0.to_f32 - 0.5.to_f32) - d)
+        a_sh = (sh_col.a.to_f32 * w_row * in_cov + 0.5.to_f32).to_u8
+        if a_sh > 0
+          idx = (row_off + x).to_usize
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], sh_col, a_sh)
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# Pinpoint optical jewel LED: recessed bezel collar, smooth quadratic optical
+# lens halo, convex jewel core, and offset white specular lens glint.
+@[nogc]
+def canvas_draw_led_dot(
+    c: Ptr[Canvas],
+    cx: I32,
+    cy: I32,
+    core_r: F32,
+    col: Color,
+    bezel_col: Color
+  ) -> Void
+  if !(core_r > 0.0.to_f32) or core_r > 512.0.to_f32 or c.stride <= 0
+    return
+  end
+  bezel_r = core_r + 1.4.to_f32
+  halo_r = core_r * 3.8.to_f32
+  max_r = halo_r
+  if bezel_r > max_r
+    max_r = bezel_r
+  end
+  pad = max_r.to_i32 + 2
+  box = Rect.new(cx - pad, cy - pad, pad * 2 + 1, pad * 2 + 1)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  fcx = cx.to_f32 + 0.5.to_f32
+  fcy = cy.to_f32 + 0.5.to_f32
+  glint_x = fcx - core_r * 0.30.to_f32
+  glint_y = fcy - core_r * 0.30.to_f32
+  glint_r = inst_max(0.75.to_f32, core_r * 0.34.to_f32)
+  core_hi = color_lerp(col, rgb(255, 255, 255), 0.22.to_f32)
+  core_lo = inst_scale_luma(col, 0.80.to_f32)
+  halo_inner = core_r * 0.70.to_f32
+  halo_span = halo_r - halo_inner
+  if halo_span < 0.5.to_f32
+    halo_span = 0.5.to_f32
+  end
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    dy = py - fcy
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      dx = px - fcx
+      dist = fast_sqrt_f32(dx * dx + dy * dy)
+      idx = (row_off + x).to_usize
+
+      # 1. Soft optical halo outside core
+      if col.a > 0 and dist < halo_r
+        ht = inst_clamp01(1.0.to_f32 - (dist - halo_inner) / halo_span)
+        ha = (col.a.to_f32 * 0.36.to_f32 * ht * ht + 0.5.to_f32).to_u8
+        if ha > 0
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, ha)
+        end
+      end
+
+      # 2. Recessed metal bezel ring
+      if bezel_col.a > 0 and dist < (bezel_r + 0.75.to_f32)
+        cov_b = inst_clamp01(bezel_r + 0.75.to_f32 - dist)
+        ba = (bezel_col.a.to_f32 * cov_b + 0.5.to_f32).to_u8
+        if ba > 0
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], bezel_col, ba)
+        end
+      end
+
+      # 3. Convex optical jewel core
+      if col.a > 0 and dist < (core_r + 0.65.to_f32)
+        cov_c = inst_clamp01(core_r + 0.65.to_f32 - dist)
+        rt = inst_clamp01(dist / core_r)
+        jewel_col = color_lerp(core_hi, core_lo, rt * rt)
+        ca = (col.a.to_f32 * cov_c + 0.5.to_f32).to_u8
+        if ca > 0
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], jewel_col, ca)
+        end
+
+        # 4. Offset white specular glint
+        if dist < core_r
+          gdx = px - glint_x
+          gdy = py - glint_y
+          gdist = fast_sqrt_f32(gdx * gdx + gdy * gdy)
+          gt = inst_clamp01(1.0.to_f32 - gdist / (glint_r + 0.35.to_f32))
+          if gt > 0.0.to_f32
+            ga = (232.0.to_f32 * gt * gt * cov_c * (col.a.to_f32 / 255.0.to_f32) + 0.5.to_f32).to_u8
+            if ga > 0
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], rgb(255, 255, 255), ga)
+            end
+          end
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# Crisp 1px calibrated ruler ticks (major + minor subdivisions) across width w.
+@[nogc]
+def canvas_draw_scale_ticks(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    w: I32,
+    major_div: I32,
+    minor_per_major: I32,
+    major_h: I32,
+    minor_h: I32,
+    col_major: Color,
+    col_minor: Color
+  ) -> Void
+  if w <= 0 or major_div <= 0 or c.stride <= 0
+    return
+  end
+  mpm = minor_per_major
+  if mpm < 1
+    mpm = 1
+  end
+  total_steps = major_div * mpm
+  if total_steps <= 0
+    return
+  end
+  span = (w - 1).to_i64
+  denom = total_steps.to_i64
+  half_d = denom / 2
+
+  i: I32 = 0
+  while i <= total_steps
+    tx = x + ((i.to_i64 * span + half_d) / denom).to_i32
+    if (i % mpm) == 0
+      if major_h > 0 and col_major.a > 0
+        canvas_fill_rect(c, Rect.new(tx, y, 1, major_h), col_major)
+      end
+    else
+      if minor_h > 0 and col_minor.a > 0
+        canvas_fill_rect(c, Rect.new(tx, y, 1, minor_h), col_minor)
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+priv def inst_draw_line_f32(
+    c: Ptr[Canvas],
+    ax: F32,
+    ay: F32,
+    bx: F32,
+    by: F32,
+    thickness: F32,
+    col: Color
+  ) -> Void
+  if col.a == 0 or c.stride <= 0
+    return
+  end
+  min_x = inst_min(ax, bx)
+  max_x = inst_max(ax, bx)
+  min_y = inst_min(ay, by)
+  max_y = inst_max(ay, by)
+  pad = thickness.to_i32 + 2
+  x0 = min_x.to_i32 - pad
+  y0 = min_y.to_i32 - pad
+  x1 = max_x.to_i32 + pad + 1
+  y1 = max_y.to_i32 + pad + 1
+  vis = rect_intersect(Rect.new(x0, y0, x1 - x0, y1 - y0), canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  hw = thickness * 0.5.to_f32
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      d = inst_sd_segment(px, py, ax, ay, bx, by) - hw
+      if d < 0.75.to_f32
+        cov = inst_clamp01(0.75.to_f32 - d)
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        if a_eff > 0
+          idx = (row_off + x).to_usize
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# Full Braun / Teenage Engineering CNC-knurled rotary dial:
+# 270-deg calibrated arc track + perimeter ticks, active accent arc, recessed
+# well shadow, directional machined cap with CNC-knurled rim, and accent pointer notch.
+@[nogc]
+def canvas_draw_rotary_knob(
+    c: Ptr[Canvas],
+    cx: I32,
+    cy: I32,
+    radius: I32,
+    value01: F32,
+    accent: Color,
+    dark_mode: Bool
+  ) -> Void
+  if radius <= 0 or c.stride <= 0
+    return
+  end
+  v = inst_clamp01(value01)
+
+  pad = radius + 4
+  box = Rect.new(cx - pad, cy - pad, pad * 2 + 1, pad * 2 + 1)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  fcx = cx.to_f32 + 0.5.to_f32
+  fcy = cy.to_f32 + 0.5.to_f32
+  fr = radius.to_f32
+  cap_r = fr * 0.70.to_f32
+  if cap_r < 2.0.to_f32
+    cap_r = 2.0.to_f32
+  end
+  well_r = cap_r + inst_max(1.2.to_f32, fr * 0.055.to_f32)
+  arc_r = fr * 0.87.to_f32
+  arc_hw = inst_max(0.95.to_f32, fr * 0.048.to_f32)
+  knurl_w = inst_max(1.6.to_f32, cap_r * 0.16.to_f32)
+  inner_r = cap_r - knurl_w
+  if inner_r < 1.0.to_f32
+    inner_r = 1.0.to_f32
+  end
+  sh_off_y = inst_max(1.0.to_f32, fr * 0.075.to_f32)
+
+  # 135 deg -> 405 deg clockwise sweep (270 deg = 1.5 * pi)
+  start_ang = inst_pi * 0.75.to_f32
+  sweep_rad = inst_pi * 1.50.to_f32
+  val_rad = v * sweep_rad
+  end_ang = start_ang + sweep_rad
+  val_ang = start_ang + val_rad
+
+  sx_a = fcx + inst_cos(start_ang) * arc_r
+  sy_a = fcy + inst_sin(start_ang) * arc_r
+  ex_a = fcx + inst_cos(end_ang) * arc_r
+  ey_a = fcy + inst_sin(end_ang) * arc_r
+  vx_a = fcx + inst_cos(val_ang) * arc_r
+  vy_a = fcy + inst_sin(val_ang) * arc_r
+
+  # Palette for dark titanium vs light ceramic dial
+  track_col = rgba(255, 255, 255, 28)
+  tick_minor_col = rgba(255, 255, 255, 58)
+  tick_major_col = rgba(255, 255, 255, 118)
+  well_col = color_from_hex(0x0A0C10)
+  cap_hi = color_from_hex(0x323743)
+  cap_lo = color_from_hex(0x161920)
+  rim_hi_col = rgba(255, 255, 255, 42)
+  sh_col = rgba(0, 0, 0, 145)
+  groove_col = rgba(0, 0, 0, 155)
+  if !dark_mode
+    track_col = rgba(36, 30, 22, 34)
+    tick_minor_col = rgba(42, 36, 28, 62)
+    tick_major_col = rgba(32, 26, 18, 128)
+    well_col = color_from_hex(0xB8B1A4)
+    cap_hi = color_from_hex(0xFAF8F3)
+    cap_lo = color_from_hex(0xDDD7CB)
+    rim_hi_col = rgba(255, 255, 255, 195)
+    sh_col = rgba(24, 20, 14, 58)
+    groove_col = rgba(40, 34, 26, 90)
+  end
+
+  # 1. Minor + major perimeter calibration ticks along outer 270 deg rim
+  tick_r0 = arc_r + arc_hw + 0.9.to_f32
+  tick_r1_minor = inst_min(fr + 0.5.to_f32, tick_r0 + inst_max(1.5.to_f32, fr * 0.08.to_f32))
+  tick_r1_major = inst_min(fr + 1.5.to_f32, tick_r0 + inst_max(2.2.to_f32, fr * 0.12.to_f32))
+  if radius >= 10
+    ti: I32 = 0
+    while ti <= 10
+      ta = start_ang + (ti.to_f32 / 10.0.to_f32) * sweep_rad
+      ca = inst_cos(ta)
+      sa = inst_sin(ta)
+      is_maj = (ti == 0 or ti == 5 or ti == 10)
+      tr1 = tick_r1_minor
+      tcol = tick_minor_col
+      if is_maj
+        tr1 = tick_r1_major
+        tcol = tick_major_col
+      end
+      tx0 = fcx + ca * tick_r0
+      ty0 = fcy + sa * tick_r0
+      tx1 = fcx + ca * tr1
+      ty1 = fcy + sa * tr1
+      inst_draw_line_f32(c, tx0, ty0, tx1, ty1, 1.1.to_f32, tcol)
+      ti += 1
+    end
+  end
+
+  # 2. Analytic per-pixel SDF pass: arc track, active accent arc, well shadow,
+  #    knurled outer rim, directional machined cap, and engraved pointer notch.
+  p0x = fcx + inst_cos(val_ang) * (cap_r * 0.24.to_f32)
+  p0y = fcy + inst_sin(val_ang) * (cap_r * 0.24.to_f32)
+  p1x = fcx + inst_cos(val_ang) * (cap_r * 0.78.to_f32)
+  p1y = fcy + inst_sin(val_ang) * (cap_r * 0.78.to_f32)
+  ptr_hw = inst_max(0.95.to_f32, fr * 0.045.to_f32)
+
+  y = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while y < y_end
+    py = y.to_f32 + 0.5.to_f32
+    dy = py - fcy
+    row_off = y * c.stride
+    x = vis.x
+    while x < x_end
+      px = x.to_f32 + 0.5.to_f32
+      dx = px - fcx
+      dist = fast_sqrt_f32(dx * dx + dy * dy)
+      idx = (row_off + x).to_usize
+
+      # Calibrated 270 deg track + active accent arc
+      if dist >= (arc_r - arc_hw - 1.5.to_f32) and dist <= (arc_r + arc_hw + 1.5.to_f32)
+        ang = inst_atan2(dy, dx)
+        if ang < 0.0.to_f32
+          ang = ang + inst_two_pi
+        end
+        rel = ang - start_ang
+        if rel < 0.0.to_f32
+          rel = rel + inst_two_pi
+        end
+
+        d_track: F32 = 999.0.to_f32
+        if rel <= sweep_rad
+          d_track = inst_abs(dist - arc_r) - arc_hw
+        else
+          d_s = fast_sqrt_f32((px - sx_a) * (px - sx_a) + (py - sy_a) * (py - sy_a)) - arc_hw
+          d_e = fast_sqrt_f32((px - ex_a) * (px - ex_a) + (py - ey_a) * (py - ey_a)) - arc_hw
+          d_track = inst_min(d_s, d_e)
+        end
+        if d_track < 0.75.to_f32
+          cov_t = inst_clamp01(0.75.to_f32 - d_track)
+          ta = (track_col.a.to_f32 * cov_t + 0.5.to_f32).to_u8
+          if ta > 0
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], track_col, ta)
+          end
+        end
+
+        if v > 0.001.to_f32 and accent.a > 0
+          d_val: F32 = 999.0.to_f32
+          if rel <= val_rad
+            d_val = inst_abs(dist - arc_r) - arc_hw
+          else
+            d_s = fast_sqrt_f32((px - sx_a) * (px - sx_a) + (py - sy_a) * (py - sy_a)) - arc_hw
+            d_v = fast_sqrt_f32((px - vx_a) * (px - vx_a) + (py - vy_a) * (py - vy_a)) - arc_hw
+            d_val = inst_min(d_s, d_v)
+          end
+          if d_val < 0.75.to_f32
+            cov_v = inst_clamp01(0.75.to_f32 - d_val)
+            va = (accent.a.to_f32 * cov_v + 0.5.to_f32).to_u8
+            if va > 0
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], accent, va)
+            end
+          end
+        end
+      end
+
+      # Grounded offset drop shadow beneath knob cap
+      sdy = py - (fcy + sh_off_y)
+      sdist = fast_sqrt_f32(dx * dx + sdy * sdy)
+      if sdist < (cap_r + 3.2.to_f32)
+        st = inst_clamp01(1.0.to_f32 - (sdist - cap_r * 0.85.to_f32) / (cap_r * 0.15.to_f32 + 3.2.to_f32))
+        sa = (sh_col.a.to_f32 * st * st + 0.5.to_f32).to_u8
+        if sa > 0
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], sh_col, sa)
+        end
+      end
+
+      # Recessed circular well collar
+      if dist < (well_r + 0.75.to_f32)
+        cov_w = inst_clamp01(well_r + 0.75.to_f32 - dist)
+        wa = (255.0.to_f32 * cov_w + 0.5.to_f32).to_u8
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], well_col, wa)
+      end
+
+      # Machined cap + CNC-knurled perimeter rim
+      if dist < (cap_r + 0.75.to_f32)
+        cov_cap = inst_clamp01(cap_r + 0.75.to_f32 - dist)
+        # Directional studio lighting (upper-left to lower-right)
+        light_t = inst_clamp01(0.5.to_f32 + (dx * 0.42.to_f32 + dy * 0.58.to_f32) / (cap_r * 1.15.to_f32))
+        base_col = color_lerp(cap_hi, cap_lo, light_t)
+
+        if dist >= inner_r
+          # CNC knurled outer rim ring (28 micro-flutes)
+          ang_k = inst_atan2(dy, dx)
+          flute = inst_sin(ang_k * 28.0.to_f32)
+          dir_l = 0.0.to_f32
+          if dist > 0.001.to_f32
+            dir_l = (0.0.to_f32 - dx * 0.55.to_f32 - dy * 0.80.to_f32) / dist
+          end
+          knurl_delta = (flute * 14.0.to_f32 + dir_l * 10.0.to_f32).to_i32
+          if !dark_mode
+            knurl_delta = (flute * 10.0.to_f32 + dir_l * 8.0.to_f32).to_i32
+          end
+          base_col = Color.new(
+            inst_clamp_u8(base_col.r.to_i32 + knurl_delta),
+            inst_clamp_u8(base_col.g.to_i32 + knurl_delta),
+            inst_clamp_u8(base_col.b.to_i32 + knurl_delta),
+            255
+          )
+        else
+          # Micro bead-blast grain on cap face
+          base_col = inst_shade_grain(base_col, x, y, 2)
+        end
+
+        ca = (255.0.to_f32 * cov_cap + 0.5.to_f32).to_u8
+        c.pixels[idx] = blend_argb_over(c.pixels[idx], base_col, ca)
+
+        # Crisp top-left bevel catch-light along inner chamfer ring
+        chamf_d = inst_abs(dist - inner_r)
+        if chamf_d < 0.85.to_f32 and dist > 0.001.to_f32
+          top_w = inst_clamp01((0.0.to_f32 - dx * 0.45.to_f32 - dy * 0.88.to_f32) / dist)
+          if top_w > 0.0.to_f32
+            ring_cov = inst_clamp01(0.85.to_f32 - chamf_d)
+            ra = (rim_hi_col.a.to_f32 * top_w * ring_cov * cov_cap + 0.5.to_f32).to_u8
+            if ra > 0
+              c.pixels[idx] = blend_argb_over(c.pixels[idx], rim_hi_col, ra)
+            end
+          end
+        end
+
+        # Engraved groove + glowing accent pointer notch
+        dp = inst_sd_segment(px, py, p0x, p0y, p1x, p1y)
+        d_groove = dp - (ptr_hw + 0.85.to_f32)
+        if d_groove < 0.75.to_f32
+          cov_g = inst_clamp01(0.75.to_f32 - d_groove) * cov_cap
+          ga = (groove_col.a.to_f32 * cov_g + 0.5.to_f32).to_u8
+          if ga > 0
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], groove_col, ga)
+          end
+        end
+        d_ptr = dp - ptr_hw
+        if d_ptr < 0.75.to_f32 and accent.a > 0
+          cov_p = inst_clamp01(0.75.to_f32 - d_ptr) * cov_cap
+          pa = (accent.a.to_f32 * cov_p + 0.5.to_f32).to_u8
+          if pa > 0
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], accent, pa)
+          end
+        end
+      end
+
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+priv def inst_draw_pin(c: Ptr[Canvas], px: I32, py: I32, col_dark: Color, col_hi: Color) -> Void
+  a_d1 = col_dark.a
+  a_d2 = ((col_dark.a.to_u32 * 72) / 100).to_u8
+  a_h1 = ((col_hi.a.to_u32 * 85) / 100).to_u8
+  a_h2 = ((col_hi.a.to_u32 * 38) / 100).to_u8
+  canvas_blend_pixel(c, px, py, col_dark, a_d1)
+  canvas_blend_pixel(c, px + 1, py, col_dark, a_d2)
+  canvas_blend_pixel(c, px, py + 1, col_dark, a_d2)
+  canvas_blend_pixel(c, px + 1, py + 1, col_hi, a_h1)
+  canvas_blend_pixel(c, px + 2, py + 1, col_hi, a_h2)
+  canvas_blend_pixel(c, px + 1, py + 2, col_hi, a_h2)
+end
+
+# Subtle 2px recessed hardware registration micro-pins in all 4 corners of a faceplate.
+@[nogc]
+def canvas_draw_corner_pins(
+    c: Ptr[Canvas],
+    r: Rect,
+    inset: I32,
+    col_dark: Color,
+    col_hi: Color
+  ) -> Void
+  if r.w <= 0 or r.h <= 0 or c.stride <= 0
+    return
+  end
+  ins = inset
+  if ins < 1
+    ins = 1
+  end
+  if r.w < (ins * 2 + 4) or r.h < (ins * 2 + 4)
+    return
+  end
+  lx = r.x + ins
+  rx = r.x + r.w - ins - 2
+  ty = r.y + ins
+  by = r.y + r.h - ins - 2
+  inst_draw_pin(c, lx, ty, col_dark, col_hi)
+  inst_draw_pin(c, rx, ty, col_dark, col_hi)
+  inst_draw_pin(c, lx, by, col_dark, col_hi)
+  inst_draw_pin(c, rx, by, col_dark, col_hi)
+end
+
+# Distance to angled geometric H crossbar in normalized [0, 1] coordinates.
+@[nogc]
+priv def inst_sd_h_crossbar(u: F32, v: F32) -> F32
+  # Sloped parallelogram from u=0.35..0.65 with center line v_mid(u) = 0.525 - (u - 0.35)*0.18
+  v_mid = 0.525.to_f32 - (u - 0.35.to_f32) * 0.18.to_f32
+  dx = inst_abs(u - 0.50.to_f32) - 0.15.to_f32
+  dy = inst_abs(v - v_mid) - 0.072.to_f32
+  ox = inst_max(dx, 0.0.to_f32)
+  oy = inst_max(dy, 0.0.to_f32)
+  fast_sqrt_f32(ox * ox + oy * oy) + inst_min(inst_max(dx, dy), 0.0.to_f32)
+end
+
+# Crisp anti-aliased multi-facet geometric H crimson emblem mounted in a machined bezel tile.
+@[nogc]
+def canvas_draw_h_emblem(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    size: I32,
+    accent: Color,
+    dark_mode: Bool
+  ) -> Void
+  if size <= 2 or c.stride <= 0
+    return
+  end
+  tile = Rect.new(x, y, size, size)
+  rad = size / 5
+  if rad < 2
+    rad = 2
+  end
+
+  # Machined bezel tile
+  if dark_mode
+    tile_surf = InstrumentSurface.new(
+      color_from_hex(0x1B1F27),
+      color_from_hex(0x111319),
+      color_from_hex(0x323846),
+      rgba(255, 255, 255, 36),
+      rgba(0, 0, 0, 110),
+      rgba(0, 0, 0, 130),
+      2,
+      rad,
+      true
+    )
+    canvas_fill_machined_panel(c, tile, tile_surf)
+  else
+    tile_surf = InstrumentSurface.new(
+      color_from_hex(0xF5F2EC),
+      color_from_hex(0xE6E1D7),
+      color_from_hex(0xBEB7AA),
+      rgba(255, 255, 255, 220),
+      rgba(40, 34, 26, 28),
+      rgba(24, 20, 14, 32),
+      1,
+      rad,
+      false
+    )
+    canvas_fill_machined_panel(c, tile, tile_surf)
+  end
+
+  vis = rect_intersect(tile, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  accent_hi = color_lerp(accent, rgb(255, 238, 238), 0.34.to_f32)
+  accent_lo = color_lerp(accent, rgb(28, 6, 10), 0.36.to_f32)
+  s = size.to_f32
+  inv_s = 1.0.to_f32 / s
+  chamf: F32 = 0.068.to_f32
+
+  py_i = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while py_i < y_end
+    v = ((py_i - y).to_f32 + 0.5.to_f32) * inv_s
+    row_off = py_i * c.stride
+    px_i = vis.x
+    while px_i < x_end
+      u = ((px_i - x).to_f32 + 0.5.to_f32) * inv_s
+      idx = (row_off + px_i).to_usize
+
+      # Subtle optical crimson underglow inside bezel tile
+      if accent.a > 0
+        gu = u - 0.5.to_f32
+        gv = v - 0.5.to_f32
+        gd = fast_sqrt_f32(gu * gu + gv * gv)
+        if gd < 0.44.to_f32
+          gt = 1.0.to_f32 - gd / 0.44.to_f32
+          ga = (24.0.to_f32 * gt * gt + 0.5.to_f32).to_u8
+          if ga > 0
+            c.pixels[idx] = blend_argb_over(c.pixels[idx], accent, ga)
+          end
+        end
+      end
+
+      d_left = inst_sd_chamfer_box(u, v, 0.21.to_f32, 0.19.to_f32, 0.38.to_f32, 0.81.to_f32, chamf, true)
+      d_right = inst_sd_chamfer_box(u, v, 0.62.to_f32, 0.19.to_f32, 0.79.to_f32, 0.81.to_f32, chamf, false)
+      d_bar = inst_sd_h_crossbar(u, v)
+
+      d_min = inst_min(d_left, inst_min(d_right, d_bar))
+      d_px = d_min * s
+      if d_px < 0.75.to_f32 and accent.a > 0
+        cov = inst_clamp01(0.75.to_f32 - d_px)
+        fcol = accent
+        if d_left <= d_right and d_left <= d_bar
+          # Left pillar multi-facet shading
+          if v < (0.37.to_f32 + (u - 0.21.to_f32) * 0.55.to_f32)
+            fcol = accent_hi
+          elsif v > (0.63.to_f32 + (u - 0.21.to_f32) * 0.45.to_f32)
+            fcol = accent_lo
+          end
+        elsif d_right <= d_bar
+          # Right pillar multi-facet shading
+          if v < (0.37.to_f32 + (0.79.to_f32 - u) * 0.55.to_f32)
+            fcol = accent_hi
+          elsif v > (0.63.to_f32 + (0.79.to_f32 - u) * 0.45.to_f32)
+            fcol = accent_lo
+          end
+        else
+          # Angled faceted crossbar: bright upper bevel, deeper lower facet
+          v_mid = 0.525.to_f32 - (u - 0.35.to_f32) * 0.18.to_f32
+          if v < v_mid
+            fcol = accent_hi
+          else
+            fcol = accent_lo
+          end
+        end
+        a_eff = (accent.a.to_f32 * cov + 0.5.to_f32).to_u8
+        if a_eff > 0
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], fcol, a_eff)
+        end
+      end
+      px_i += 1
+    end
+    py_i += 1
+  end
+end
+
+# Analytic SDF evaluation for 15 crisp vector icons in normalized [0, 1] space.
+# Returns signed distance in normalized units (negative = inside).
+@[nogc]
+priv def inst_icon_sdf(icon_id: I32, u: F32, v: F32, hw: F32) -> F32
+  match icon_id
+  when 0
+    # 0 = h_emblem (geometric faceted H glyph)
+    d_l = inst_sd_chamfer_box(u, v, 0.16.to_f32, 0.14.to_f32, 0.36.to_f32, 0.86.to_f32, 0.08.to_f32, true)
+    d_r = inst_sd_chamfer_box(u, v, 0.64.to_f32, 0.14.to_f32, 0.84.to_f32, 0.86.to_f32, 0.08.to_f32, false)
+    d_b = inst_sd_h_crossbar(u, v)
+    inst_min(d_l, inst_min(d_r, d_b))
+  when 1
+    # 1 = shield
+    d = inst_sd_segment(u, v, 0.50.to_f32, 0.12.to_f32, 0.84.to_f32, 0.24.to_f32)
+    d = inst_min(d, inst_sd_segment(u, v, 0.50.to_f32, 0.12.to_f32, 0.16.to_f32, 0.24.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.16.to_f32, 0.24.to_f32, 0.16.to_f32, 0.52.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.84.to_f32, 0.24.to_f32, 0.84.to_f32, 0.52.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.16.to_f32, 0.52.to_f32, 0.50.to_f32, 0.88.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.84.to_f32, 0.52.to_f32, 0.50.to_f32, 0.88.to_f32))
+    d_out = d - hw
+    d_mid = inst_sd_segment(u, v, 0.50.to_f32, 0.28.to_f32, 0.50.to_f32, 0.72.to_f32) - hw * 0.72.to_f32
+    inst_min(d_out, d_mid)
+  when 2
+    # 2 = layers (3 stacked isometric planes)
+    d = inst_sd_segment(u, v, 0.50.to_f32, 0.14.to_f32, 0.86.to_f32, 0.32.to_f32)
+    d = inst_min(d, inst_sd_segment(u, v, 0.86.to_f32, 0.32.to_f32, 0.50.to_f32, 0.50.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.50.to_f32, 0.50.to_f32, 0.14.to_f32, 0.32.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.14.to_f32, 0.32.to_f32, 0.50.to_f32, 0.14.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.14.to_f32, 0.50.to_f32, 0.50.to_f32, 0.68.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.50.to_f32, 0.68.to_f32, 0.86.to_f32, 0.50.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.14.to_f32, 0.68.to_f32, 0.50.to_f32, 0.86.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.50.to_f32, 0.86.to_f32, 0.86.to_f32, 0.68.to_f32))
+    d - hw * 0.90.to_f32
+  when 3
+    # 3 = graph (3 connected network nodes)
+    n0 = inst_sd_circle(u, v, 0.24.to_f32, 0.74.to_f32, 0.11.to_f32)
+    n1 = inst_sd_circle(u, v, 0.50.to_f32, 0.22.to_f32, 0.11.to_f32)
+    n2 = inst_sd_circle(u, v, 0.78.to_f32, 0.68.to_f32, 0.11.to_f32)
+    e0 = inst_sd_segment(u, v, 0.24.to_f32, 0.74.to_f32, 0.50.to_f32, 0.22.to_f32) - hw * 0.82.to_f32
+    e1 = inst_sd_segment(u, v, 0.50.to_f32, 0.22.to_f32, 0.78.to_f32, 0.68.to_f32) - hw * 0.82.to_f32
+    e2 = inst_sd_segment(u, v, 0.24.to_f32, 0.74.to_f32, 0.78.to_f32, 0.68.to_f32) - hw * 0.82.to_f32
+    inst_min(inst_min(n0, inst_min(n1, n2)), inst_min(e0, inst_min(e1, e2)))
+  when 4
+    # 4 = code (< / >)
+    d = inst_sd_segment(u, v, 0.34.to_f32, 0.27.to_f32, 0.13.to_f32, 0.50.to_f32)
+    d = inst_min(d, inst_sd_segment(u, v, 0.13.to_f32, 0.50.to_f32, 0.34.to_f32, 0.73.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.66.to_f32, 0.27.to_f32, 0.87.to_f32, 0.50.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.87.to_f32, 0.50.to_f32, 0.66.to_f32, 0.73.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.57.to_f32, 0.22.to_f32, 0.43.to_f32, 0.78.to_f32))
+    d - hw
+  when 5
+    # 5 = search (magnifying glass)
+    ring = inst_abs(inst_sd_circle(u, v, 0.43.to_f32, 0.43.to_f32, 0.25.to_f32)) - hw
+    handle = inst_sd_segment(u, v, 0.61.to_f32, 0.61.to_f32, 0.85.to_f32, 0.85.to_f32) - hw * 1.15.to_f32
+    inst_min(ring, handle)
+  when 6
+    # 6 = sun (center disc + 8 radial rays)
+    core = inst_sd_circle(u, v, 0.50.to_f32, 0.50.to_f32, 0.165.to_f32)
+    d = inst_sd_segment(u, v, 0.50.to_f32, 0.10.to_f32, 0.50.to_f32, 0.23.to_f32)
+    d = inst_min(d, inst_sd_segment(u, v, 0.50.to_f32, 0.77.to_f32, 0.50.to_f32, 0.90.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.10.to_f32, 0.50.to_f32, 0.23.to_f32, 0.50.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.77.to_f32, 0.50.to_f32, 0.90.to_f32, 0.50.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.21.to_f32, 0.21.to_f32, 0.30.to_f32, 0.30.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.70.to_f32, 0.70.to_f32, 0.79.to_f32, 0.79.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.79.to_f32, 0.21.to_f32, 0.70.to_f32, 0.30.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.30.to_f32, 0.70.to_f32, 0.21.to_f32, 0.79.to_f32))
+    inst_min(core, d - hw * 0.85.to_f32)
+  when 7
+    # 7 = moon (exact CSG crescent)
+    d1 = inst_sd_circle(u, v, 0.48.to_f32, 0.50.to_f32, 0.34.to_f32)
+    d2 = inst_sd_circle(u, v, 0.63.to_f32, 0.41.to_f32, 0.28.to_f32)
+    inst_max(d1, 0.0.to_f32 - d2)
+  when 8
+    # 8 = terminal (rounded bezel + >_ prompt)
+    frame = inst_abs(sdf_rounded_box(u, v, 0.50.to_f32, 0.50.to_f32, 0.38.to_f32, 0.31.to_f32, 0.08.to_f32)) - hw * 0.85.to_f32
+    p0 = inst_sd_segment(u, v, 0.26.to_f32, 0.38.to_f32, 0.40.to_f32, 0.50.to_f32)
+    p1 = inst_sd_segment(u, v, 0.40.to_f32, 0.50.to_f32, 0.26.to_f32, 0.62.to_f32)
+    p2 = inst_sd_segment(u, v, 0.48.to_f32, 0.62.to_f32, 0.71.to_f32, 0.62.to_f32)
+    inst_min(frame, inst_min(p0, inst_min(p1, p2)) - hw * 0.90.to_f32)
+  when 9
+    # 9 = play (rounded right-pointing triangle)
+    inst_sd_triangle(u, v, 0.28.to_f32, 0.19.to_f32, 0.81.to_f32, 0.50.to_f32, 0.28.to_f32, 0.81.to_f32) - 0.032.to_f32
+  when 10
+    # 10 = spark (4-point precision star)
+    ax = inst_abs(u - 0.50.to_f32)
+    ay = inst_abs(v - 0.50.to_f32)
+    t1 = inst_sd_triangle(ax, ay, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.39.to_f32, 0.115.to_f32, 0.115.to_f32)
+    t2 = inst_sd_triangle(ax, ay, 0.0.to_f32, 0.0.to_f32, 0.115.to_f32, 0.115.to_f32, 0.39.to_f32, 0.0.to_f32)
+    inst_min(t1, t2) - 0.012.to_f32
+  when 11
+    # 11 = sliders (3 horizontal fader rails + staggered knobs)
+    r0 = inst_sd_segment(u, v, 0.13.to_f32, 0.25.to_f32, 0.87.to_f32, 0.25.to_f32) - hw * 0.75.to_f32
+    r1 = inst_sd_segment(u, v, 0.13.to_f32, 0.50.to_f32, 0.87.to_f32, 0.50.to_f32) - hw * 0.75.to_f32
+    r2 = inst_sd_segment(u, v, 0.13.to_f32, 0.75.to_f32, 0.87.to_f32, 0.75.to_f32) - hw * 0.75.to_f32
+    k0 = inst_sd_circle(u, v, 0.36.to_f32, 0.25.to_f32, 0.092.to_f32)
+    k1 = inst_sd_circle(u, v, 0.66.to_f32, 0.50.to_f32, 0.092.to_f32)
+    k2 = inst_sd_circle(u, v, 0.42.to_f32, 0.75.to_f32, 0.092.to_f32)
+    inst_min(inst_min(r0, inst_min(r1, r2)), inst_min(k0, inst_min(k1, k2)))
+  when 12
+    # 12 = check
+    s0 = inst_sd_segment(u, v, 0.17.to_f32, 0.53.to_f32, 0.40.to_f32, 0.76.to_f32)
+    s1 = inst_sd_segment(u, v, 0.40.to_f32, 0.76.to_f32, 0.83.to_f32, 0.26.to_f32)
+    inst_min(s0, s1) - hw * 1.15.to_f32
+  when 13
+    # 13 = file (document outline + dog-ear fold + text lines)
+    d = inst_sd_segment(u, v, 0.22.to_f32, 0.14.to_f32, 0.22.to_f32, 0.86.to_f32)
+    d = inst_min(d, inst_sd_segment(u, v, 0.22.to_f32, 0.86.to_f32, 0.78.to_f32, 0.86.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.78.to_f32, 0.86.to_f32, 0.78.to_f32, 0.34.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.22.to_f32, 0.14.to_f32, 0.58.to_f32, 0.14.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.58.to_f32, 0.14.to_f32, 0.78.to_f32, 0.34.to_f32))
+    d_out = d - hw * 0.90.to_f32
+    di = inst_sd_segment(u, v, 0.58.to_f32, 0.14.to_f32, 0.58.to_f32, 0.34.to_f32)
+    di = inst_min(di, inst_sd_segment(u, v, 0.58.to_f32, 0.34.to_f32, 0.78.to_f32, 0.34.to_f32))
+    di = inst_min(di, inst_sd_segment(u, v, 0.34.to_f32, 0.52.to_f32, 0.66.to_f32, 0.52.to_f32))
+    di = inst_min(di, inst_sd_segment(u, v, 0.34.to_f32, 0.68.to_f32, 0.58.to_f32, 0.68.to_f32))
+    inst_min(d_out, di - hw * 0.72.to_f32)
+  when 14
+    # 14 = pulse (oscilloscope heartbeat waveform)
+    d = inst_sd_segment(u, v, 0.10.to_f32, 0.52.to_f32, 0.26.to_f32, 0.52.to_f32)
+    d = inst_min(d, inst_sd_segment(u, v, 0.26.to_f32, 0.52.to_f32, 0.34.to_f32, 0.65.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.34.to_f32, 0.65.to_f32, 0.46.to_f32, 0.19.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.46.to_f32, 0.19.to_f32, 0.58.to_f32, 0.81.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.58.to_f32, 0.81.to_f32, 0.68.to_f32, 0.42.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.68.to_f32, 0.42.to_f32, 0.76.to_f32, 0.52.to_f32))
+    d = inst_min(d, inst_sd_segment(u, v, 0.76.to_f32, 0.52.to_f32, 0.90.to_f32, 0.52.to_f32))
+    d - hw
+  else
+    99.0.to_f32
+  end
+end
+
+# Analytic SDF vector icon library:
+# 0=h_emblem, 1=shield, 2=layers, 3=graph, 4=code, 5=search, 6=sun, 7=moon,
+# 8=terminal, 9=play, 10=spark, 11=sliders, 12=check, 13=file, 14=pulse.
+@[nogc]
+def canvas_draw_icon(c: Ptr[Canvas], icon_id: I32, x: I32, y: I32, size: I32, col: Color) -> Void
+  if size <= 0 or col.a == 0 or icon_id < 0 or icon_id > 14 or c.stride <= 0
+    return
+  end
+  box = Rect.new(x, y, size, size)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+
+  s = size.to_f32
+  inv_s = 1.0.to_f32 / s
+  hw = inst_max(1.05.to_f32 * inv_s, 0.044.to_f32)
+
+  py_i = vis.y
+  y_end = vis.y + vis.h
+  x_end = vis.x + vis.w
+  while py_i < y_end
+    v = ((py_i - y).to_f32 + 0.5.to_f32) * inv_s
+    row_off = py_i * c.stride
+    px_i = vis.x
+    while px_i < x_end
+      u = ((px_i - x).to_f32 + 0.5.to_f32) * inv_s
+      d_px = inst_icon_sdf(icon_id, u, v, hw) * s
+      if d_px < 0.75.to_f32
+        cov = inst_clamp01(0.75.to_f32 - d_px)
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        if a_eff > 0
+          idx = (row_off + px_i).to_usize
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+        end
+      end
+      px_i += 1
+    end
+    py_i += 1
+  end
+end

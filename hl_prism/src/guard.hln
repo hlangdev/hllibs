@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Guardrails: compiled/static binary rejection, .gitignore matching,
+# and open-source vs closed-source/non-OSI license detection & rejection.
+
+import str
+import path
+
+class LicenseResult
+  label: String
+  status: String
+  # status: "open" | "closed" | "non_osi" | "unknown"
+  reason: String
+  is_rejected: Bool
+
+  def initialize(label: String, status: String, reason: String, is_rejected: Bool)
+    @label = label
+    @status = status
+    @reason = reason
+    @is_rejected = is_rejected
+  end
+end
+
+def should_skip_dir(name: String) -> Bool
+  low = str.to_lower(name)
+  if low == ".git" or low == ".hg" or low == ".svn" or low == ".bzr"
+    return true
+  end
+  if low == "node_modules" or low == "__pycache__" or low == ".venv" or low == "venv"
+    return true
+  end
+  if low == ".pytest_cache" or low == ".mypy_cache" or low == ".cargo"
+    return true
+  end
+  if low == ".zig-cache" or low == "zig-out" or low == ".next" or low == ".nuxt"
+    return true
+  end
+  if low == ".idea" or low == ".vscode" or low == ".gradle" or low == ".cache"
+    return true
+  end
+  if low == "target" or low == "dist" or low == "obj"
+    return true
+  end
+  false
+end
+
+def is_binary_ext(file_path: String) -> Bool
+  ext = str.to_lower(path.extension(file_path))
+  if ext == ""
+    return false
+  end
+  if ext == ".o" or ext == ".obj" or ext == ".a" or ext == ".lib" or ext == ".lo" or ext == ".la"
+    return true
+  end
+  if ext == ".so" or ext == ".dll" or ext == ".dylib" or ext == ".exe" or ext == ".pdb" or ext == ".ilk"
+    return true
+  end
+  if ext == ".wasm" or ext == ".class" or ext == ".pyc" or ext == ".pyo" or ext == ".rlib" or ext == ".rmeta"
+    return true
+  end
+  if ext == ".bin" or ext == ".elf" or ext == ".macho" or ext == ".air" or ext == ".metallib" or ext == ".spv"
+    return true
+  end
+  if ext == ".msi" or ext == ".dmg" or ext == ".pkg" or ext == ".apk" or ext == ".ipa" or ext == ".jar" or ext == ".war"
+    return true
+  end
+  if ext == ".png" or ext == ".jpg" or ext == ".jpeg" or ext == ".gif" or ext == ".webp" or ext == ".bmp" or ext == ".ico" or ext == ".tiff"
+    return true
+  end
+  if ext == ".zip" or ext == ".tar" or ext == ".gz" or ext == ".xz" or ext == ".bz2" or ext == ".zst" or ext == ".7z" or ext == ".rar"
+    return true
+  end
+  if ext == ".pdf" or ext == ".ttf" or ext == ".otf" or ext == ".woff" or ext == ".woff2" or ext == ".eot"
+    return true
+  end
+  if ext == ".mp3" or ext == ".wav" or ext == ".ogg" or ext == ".flac" or ext == ".mp4" or ext == ".mkv" or ext == ".mov" or ext == ".avi"
+    return true
+  end
+  if ext == ".db" or ext == ".sqlite" or ext == ".sqlite3" or ext == ".parquet" or ext == ".safetensors" or ext == ".gguf"
+    return true
+  end
+  if ext == ".beam" or ext == ".hi" or ext == ".cmi" or ext == ".cmo" or ext == ".cmx" or ext == ".cmxa"
+    return true
+  end
+  false
+end
+
+def sniff_binary_magic(bytes: Slice[U8]) -> String
+  n = bytes.len
+  if n >= 4
+    b0 = bytes[0]
+    b1 = bytes[1]
+    b2 = bytes[2]
+    b3 = bytes[3]
+    if b0 == 0x7F and b1 == 0x45 and b2 == 0x4C and b3 == 0x46
+      return "ELF binary"
+    end
+    if b0 == 0x00 and b1 == 0x61 and b2 == 0x73 and b3 == 0x6D
+      return "WebAssembly binary"
+    end
+    if b0 == 0xFE and b1 == 0xED and b2 == 0xFA and (b3 == 0xCE or b3 == 0xCF)
+      return "Mach-O binary"
+    end
+    if (b0 == 0xCE or b0 == 0xCF) and b1 == 0xFA and b2 == 0xED and b3 == 0xFE
+      return "Mach-O binary"
+    end
+    if b0 == 0xCA and b1 == 0xFE and b2 == 0xBA and b3 == 0xBE
+      return "Java class / fat Mach-O"
+    end
+    if b0 == 0x7F and b1 == 0x42 and b2 == 0x43 and b3 == 0xC0
+      return "LLVM bitcode"
+    end
+    if b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE
+      return "LLVM bitcode"
+    end
+    if b0 == 0x50 and b1 == 0x4B and b2 == 0x03 and b3 == 0x04
+      return "ZIP archive"
+    end
+  end
+  if n >= 8
+    if bytes[0] == 0x21 and bytes[1] == 0x3C and bytes[2] == 0x61 and bytes[3] == 0x72 and bytes[4] == 0x63 and bytes[5] == 0x68 and bytes[6] == 0x3E and bytes[7] == 0x0A
+      return "Static archive (.a/.lib)"
+    end
+  end
+  if n >= 2 and bytes[0] == 0x4D and bytes[1] == 0x5A
+    if n >= 64
+      pe_off = bytes[60].to_usize + (bytes[61].to_usize * 256)
+      if pe_off + 3 < n and bytes[pe_off] == 0x50 and bytes[pe_off + 1] == 0x45 and bytes[pe_off + 2] == 0x00 and bytes[pe_off + 3] == 0x00
+        return "PE/COFF binary"
+      end
+    end
+  end
+  if n >= 2 and bytes[0] == 0x1F and bytes[1] == 0x8B
+    return "Gzip archive"
+  end
+  # Check NUL byte in first 4096 bytes
+  limit: Usize = n
+  if limit > 4096
+    limit = 4096
+  end
+  i: Usize = 0
+  while i < limit
+    if bytes[i] == 0
+      return "Binary data (NUL bytes)"
+    end
+    i += 1
+  end
+  ""
+end
+
+def is_license_filename(file_path: String) -> Bool
+  low = str.to_lower(path.basename(file_path))
+  if low == "license" or low == "license.md" or low == "license.txt" or low == "license.rst"
+    return true
+  end
+  if low == "copying" or low == "copying.md" or low == "copying.txt" or low == "copying.lesser"
+    return true
+  end
+  if str.starts_with(low, "license-") or str.starts_with(low, "license_") or str.starts_with(low, "license.")
+    return true
+  end
+  false
+end
+
+def extract_spdx_id(low_head: String) -> String
+  needle = "spdx-license-identifier:"
+  pos = str.index_of(low_head, needle)
+  if pos == nil
+    return ""
+  end
+  start = pos + needle.len
+  if start >= low_head.len
+    return ""
+  end
+  rest = low_head.slice(start, low_head.len).to_string
+  nl = str.index_of(rest, "\n")
+  line = rest
+  if nl != nil
+    line = rest.slice(0, nl).to_string
+  end
+  # Stop at comment closer
+  cleaned = str.replace_all(line, "*/", "")
+  cleaned = str.replace_all(cleaned, "-->", "")
+  cleaned = str.replace_all(cleaned, "#}", "")
+  cleaned = str.replace_all(cleaned, "-}", "")
+  cleaned = str.replace_all(cleaned, "*)", "")
+  str.trim(cleaned)
+end
+
+def is_osi_spdx(spdx: String) -> Bool
+  if spdx == ""
+    return false
+  end
+  # Reject explicit closed / custom / non-permissive identifiers even in compound expressions
+  if str.contains(spdx, "proprietary") or str.starts_with(spdx, "licenseref-") or str.contains(spdx, "noncommercial") or str.contains(spdx, "commons-clause") or str.contains(spdx, "unlicensed")
+    return false
+  end
+  if str.contains(spdx, "apache-2.0") or str.contains(spdx, "mit") or str.contains(spdx, "bsd-2-clause") or str.contains(spdx, "bsd-3-clause") or str.contains(spdx, "0bsd") or str.contains(spdx, "isc") or str.contains(spdx, "zlib") or str.contains(spdx, "unlicense") or str.contains(spdx, "cc0-1.0") or str.contains(spdx, "mpl-2.0") or str.contains(spdx, "epl-2.0") or str.contains(spdx, "epl-1.0") or str.contains(spdx, "osl-2.1") or str.contains(spdx, "osl-3.0") or str.contains(spdx, "cddl-") or str.contains(spdx, "artistic-2.0") or str.contains(spdx, "blueoak") or str.contains(spdx, "ncsa") or str.contains(spdx, "python-2.0")
+    return true
+  end
+  false
+end
+
+def is_non_osi_spdx(spdx: String) -> String
+  if spdx == ""
+    return ""
+  end
+  if str.contains(spdx, "proprietary") or str.contains(spdx, "unlicensed")
+    return "Proprietary / unlicensed SPDX identifier"
+  end
+  if str.contains(spdx, "noncommercial") or str.contains(spdx, "commons-clause")
+    return "Restricted non-OSI SPDX identifier"
+  end
+  if str.starts_with(spdx, "licenseref-")
+    return "Custom LicenseRef (non-OSI)"
+  end
+  ""
+end
+
+def detect_osi_body(low: String) -> String
+  if str.contains(low, "apache license") and str.contains(low, "version 2.0")
+    return "Apache-2.0"
+  end
+  if str.contains(low, "permission is hereby granted, free of charge") and str.contains(low, "software and associated documentation")
+    return "MIT"
+  end
+  if str.contains(low, "redistribution and use in source and binary forms")
+    if str.contains(low, "neither the name of") or str.contains(low, "may not be used to endorse")
+      return "BSD-3-Clause"
+    end
+    return "BSD-2-Clause"
+  end
+  if str.contains(low, "permission to use, copy, modify, and/or distribute this software")
+    return "ISC"
+  end
+  if str.contains(low, "this is free and unencumbered software released into the public domain")
+    return "Unlicense"
+  end
+  if str.contains(low, "mozilla public license")
+    return "MPL-2.0"
+  end
+  if str.contains(low, "open software license") and str.contains(low, "2.1")
+    return "OSL-2.1"
+  end
+  ""
+end
+
+def classify_license_text(content: String, policy: String, is_repo_file: Bool) -> LicenseResult
+  # Inspect header (first 4096 chars for source headers, up to 16384 for LICENSE files)
+  limit: Usize = content.len
+  max_lim: Usize = 4096
+  if is_repo_file
+    max_lim = 16384
+  end
+  if limit > max_lim
+    limit = max_lim
+  end
+  head = content.slice(0, limit).to_string
+  low = str.to_lower(head)
+
+  # 1. Explicit SPDX tag wins if present
+  spdx = extract_spdx_id(low)
+  if spdx != ""
+    bad_spdx = is_non_osi_spdx(spdx)
+    if bad_spdx != ""
+      reject = policy != "allow-all" and policy != "warn"
+      return LicenseResult.new(spdx, "non_osi", bad_spdx, reject)
+    end
+    if is_osi_spdx(spdx)
+      return LicenseResult.new(spdx, "open", "OSI-approved SPDX header", false)
+    end
+    if policy == "strict"
+      return LicenseResult.new(spdx, "unknown", "Unrecognized SPDX identifier", true)
+    end
+    return LicenseResult.new(spdx, "unknown", "Unrecognized SPDX identifier", false)
+  end
+
+  # 2. Check for recognized OSI license full text in LICENSE files
+  if is_repo_file
+    osi = detect_osi_body(low)
+    if osi != ""
+      return LicenseResult.new(osi, "open", "Recognized OSI license file", false)
+    end
+  end
+
+  # 3. Closed-source / proprietary / non-OSI markers
+  closed_reason = ""
+  closed_label = ""
+  if str.contains(low, "proprietary and confidential") or str.contains(low, "strictly confidential")
+    closed_label = "Proprietary / Confidential"
+    closed_reason = "Contains proprietary/confidential notice"
+  elsif str.contains(low, "trade secret")
+    closed_label = "Trade Secret"
+    closed_reason = "Contains trade secret notice"
+  elsif str.contains(low, "do not distribute") or str.contains(low, "do not redistribute") or str.contains(low, "no redistribution")
+    closed_label = "No Redistribution"
+    closed_reason = "Prohibits redistribution"
+  elsif str.contains(low, "internal use only")
+    closed_label = "Internal Use Only"
+    closed_reason = "Restricted to internal use only"
+  elsif str.contains(low, "closed source") or str.contains(low, "not open source")
+    closed_label = "Closed Source"
+    closed_reason = "Marked closed source / not open source"
+  elsif str.contains(low, "unauthorized copying") or str.contains(low, "unauthorized reproduction")
+    closed_label = "Proprietary"
+    closed_reason = "Prohibits unauthorized copying"
+  elsif str.contains(low, "noncommercial use only") or str.contains(low, "non-commercial use only")
+    closed_label = "Noncommercial"
+    closed_reason = "Restricted non-OSI license notice"
+  elsif str.contains(low, "proprietary license") or str.contains(low, "proprietary software")
+    closed_label = "Proprietary"
+    closed_reason = "Contains proprietary license notice"
+  elsif str.contains(low, "all rights reserved")
+    # Note: MIT/BSD/Apache occasionally carry "All rights reserved" boilerplate.
+    osi_check = detect_osi_body(low)
+    if osi_check == "" and !str.contains(low, "mit license") and !str.contains(low, "apache license") and !str.contains(low, "bsd license") and !str.contains(low, "isc license")
+      closed_label = "All Rights Reserved"
+      closed_reason = "Marked All Rights Reserved without OSI grant"
+    end
+  end
+
+  if closed_reason != ""
+    reject = policy != "allow-all" and policy != "warn"
+    st = "closed"
+    if str.contains(closed_reason, "non-OSI")
+      st = "non_osi"
+    end
+    return LicenseResult.new(closed_label, st, closed_reason, reject)
+  end
+
+  # 4. Informal open-source header mention in source files
+  if !is_repo_file
+    osi2 = detect_osi_body(low)
+    if osi2 != ""
+      return LicenseResult.new(osi2, "open", "Recognized OSI header", false)
+    end
+  end
+
+  if policy == "strict"
+    return LicenseResult.new("Unlabeled", "unknown", "Strict policy requires an open-source license", true)
+  end
+  LicenseResult.new("Unlabeled", "unknown", "No license header found", false)
+end
+
+def parse_gitignore_lines(content: String) -> Array[String]
+  out = Array[String].new()
+  lines = str.split(content, 10)
+  i: Usize = 0
+  while i < lines.len
+    t = str.trim(lines[i])
+    if t.len > 0 and !str.starts_with(t, "#") and !str.starts_with(t, "!")
+      out.push(t)
+    end
+    i += 1
+  end
+  out
+end
+
+def is_gitignored(rel_path: String, name: String, patterns: Array[String]) -> Bool
+  i: Usize = 0
+  while i < patterns.len
+    pat = patterns[i]
+    p = pat
+    if str.ends_with(p, "/")
+      p = p.slice(0, p.len - 1).to_string
+    end
+    if str.starts_with(p, "/")
+      p = p.slice(1, p.len).to_string
+      if rel_path == p or str.starts_with(rel_path, p + "/")
+        return true
+      end
+    elsif str.starts_with(p, "*.")
+      ext = p.slice(1, p.len).to_string
+      if str.ends_with(name, ext)
+        return true
+      end
+    elsif name == p or rel_path == p or str.starts_with(rel_path, p + "/")
+      return true
+    end
+    i += 1
+  end
+  false
+end

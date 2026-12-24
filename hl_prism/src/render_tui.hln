@@ -1,0 +1,854 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Interactive and headless 24-bit TUI dashboard for prism powered by hl_tui.
+
+import str
+import io
+import "std/unicode" as uni
+import graph
+import langs
+import render_svg
+import "hl_tui/lib" as tui
+
+priv def hex_nibble(b: U8) -> I32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_i32
+  elsif b >= 'a' and b <= 'f'
+    return (b - 'a').to_i32 + 10
+  elsif b >= 'A' and b <= 'F'
+    return (b - 'A').to_i32 + 10
+  end
+  0
+end
+
+priv def hex_to_tui_color(hex: String) -> tui.Color
+  if hex.len < 6
+    return tui.color_rgb(148, 163, 184)
+  end
+  off: Usize = 0
+  if hex[0] == 35
+    off = 1
+  end
+  if off + 6 > hex.len
+    return tui.color_rgb(148, 163, 184)
+  end
+  r = (hex_nibble(hex[off]) * 16 + hex_nibble(hex[off + 1])).to_u8
+  g = (hex_nibble(hex[off + 2]) * 16 + hex_nibble(hex[off + 3])).to_u8
+  b = (hex_nibble(hex[off + 4]) * 16 + hex_nibble(hex[off + 5])).to_u8
+  tui.color_rgb(r, g, b)
+end
+
+priv def lang_color_tui(report: graph.RepoReport, lang_id: I32) -> tui.Color
+  if lang_id >= 0 and lang_id.to_usize < report.catalog.len
+    return hex_to_tui_color(report.catalog[lang_id.to_usize].color)
+  end
+  tui.color_rgb(148, 163, 184)
+end
+
+priv def lang_name_of(report: graph.RepoReport, lang_id: I32) -> String
+  if lang_id >= 0 and lang_id.to_usize < report.catalog.len
+    return report.catalog[lang_id.to_usize].name
+  end
+  "Other"
+end
+
+priv def fmt_bytes(b: I64) -> String
+  if b >= 1048576
+    return "#{b / 1048576}.#{(b % 1048576) / 104858} MB"
+  elsif b >= 1024
+    return "#{b / 1024}.#{(b % 1024) / 102} KB"
+  end
+  "#{b} B"
+end
+
+priv def trunc_path(p: String, max_len: Usize) -> String
+  if p.len <= max_len or max_len < 4
+    return p
+  end
+  keep = max_len - 3
+  "..." + p.slice(p.len - keep, p.len).to_string
+end
+
+priv class GroupAgg
+  name: String
+  code_lines: I64
+  files: I64
+  dom_lang: I32
+  dom_code: I64
+
+  def initialize(name: String, dom_lang: I32)
+    @name = name
+    @code_lines = 0
+    @files = 0
+    @dom_lang = dom_lang
+    @dom_code = 0
+  end
+end
+
+priv class TuiModel
+  segments: Array[tui.StackedSegment]
+  hotspots: Array[tui.HBarItem]
+  hotspot_files: Array[graph.FileNode]
+  graph_nodes: Array[tui.TuiGraphNode]
+  graph_edges: Array[tui.TuiGraphEdge]
+  summary_md: String
+  guard_md: String
+  active_tab: Usize
+  selected_bar: I32
+  bar_scroll: I32
+  selected_node: I32
+  graph_scroll: I32
+  md_scroll: I32
+  guard_scroll: I32
+
+  def initialize(initial_tab: I32)
+    @segments = Array[tui.StackedSegment].new()
+    @hotspots = Array[tui.HBarItem].new()
+    @hotspot_files = Array[graph.FileNode].new()
+    @graph_nodes = Array[tui.TuiGraphNode].new()
+    @graph_edges = Array[tui.TuiGraphEdge].new()
+    @summary_md = ""
+    @guard_md = ""
+    t = initial_tab
+    if t < 0 or t > 3
+      t = 0
+    end
+    @active_tab = t.to_usize
+    @selected_bar = 0
+    @bar_scroll = 0
+    @selected_node = 0
+    @graph_scroll = 0
+    @md_scroll = 0
+    @guard_scroll = 0
+  end
+end
+
+priv def find_group_idx(groups: Array[GroupAgg], name: String) -> I32
+  i: Usize = 0
+  while i < groups.len
+    if groups[i].name == name
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+priv def sort_files_desc(files: Array[graph.FileNode]) -> Array[graph.FileNode]
+  out = Array[graph.FileNode].new()
+  i: Usize = 0
+  while i < files.len
+    out.push(files[i])
+    i += 1
+  end
+  # Pick top 60 via selection sort (fast even for 5,000+ files)
+  limit: Usize = 60
+  if out.len < limit
+    limit = out.len
+  end
+  a: Usize = 0
+  while a < limit
+    best = a
+    b = a + 1
+    while b < out.len
+      if out[b].code_lines > out[best].code_lines
+        best = b
+      end
+      b += 1
+    end
+    if best != a
+      tmp = out[a]
+      out[a] = out[best]
+      out[best] = tmp
+    end
+    a += 1
+  end
+  trimmed = Array[graph.FileNode].new()
+  k: Usize = 0
+  while k < limit
+    trimmed.push(out[k])
+    k += 1
+  end
+  trimmed
+end
+
+priv def build_tui_model(report: graph.RepoReport, initial_tab: I32) -> TuiModel
+  m = TuiModel.new(initial_tab)
+
+  # 1. Language stacked bar segments (top 8 + Other)
+  ls_count = report.lang_stats.len
+  other_code: I64 = 0
+  i: Usize = 0
+  while i < ls_count
+    st = report.lang_stats[i]
+    if i < 8
+      m.segments.push(tui.StackedSegment {
+        label: lang_name_of(report, st.lang_id),
+        value: st.code_lines.to_f64,
+        color: lang_color_tui(report, st.lang_id)
+      })
+    else
+      other_code += st.code_lines
+    end
+    i += 1
+  end
+  if other_code > 0
+    m.segments.push(tui.StackedSegment {
+      label: "Other",
+      value: other_code.to_f64,
+      color: tui.color_rgb(100, 116, 139)
+    })
+  end
+
+  # 2. Top source files sorted by code lines
+  top_files = sort_files_desc(report.files)
+  fi: Usize = 0
+  while fi < top_files.len
+    f = top_files[fi]
+    m.hotspot_files.push(f)
+    pct = render_svg.fmt_pct(f.code_lines, report.total_code)
+    lname = lang_name_of(report, f.lang_id)
+    m.hotspots.push(tui.HBarItem {
+      label: trunc_path(f.rel_path, 26),
+      value: f.code_lines.to_f64,
+      detail: "#{render_svg.fmt_num(f.code_lines)} LOC (#{pct}) · #{lname}",
+      color: lang_color_tui(report, f.lang_id)
+    })
+    fi += 1
+  end
+
+  # 3. Module / directory dependency graph (adaptive: dir_groups for big repos, files for tiny repos)
+  groups = Array[GroupAgg].new()
+  gi: Usize = 0
+  while gi < report.files.len
+    f = report.files[gi]
+    idx = find_group_idx(groups, f.dir_group)
+    if idx < 0
+      g = GroupAgg.new(f.dir_group, f.lang_id)
+      g.code_lines = f.code_lines
+      g.files = 1
+      g.dom_code = f.code_lines
+      groups.push(g)
+    else
+      g = groups[idx.to_usize]
+      g.code_lines += f.code_lines
+      g.files += 1
+      if f.code_lines > g.dom_code
+        g.dom_code = f.code_lines
+        g.dom_lang = f.lang_id
+      end
+    end
+    gi += 1
+  end
+
+  # Sort groups descending by code_lines
+  ga: Usize = 0
+  while ga < groups.len
+    best = ga
+    gb = ga + 1
+    while gb < groups.len
+      if groups[gb].code_lines > groups[best].code_lines
+        best = gb
+      end
+      gb += 1
+    end
+    if best != ga
+      tmp = groups[ga]
+      groups[ga] = groups[best]
+      groups[best] = tmp
+    end
+    ga += 1
+  end
+
+  if groups.len >= 4
+    node_cap: Usize = 18
+    if groups.len < node_cap
+      node_cap = groups.len
+    end
+    ni: Usize = 0
+    while ni < node_cap
+      g = groups[ni]
+      m.graph_nodes.push(tui.TuiGraphNode {
+        label: g.name,
+        sublabel: "#{g.files} files · #{render_svg.fmt_num(g.code_lines)} LOC (#{lang_name_of(report, g.dom_lang)})",
+        color: lang_color_tui(report, g.dom_lang)
+      })
+      ni += 1
+    end
+
+    # Aggregate file edges into group-to-group weighted edges
+    ei: Usize = 0
+    while ei < report.edges.len
+      e = report.edges[ei]
+      if e.from_file_id >= 0 and e.to_file_id >= 0 and e.from_file_id.to_usize < report.files.len and e.to_file_id.to_usize < report.files.len
+        fg = report.files[e.from_file_id.to_usize].dir_group
+        tg = report.files[e.to_file_id.to_usize].dir_group
+        if fg != tg
+          src_i = find_group_idx(groups, fg)
+          dst_i = find_group_idx(groups, tg)
+          if src_i >= 0 and dst_i >= 0 and src_i.to_usize < node_cap and dst_i.to_usize < node_cap
+            merged = false
+            mi: Usize = 0
+            while mi < m.graph_edges.len
+              if m.graph_edges[mi].from_idx == src_i and m.graph_edges[mi].to_idx == dst_i and m.graph_edges[mi].kind == e.kind
+                m.graph_edges[mi].weight += 1
+                merged = true
+                break
+              end
+              mi += 1
+            end
+            if !merged
+              m.graph_edges.push(tui.TuiGraphEdge {
+                from_idx: src_i,
+                to_idx: dst_i,
+                kind: e.kind,
+                weight: 1
+              })
+            end
+          end
+        end
+      end
+      ei += 1
+    end
+  else
+    # Small repo: show top files directly in the dependency graph
+    node_cap: Usize = 16
+    if top_files.len < node_cap
+      node_cap = top_files.len
+    end
+    ni: Usize = 0
+    while ni < node_cap
+      f = top_files[ni]
+      m.graph_nodes.push(tui.TuiGraphNode {
+        label: f.base_name,
+        sublabel: "#{render_svg.fmt_num(f.code_lines)} LOC · #{lang_name_of(report, f.lang_id)}",
+        color: lang_color_tui(report, f.lang_id)
+      })
+      ni += 1
+    end
+    ei: Usize = 0
+    while ei < report.edges.len
+      e = report.edges[ei]
+      src_i: I32 = -1
+      dst_i: I32 = -1
+      k: Usize = 0
+      while k < node_cap
+        if top_files[k].id == e.from_file_id
+          src_i = k.to_i32
+        end
+        if top_files[k].id == e.to_file_id
+          dst_i = k.to_i32
+        end
+        k += 1
+      end
+      if src_i >= 0 and dst_i >= 0 and src_i != dst_i
+        m.graph_edges.push(tui.TuiGraphEdge {
+          from_idx: src_i,
+          to_idx: dst_i,
+          kind: e.kind,
+          weight: 1
+        })
+      end
+      ei += 1
+    end
+  end
+
+  # Focus the highest-degree node by default so the dep graph view looks active immediately
+  if m.graph_nodes.len > 0 and m.graph_edges.len > 0
+    best_deg: I64 = -1
+    best_node: I32 = 0
+    ni: Usize = 0
+    while ni < m.graph_nodes.len
+      deg: I64 = 0
+      ei: Usize = 0
+      while ei < m.graph_edges.len
+        if m.graph_edges[ei].from_idx == ni.to_i32 or m.graph_edges[ei].to_idx == ni.to_i32
+          deg += m.graph_edges[ei].weight
+        end
+        ei += 1
+      end
+      if deg > best_deg
+        best_deg = deg
+        best_node = ni.to_i32
+      end
+      ni += 1
+    end
+    m.selected_node = best_node
+  end
+
+  # 4. Overview summary Markdown
+  sb = io.ByteBuf.new()
+  sb.write_str("# #{report.repo_name}\n")
+  hv_lbl = "Direct in-process"
+  if report.hv_active
+    hv_lbl = "HV Dual-Plane Sandbox (seccomp-bpf)"
+  end
+  sb.write_str("- **Analyzer**: `#{hv_lbl}`\n")
+  sb.write_str("- **License**: `#{report.repo_license}` (`#{report.license_policy}` policy)\n")
+  sb.write_str("- **Footprint**: #{render_svg.fmt_num(report.total_lines)} lines (#{render_svg.fmt_num(report.total_code)} code, #{render_svg.fmt_num(report.total_comment)} comments, #{fmt_bytes(report.total_bytes)})\n")
+  if report.builds.len > 0
+    sb.write_str("---\n")
+    sb.write_str("## Build Systems\n")
+    bi: Usize = 0
+    while bi < report.builds.len and bi < 6
+      b = report.builds[bi]
+      sb.write_str("- **#{b.system_name}**: `#{b.manifest_path}`\n")
+      bi += 1
+    end
+  end
+  if report.lang_flows.len > 0
+    sb.write_str("---\n")
+    sb.write_str("## Cross-Language Bridges\n")
+    lfi: Usize = 0
+    while lfi < report.lang_flows.len and lfi < 6
+      lf = report.lang_flows[lfi]
+      sb.write_str("- `#{lang_name_of(report, lf.from_lang)}` -> `#{lang_name_of(report, lf.to_lang)}` (#{lf.kind}, #{lf.count}x)\n")
+      lfi += 1
+    end
+  end
+  m.summary_md = sb.to_string()
+
+  # 5. Full Build & Guardrails Markdown (Tab 4)
+  gb = io.ByteBuf.new()
+  gb.write_str("# Security, License & Build Audit — #{report.repo_name}\n")
+  gb.write_str("- **Sandbox**: `#{hv_lbl}`\n")
+  gb.write_str("- **Repository License**: `#{report.repo_license}` (status: `#{report.repo_license_status}`, policy: `#{report.license_policy}`)\n")
+  gb.write_str("- **Guardrails**: #{report.skipped_binaries} binary file(s) skipped · #{report.rejected_licenses} license rejection(s)\n")
+  gb.write_str("---\n")
+  gb.write_str("## Language Breakdown\n")
+  li: Usize = 0
+  while li < report.lang_stats.len and li < 16
+    st = report.lang_stats[li]
+    pct = render_svg.fmt_pct(st.code_lines, report.total_code)
+    gb.write_str("- **#{lang_name_of(report, st.lang_id)}**: #{st.files} files · `#{render_svg.fmt_num(st.code_lines)} LOC` (#{pct}) · #{fmt_bytes(st.bytes)}\n")
+    li += 1
+  end
+  gb.write_str("---\n")
+  gb.write_str("## Detected Build Systems (#{report.builds.len})\n")
+  if report.builds.len == 0
+    gb.write_str("- None detected in scanned tree.\n")
+  else
+    bi: Usize = 0
+    while bi < report.builds.len and bi < 16
+      b = report.builds[bi]
+      tinfo = ""
+      if b.targets.len > 0
+        tinfo = " · targets: `#{b.targets[0]}`"
+        if b.targets.len > 1
+          tinfo = tinfo + " (+#{b.targets.len - 1})"
+        end
+      end
+      gb.write_str("- **#{b.system_name}** — `#{b.manifest_path}`#{tinfo}\n")
+      bi += 1
+    end
+  end
+  if report.rejected.len > 0
+    gb.write_str("---\n")
+    gb.write_str("## Skipped / Guarded Items (#{report.rejected.len})\n")
+    ri: Usize = 0
+    while ri < report.rejected.len and ri < 14
+      rj = report.rejected[ri]
+      gb.write_str("- `[#{rj.category}]` `#{rj.rel_path}` — #{rj.reason}\n")
+      ri += 1
+    end
+  end
+  m.guard_md = gb.to_string()
+  m
+end
+
+priv def file_detail_md(report: graph.RepoReport, f: graph.FileNode) -> String
+  b = io.ByteBuf.new()
+  b.write_str("# #{f.base_name}\n")
+  b.write_str("`#{f.rel_path}`\n")
+  b.write_str("---\n")
+  b.write_str("- **Language**: #{lang_name_of(report, f.lang_id)}\n")
+  b.write_str("- **Directory Group**: `#{f.dir_group}`\n")
+  b.write_str("- **Code**: #{f.code_lines} lines (#{render_svg.fmt_pct(f.code_lines, report.total_code)})\n")
+  b.write_str("- **Comments**: #{f.comment_lines} · **Blank**: #{f.blank_lines}\n")
+  b.write_str("- **Size**: #{fmt_bytes(f.bytes)}\n")
+  b.write_str("- **License**: `#{f.license_label}` (`#{f.license_status}`)\n")
+  if f.raw_edges.len > 0
+    b.write_str("---\n")
+    b.write_str("## Extracted References (#{f.raw_edges.len})\n")
+    ei: Usize = 0
+    while ei < f.raw_edges.len and ei < 12
+      re = f.raw_edges[ei]
+      b.write_str("- `#{re.kind}` -> `#{re.target}`\n")
+      ei += 1
+    end
+  end
+  b.to_string()
+end
+
+priv def render_tui_frame(buf: tui.Buffer, report: graph.RepoReport, m: TuiModel) -> Void
+  buf.clear()
+  screen = tui.rect_new(0, 0, buf.width, buf.height)
+  if screen.is_empty()
+    return
+  end
+
+  c_bg = tui.color_rgb(13, 17, 27)
+  c_slate = tui.color_rgb(148, 163, 184)
+  c_border = tui.color_rgb(64, 80, 108)
+  c_cyan = tui.color_rgb(56, 189, 248)
+  c_emerald = tui.color_rgb(52, 211, 153)
+  c_amber = tui.color_rgb(251, 191, 36)
+  c_crimson = tui.color_rgb(214, 27, 72)
+  c_violet = tui.color_rgb(167, 139, 250)
+
+  root = screen.split_v([
+    tui.constraint_fixed(1),
+    tui.constraint_fixed(4),
+    tui.constraint_fixed(4),
+    tui.constraint_fill(1),
+    tui.constraint_fixed(1)
+  ])
+  header_r = root[0]
+  kpi_r = root[1]
+  lang_r = root[2]
+  body_r = root[3]
+  footer_r = root[4]
+
+  # 1. Top Header Bar
+  hdr_base = tui.style_default().with_fg(c_slate).with_bg(c_bg)
+  hdr_brand = tui.style_default().with_fg(tui.color_rgb(255, 255, 255)).with_bg(c_crimson).with_bold(true)
+  hdr_repo = tui.style_default().with_fg(tui.color_rgb(241, 245, 249)).with_bg(tui.color_rgb(24, 33, 52)).with_bold(true)
+  tab_active = tui.style_default().with_fg(c_cyan).with_bg(tui.color_rgb(30, 41, 59)).with_bold(true)
+
+  buf.fill_rect(header_r.x, header_r.y, header_r.w, 1, tui.cell_blank(hdr_base))
+  bx = header_r.x
+  bw1 = buf.put_str_clipped(bx, header_r.y, header_r.w, " ◆ PRISM ", hdr_brand)
+  bx += bw1
+  bw2 = buf.put_str_clipped(bx, header_r.y, header_r.w - bw1, " #{report.repo_name} ", hdr_repo)
+  bx += bw2 + 1
+  if header_r.w > (bx - header_r.x) + 4
+    tabs_r = tui.rect_new(bx, header_r.y, header_r.w - (bx - header_r.x), 1)
+    tab_labels = [" 1 Overview ", " 2 Hotspots ", " 3 Dep Graph ", " 4 Guard & Build "]
+    tui.draw_tabs(buf, tabs_r, tab_labels, m.active_tab, hdr_base, tab_active, "│")
+  end
+
+  # 2. Row of 4 KPI Stat Cards
+  kpis = kpi_r.split_h([
+    tui.constraint_fill(1),
+    tui.constraint_fill(1),
+    tui.constraint_fill(1),
+    tui.constraint_fill(1)
+  ])
+  top_lang_sub = "No files"
+  if report.lang_stats.len > 0
+    top0 = report.lang_stats[0]
+    top_lang_sub = "#{lang_name_of(report, top0.lang_id)} #{render_svg.fmt_pct(top0.code_lines, report.total_code)}"
+  end
+  hv_tag = "Direct · #{report.repo_license}"
+  if report.hv_active
+    hv_tag = "HV Sandbox · #{report.repo_license}"
+  end
+  tui.draw_stat_card(buf, kpis[0], "Source Files", render_svg.fmt_num(report.total_files), "#{fmt_bytes(report.total_bytes)} · #{report.skipped_binaries} bin skip", c_cyan, tui.BorderStyle.rounded)
+  tui.draw_stat_card(buf, kpis[1], "Lines of Code", render_svg.fmt_num(report.total_code), "#{render_svg.fmt_num(report.total_lines)} total · #{render_svg.fmt_num(report.total_comment)} cmt", c_emerald, tui.BorderStyle.rounded)
+  tui.draw_stat_card(buf, kpis[2], "Languages", "#{report.lang_stats.len}", top_lang_sub, c_amber, tui.BorderStyle.rounded)
+  tui.draw_stat_card(buf, kpis[3], "Dependencies", "#{render_svg.fmt_num(report.edges.len.to_i64)} edges", hv_tag, c_violet, tui.BorderStyle.rounded)
+
+  # 3. Language Composition Stacked Bar
+  box_st = tui.style_default().with_fg(c_border)
+  lang_inner = tui.draw_box(buf, lang_r, "Language Composition", tui.BorderStyle.rounded, box_st)
+  tui.draw_stacked_bar(buf, lang_inner, m.segments, true)
+
+  # 4. Active Tab Body
+  md_base = tui.style_default().with_fg(tui.color_rgb(226, 232, 240))
+  md_head = tui.style_default().with_fg(c_cyan).with_bold(true)
+  md_code = tui.style_default().with_fg(c_amber).with_bg(tui.color_rgb(30, 41, 59))
+  g_accent = tui.style_default().with_fg(c_cyan)
+
+  if m.active_tab == 0
+    cols = body_r.split_h([tui.constraint_percent(54), tui.constraint_fill(1)])
+    left_rows = cols[0].split_v([tui.constraint_percent(58), tui.constraint_fill(1)])
+    hot_inner = tui.draw_box(buf, left_rows[0], "Top Files by Code LOC", tui.BorderStyle.rounded, box_st)
+    tui.draw_hbar_chart(buf, hot_inner, m.hotspots, 0.0, 24, m.selected_bar, m.bar_scroll)
+
+    sum_inner = tui.draw_box(buf, left_rows[1], "Architecture Summary", tui.BorderStyle.rounded, box_st)
+    _ = tui.draw_markdown(buf, sum_inner, m.summary_md, m.md_scroll, md_base, md_head, md_code)
+
+    dep_inner = tui.draw_box(buf, cols[1], "Module Dependency Flow", tui.BorderStyle.rounded, box_st)
+    tui.draw_dep_graph(buf, dep_inner, m.graph_nodes, m.graph_edges, m.selected_node, m.graph_scroll, md_base, g_accent)
+  elsif m.active_tab == 1
+    cols = body_r.split_h([tui.constraint_percent(64), tui.constraint_fill(1)])
+    hot_inner = tui.draw_box(buf, cols[0], "Source File Hotspots (Top #{m.hotspots.len})", tui.BorderStyle.rounded, box_st)
+    tui.draw_hbar_chart(buf, hot_inner, m.hotspots, 0.0, 26, m.selected_bar, m.bar_scroll)
+
+    det_inner = tui.draw_box(buf, cols[1], "Selected File Inspector", tui.BorderStyle.rounded, box_st)
+    if m.hotspot_files.len > 0
+      idx = m.selected_bar
+      if idx < 0
+        idx = 0
+      elsif idx.to_usize >= m.hotspot_files.len
+        idx = (m.hotspot_files.len - 1).to_i32
+      end
+      _ = tui.draw_markdown(buf, det_inner, file_detail_md(report, m.hotspot_files[idx.to_usize]), 0, md_base, md_head, md_code)
+    else
+      _ = tui.draw_paragraph(buf, det_inner, "No source files matched.", md_base, true)
+    end
+  elsif m.active_tab == 2
+    cols = body_r.split_h([tui.constraint_fixed(26), tui.constraint_fill(1)])
+    list_inner = tui.draw_box(buf, cols[0], "Modules (#{m.graph_nodes.len})", tui.BorderStyle.rounded, box_st)
+    names = Array[String].new()
+    ni: Usize = 0
+    while ni < m.graph_nodes.len
+      names.push(m.graph_nodes[ni].label)
+      ni += 1
+    end
+    sel_st = tui.style_default().with_fg(tui.color_rgb(248, 250, 252)).with_bg(tui.color_rgb(38, 46, 62)).with_bold(true)
+    tui.draw_list(buf, list_inner, names, m.selected_node, 0, md_base, sel_st)
+
+    dep_inner = tui.draw_box(buf, cols[1], "Incoming & Outgoing Dependency Flow", tui.BorderStyle.rounded, box_st)
+    tui.draw_dep_graph(buf, dep_inner, m.graph_nodes, m.graph_edges, m.selected_node, m.graph_scroll, md_base, g_accent)
+  else
+    aud_inner = tui.draw_box(buf, body_r, "Build Systems & License Guardrails", tui.BorderStyle.rounded, box_st)
+    total_lines = tui.draw_markdown(buf, aud_inner, m.guard_md, m.guard_scroll, md_base, md_head, md_code)
+    if total_lines > aud_inner.h and aud_inner.w >= 4
+      tui.draw_scrollbar(buf, aud_inner, total_lines.to_usize, aud_inner.h.to_usize, m.guard_scroll.to_usize, box_st, g_accent)
+    end
+  end
+
+  # 5. Bottom Keycap Hints Footer
+  key_st = tui.style_default().with_fg(tui.color_rgb(15, 23, 42)).with_bg(c_cyan).with_bold(true)
+  lbl_st = tui.style_default().with_fg(c_slate).with_bg(c_bg)
+  buf.fill_rect(footer_r.x, footer_r.y, footer_r.w, 1, tui.cell_blank(lbl_st))
+  tui.draw_key_hints(
+    buf,
+    footer_r,
+    ["1-4", "Tab", "j/k", "u/d", "q"],
+    ["Switch View", "Next Tab", "Select", "Scroll", "Quit"],
+    key_st,
+    lbl_st
+  )
+end
+
+priv def write_sgr_color(out: io.ByteBuf, col: tui.Color, is_bg: Bool) -> Void
+  match col.kind
+  when .default_color
+    if is_bg
+      out.write_str("49")
+    else
+      out.write_str("39")
+    end
+  when .ansi16
+    if is_bg
+      out.write_str("48;5;#{col.r}")
+    else
+      out.write_str("38;5;#{col.r}")
+    end
+  when .indexed256
+    if is_bg
+      out.write_str("48;5;#{col.r}")
+    else
+      out.write_str("38;5;#{col.r}")
+    end
+  when .rgb
+    if is_bg
+      out.write_str("48;2;#{col.r};#{col.g};#{col.b}")
+    else
+      out.write_str("38;2;#{col.r};#{col.g};#{col.b}")
+    end
+  end
+end
+
+priv def buffer_to_ansi_lines(buf: tui.Buffer) -> String
+  out = io.ByteBuf.new()
+  tmp = StaticArray[U8, 4].zero()
+  y: I32 = 0
+  while y < buf.height
+    has_st = false
+    cur_st = tui.style_default()
+    x: I32 = 0
+    while x < buf.width
+      c = buf.get_cell(x, y)
+      if c.wide_cont
+        x += 1
+        next
+      end
+      if !has_st or !(c.style == cur_st)
+        out.write_byte(0x1B)
+        out.write_str("[0;")
+        if c.style.bold
+          out.write_str("1;")
+        end
+        if c.style.dim
+          out.write_str("2;")
+        end
+        write_sgr_color(out, c.style.fg, false)
+        out.write_byte(';')
+        write_sgr_color(out, c.style.bg, true)
+        out.write_byte('m')
+        cur_st = c.style
+        has_st = true
+      end
+      n = uni.encode_utf8_lossy(c.ch, &tmp[0], 4)
+      k: Usize = 0
+      while k < n
+        out.write_byte(tmp[k])
+        k += 1
+      end
+      x += 1
+    end
+    if has_st
+      out.write_byte(0x1B)
+      out.write_str("[0m")
+    end
+    if y + 1 < buf.height
+      out.write_byte('\n')
+    end
+    y += 1
+  end
+  out.to_string()
+end
+
+def render_tui_snapshot(report: graph.RepoReport, width: I32, height: I32, active_tab: I32, ansi_color: Bool) -> String
+  w = width
+  h = height
+  if w < 60
+    w = 60
+  end
+  if h < 18
+    h = 18
+  end
+  m = build_tui_model(report, active_tab)
+  vt = tui.VirtualTerminal.new(w, h)
+  render_tui_frame(vt.buffer(), report, m)
+  _ = vt.flush()
+  if ansi_color
+    return buffer_to_ansi_lines(vt.front)
+  end
+  vt.screen_text()
+end
+
+def run_tui_interactive(report: graph.RepoReport, initial_tab: I32) -> I32
+  m = build_tui_model(report, initial_tab)
+  term = tui.Terminal.new()
+  if !term.is_interactive()
+    puts(render_tui_snapshot(report, 120, 36, initial_tab, true))
+    return 0
+  end
+
+  _ = term.enter_raw_mode()
+  term.enter_alt_screen()
+  term.hide_cursor()
+  defer term.close()
+
+  running = true
+  while running
+    sz = term.size()
+    if term.buffer().width != sz.width or term.buffer().height != sz.height
+      term.back.resize(sz.width, sz.height)
+      term.front.resize(sz.width, sz.height)
+    end
+    render_tui_frame(term.buffer(), report, m)
+    _ = term.flush_diff()
+
+    ev = term.read_event()
+    if ev == nil
+      break
+    end
+    match ev
+    when .key(ke)
+      match ke.code
+      when .escape
+        running = false
+      when .tab
+        m.active_tab = (m.active_tab + 1) % 4
+      when .back_tab
+        m.active_tab = (m.active_tab + 3) % 4
+      when .up
+        if m.active_tab == 2
+          if m.selected_node > 0
+            m.selected_node -= 1
+            m.graph_scroll = 0
+          end
+        elsif m.active_tab == 3
+          if m.guard_scroll > 0
+            m.guard_scroll -= 1
+          end
+        else
+          if m.selected_bar > 0
+            m.selected_bar -= 1
+            if m.selected_bar < m.bar_scroll
+              m.bar_scroll = m.selected_bar
+            end
+          end
+        end
+      when .down
+        if m.active_tab == 2
+          if (m.selected_node + 1).to_usize < m.graph_nodes.len
+            m.selected_node += 1
+            m.graph_scroll = 0
+          end
+        elsif m.active_tab == 3
+          m.guard_scroll += 1
+        else
+          if (m.selected_bar + 1).to_usize < m.hotspots.len
+            m.selected_bar += 1
+          end
+        end
+      when .char_key
+        if (ke.ctrl and ke.ch == 'c'.to_u32) or ke.ch == 'q'.to_u32
+          running = false
+        elsif ke.ch == '1'.to_u32
+          m.active_tab = 0
+        elsif ke.ch == '2'.to_u32
+          m.active_tab = 1
+        elsif ke.ch == '3'.to_u32
+          m.active_tab = 2
+        elsif ke.ch == '4'.to_u32
+          m.active_tab = 3
+        elsif ke.ch == 'k'.to_u32
+          if m.active_tab == 2
+            if m.selected_node > 0
+              m.selected_node -= 1
+              m.graph_scroll = 0
+            end
+          elsif m.active_tab == 3
+            if m.guard_scroll > 0
+              m.guard_scroll -= 1
+            end
+          else
+            if m.selected_bar > 0
+              m.selected_bar -= 1
+              if m.selected_bar < m.bar_scroll
+                m.bar_scroll = m.selected_bar
+              end
+            end
+          end
+        elsif ke.ch == 'j'.to_u32
+          if m.active_tab == 2
+            if (m.selected_node + 1).to_usize < m.graph_nodes.len
+              m.selected_node += 1
+              m.graph_scroll = 0
+            end
+          elsif m.active_tab == 3
+            m.guard_scroll += 1
+          else
+            if (m.selected_bar + 1).to_usize < m.hotspots.len
+              m.selected_bar += 1
+            end
+          end
+        elsif ke.ch == 'u'.to_u32
+          if m.graph_scroll > 0
+            m.graph_scroll -= 1
+          end
+          if m.md_scroll > 0
+            m.md_scroll -= 1
+          end
+          if m.guard_scroll > 0
+            m.guard_scroll -= 1
+          end
+        elsif ke.ch == 'd'.to_u32
+          m.graph_scroll += 1
+          m.md_scroll += 1
+          m.guard_scroll += 1
+        end
+      else
+      end
+    else
+    end
+  end
+  0
+end

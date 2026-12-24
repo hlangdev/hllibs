@@ -1,0 +1,12 @@
+[package]
+name = "hl_prism"
+version = "0.1.0"
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hlgui = "../hlgui"
+hlgraphics = "../hlgraphics"
+hlwin = "../hlwin"
+hl_tui = "../hl_tui"
+hl_image = "../hl_image"

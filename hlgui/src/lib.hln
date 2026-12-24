@@ -14,6 +14,10 @@ type UiCtx = ui.Ui
 type TableColumn = wx.TableColumn
 type TableResult = wx.TableResult
 type ToastKind = wx.ToastKind
+type BarSegment = wx.BarSegment
+type TreemapItem = wx.TreemapItem
+type GraphNode = wx.GraphNode
+type GraphEdge = wx.GraphEdge
 
 @[nogc]
 def theme_dark() -> color.Theme
@@ -26,8 +30,78 @@ def theme_light() -> color.Theme
 end
 
 @[nogc]
+def theme_midnight() -> color.Theme
+  th.theme_midnight()
+end
+
+@[nogc]
+def theme_warm_paper() -> color.Theme
+  th.theme_warm_paper()
+end
+
+@[nogc]
 def theme_high_contrast() -> color.Theme
   th.theme_high_contrast()
+end
+
+@[nogc]
+def theme_cinema() -> color.Theme
+  th.theme_cinema()
+end
+
+@[nogc]
+def theme_bauhaus() -> color.Theme
+  th.theme_bauhaus()
+end
+
+@[nogc]
+def theme_linen() -> color.Theme
+  th.theme_linen()
+end
+
+@[nogc]
+def theme_telemetry() -> color.Theme
+  th.theme_telemetry()
+end
+
+@[nogc]
+def theme_bento() -> color.Theme
+  th.theme_bento()
+end
+
+@[nogc]
+def theme_monochrome() -> color.Theme
+  th.theme_monochrome()
+end
+
+@[nogc]
+def theme_preset_count() -> I32
+  th.theme_preset_count()
+end
+
+@[nogc]
+def theme_by_index(idx: I32) -> color.Theme
+  th.theme_by_index(idx)
+end
+
+def theme_preset_name(idx: I32) -> String
+  th.theme_preset_name(idx)
+end
+
+def theme_preset_slug(idx: I32) -> String
+  th.theme_preset_slug(idx)
+end
+
+def theme_index_from_name(name: String) -> I32
+  th.theme_index_from_name(name)
+end
+
+def theme_by_name(name: String) -> color.Theme
+  th.theme_by_name(name)
+end
+
+def theme_list_help() -> String
+  th.theme_list_help()
 end
 
 @[nogc]

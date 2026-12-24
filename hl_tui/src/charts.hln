@@ -4,6 +4,7 @@
 # Data visualization widgets for hl_tui: sparklines, vertical bar charts,
 # smooth eighth-block horizontal gauges, and high-resolution BrailleCanvas.
 
+import "std/io" as io
 import "std/unicode" as uni
 import "cell" as cell
 import "layout" as layout
@@ -497,5 +498,432 @@ class BrailleCanvas
       end
       cy += 1
     end
+  end
+end
+
+priv def push_u64_dec(buf: io.ByteBuf, val: U64) -> Void
+  tmp: StaticArray[U8, 24] = StaticArray[U8, 24].zero()
+  n: Usize = 0
+  v = val
+  if v == 0
+    buf.write_byte('0')
+    return
+  end
+  while v > 0 and n < 24
+    d = (v % 10).to_u8
+    tmp[n] = '0' + d
+    n += 1
+    v /= 10
+  end
+  while n > 0
+    n -= 1
+    buf.write_byte(tmp[n])
+  end
+end
+
+priv def format_pct(ratio: F64) -> String
+  r = ratio
+  if !is_finite_f64(r) or r <= 0.0
+    return "0%"
+  end
+  if r >= 1.0
+    return "100%"
+  end
+  tenths = (r * 1000.0 + 0.5).to_i64
+  if tenths <= 0
+    return "<0.1%"
+  end
+  if tenths >= 1000
+    return "100%"
+  end
+  whole = (tenths / 10).to_u64
+  frac = (tenths % 10).to_u64
+  out = io.ByteBuf.new()
+  push_u64_dec(out, whole)
+  if frac > 0
+    out.write_byte('.')
+    push_u64_dec(out, frac)
+  end
+  out.write_byte('%')
+  out.to_string()
+end
+
+struct StackedSegment
+  label: String
+  value: F64
+  color: cell.Color
+end
+
+# Draw a proportional 24-bit truecolor stacked bar using smooth eighth-block transitions
+# and an optional color-swatch legend beneath it.
+def draw_stacked_bar(buf: cell.Buffer, area: layout.Rect, segments: Array[StackedSegment], show_legend: Bool = true) -> Void
+  if area.is_empty() or segments.len == 0
+    return
+  end
+
+  # Normalize against largest finite positive segment to avoid F64 sum overflow.
+  max_seg: F64 = 0.0
+  i: Usize = 0
+  while i < segments.len
+    v = segments[i].value
+    if is_finite_f64(v) and v > max_seg
+      max_seg = v
+    end
+    i += 1
+  end
+
+  norms = Array[F64].new()
+  norm_sum: F64 = 0.0
+  last_pos: I64 = -1
+  i = 0
+  while i < segments.len
+    v = segments[i].value
+    nv: F64 = 0.0
+    if max_seg > 0.0 and is_finite_f64(v) and v > 0.0
+      nv = v / max_seg
+      if is_finite_f64(nv) and nv > 0.0
+        norm_sum += nv
+        last_pos = i.to_i64
+      else
+        nv = 0.0
+      end
+    end
+    norms.push(nv)
+    i += 1
+  end
+
+  has_legend = show_legend and area.h >= 2
+  bar_h = area.h
+  if has_legend
+    bar_h = 1
+  end
+
+  if norm_sum <= 0.0
+    empty_st = cell.style_default().with_dim(true)
+    buf.fill_rect(area.x, area.y, area.w, bar_h, cell.cell_from_char(0x2591, empty_st))
+  else
+    total_eighths = area.w * 8
+    seg_starts = Array[I32].new()
+    seg_ends = Array[I32].new()
+    cum: F64 = 0.0
+    prev_e: I32 = 0
+    i = 0
+    while i < segments.len
+      nv = norms[i]
+      if nv <= 0.0
+        seg_starts.push(prev_e)
+        seg_ends.push(prev_e)
+      else
+        cum += nv
+        next_e = total_eighths
+        if i.to_i64 != last_pos
+          next_e = ((cum / norm_sum) * total_eighths.to_f64 + 0.5).to_i32
+        end
+        if next_e < prev_e
+          next_e = prev_e
+        elsif next_e > total_eighths
+          next_e = total_eighths
+        end
+        seg_starts.push(prev_e)
+        seg_ends.push(next_e)
+        prev_e = next_e
+      end
+      i += 1
+    end
+
+    col: I32 = 0
+    while col < area.w
+      c0 = col * 8
+      c1 = c0 + 8
+      first_seg: I64 = -1
+      last_seg: I64 = -1
+      si: Usize = 0
+      while si < segments.len
+        se = seg_ends[si]
+        ss = seg_starts[si]
+        if se > c0 and ss < c1 and se > ss
+          if first_seg < 0
+            first_seg = si.to_i64
+          end
+          last_seg = si.to_i64
+        end
+        si += 1
+      end
+
+      cp: U32 = 32
+      st = cell.style_default()
+      if first_seg >= 0
+        f_col = segments[first_seg.to_usize].color
+        if first_seg == last_seg
+          cp = 0x2588
+          st = cell.style_default().with_fg(f_col)
+        else
+          l_col = segments[last_seg.to_usize].color
+          k = seg_ends[first_seg.to_usize] - c0
+          if k <= 0
+            cp = 0x2588
+            st = cell.style_default().with_fg(l_col)
+          elsif k >= 8
+            cp = 0x2588
+            st = cell.style_default().with_fg(f_col)
+          else
+            cp = 0x2590 - k.to_u32
+            st = cell.style_default().with_fg(f_col).with_bg(l_col)
+          end
+        end
+      end
+
+      ry: I32 = 0
+      while ry < bar_h
+        buf.put_char(area.x + col, area.y + ry, cp, st)
+        ry += 1
+      end
+      col += 1
+    end
+  end
+
+  if has_legend
+    buf.fill_rect(area.x, area.y + 1, area.w, area.h - 1, cell.cell_blank())
+    lx = area.x
+    ly = area.y + 1
+    max_x = area.x + area.w
+    max_y = area.y + area.h
+    pct_st = cell.style_default().with_dim(true)
+    lbl_st = cell.style_default()
+
+    i = 0
+    while i < segments.len and ly < max_y
+      seg = segments[i]
+      ratio: F64 = 0.0
+      if norm_sum > 0.0
+        ratio = norms[i] / norm_sum
+      end
+      pct_str = format_pct(ratio)
+      lbl_dw = cell.str_display_width(seg.label).to_i32
+      pct_dw = cell.str_display_width(pct_str).to_i32
+      entry_dw = 2 + pct_dw
+      if seg.label.len > 0
+        entry_dw = 2 + lbl_dw + 1 + pct_dw
+      end
+
+      if lx > area.x and lx + 2 + entry_dw > max_x
+        ly += 1
+        lx = area.x
+        if ly >= max_y
+          break
+        end
+      end
+      if lx > area.x
+        lx += 2
+      end
+      if lx >= max_x
+        i += 1
+        next
+      end
+
+      buf.put_char(lx, ly, 0x25A0, cell.style_default().with_fg(seg.color))
+      lx += 1
+      if lx < max_x
+        lx += 1
+      end
+      if seg.label.len > 0 and lx < max_x
+        w_lbl = buf.put_str_clipped(lx, ly, max_x - lx, seg.label, lbl_st)
+        lx += w_lbl
+        if lx < max_x
+          lx += 1
+        end
+      end
+      if lx < max_x
+        w_pct = buf.put_str_clipped(lx, ly, max_x - lx, pct_str, pct_st)
+        lx += w_pct
+      end
+      i += 1
+    end
+  end
+end
+
+struct HBarItem
+  label: String
+  value: F64
+  detail: String
+  color: cell.Color
+end
+
+# Draw a scrollable horizontal proportional bar chart with right-aligned labels,
+# smooth eighth-block truecolor bars, aligned detail strings, and row selection highlight.
+# Pass `max_val <= 0.0` to auto-scale to the largest item value.
+def draw_hbar_chart(buf: cell.Buffer, area: layout.Rect, items: Array[HBarItem], max_val: F64, label_w: I32, selected_idx: I32 = -1, scroll_offset: I32 = 0) -> Void
+  if area.is_empty()
+    return
+  end
+  if items.len == 0
+    buf.fill_rect(area.x, area.y, area.w, area.h, cell.cell_blank())
+    return
+  end
+
+  scale_max = max_val
+  if !is_finite_f64(scale_max) or !(scale_max > 0.0)
+    scale_max = 0.0
+    ii: Usize = 0
+    while ii < items.len
+      v = items[ii].value
+      if is_finite_f64(v) and v > scale_max
+        scale_max = v
+      end
+      ii += 1
+    end
+    if !is_finite_f64(scale_max) or !(scale_max > 0.0)
+      scale_max = 1.0
+    end
+  end
+
+  max_detail_w: I32 = 0
+  di: Usize = 0
+  while di < items.len
+    dw = cell.str_display_width(items[di].detail).to_i32
+    if dw > max_detail_w
+      max_detail_w = dw
+    end
+    di += 1
+  end
+
+  prefix_w: I32 = 0
+  if selected_idx >= 0 and area.w >= 6
+    prefix_w = 2
+  end
+  rem = area.w - prefix_w
+
+  lw = label_w
+  if lw < 0
+    lw = 0
+  end
+  if lw > rem
+    lw = rem
+  end
+
+  label_gap: I32 = 0
+  if lw > 0 and rem - lw >= 2
+    label_gap = 1
+  end
+
+  after_label = rem - lw - label_gap
+  bar_w: I32 = after_label
+  detail_gap: I32 = 0
+  detail_w: I32 = 0
+  if max_detail_w > 0 and after_label >= 4
+    if after_label > max_detail_w + 2
+      detail_w = max_detail_w
+      detail_gap = 1
+      bar_w = after_label - detail_w - detail_gap
+    else
+      bar_w = after_label / 2
+      detail_gap = 1
+      detail_w = after_label - bar_w - detail_gap
+      if detail_w < 0
+        detail_w = 0
+        detail_gap = 0
+        bar_w = after_label
+      end
+    end
+  end
+
+  label_x = area.x + prefix_w
+  bar_x = label_x + lw + label_gap
+  detail_x = bar_x + bar_w + detail_gap
+
+  off = scroll_offset
+  if off < 0
+    off = 0
+  end
+
+  sel_bg = cell.color_rgb(38, 46, 62)
+  sel_fg = cell.color_rgb(240, 246, 255)
+  sel_detail_fg = cell.color_rgb(200, 214, 232)
+
+  row: I32 = 0
+  while row < area.h
+    y = area.y + row
+    idx = off + row
+    if idx < 0 or idx.to_usize >= items.len
+      buf.fill_rect(area.x, y, area.w, 1, cell.cell_blank())
+      row += 1
+      next
+    end
+
+    item = items[idx.to_usize]
+    is_sel = idx == selected_idx
+
+    row_bg_st = cell.style_default()
+    label_st = cell.style_default()
+    bar_st = cell.style_default().with_fg(item.color)
+    detail_st = cell.style_default().with_dim(true)
+    prefix_st = cell.style_default().with_fg(item.color).with_bold(true)
+
+    if is_sel
+      row_bg_st = cell.style_default().with_bg(sel_bg)
+      label_st = cell.style_default().with_fg(sel_fg).with_bg(sel_bg).with_bold(true)
+      bar_st = cell.style_default().with_fg(item.color).with_bg(sel_bg)
+      detail_st = cell.style_default().with_fg(sel_detail_fg).with_bg(sel_bg).with_bold(true)
+      prefix_st = cell.style_default().with_fg(item.color).with_bg(sel_bg).with_bold(true)
+    end
+
+    buf.fill_rect(area.x, y, area.w, 1, cell.cell_blank(row_bg_st))
+
+    if prefix_w == 2 and is_sel
+      buf.put_char(area.x, y, 0x25B8, prefix_st)
+    end
+
+    if lw > 0 and item.label.len > 0
+      ldw = cell.str_display_width(item.label).to_i32
+      if ldw <= lw
+        _ = buf.put_str_clipped(label_x + (lw - ldw), y, ldw, item.label, label_st)
+      else
+        _ = buf.put_str_clipped(label_x, y, lw, item.label, label_st)
+      end
+    end
+
+    if bar_w > 0
+      ratio: F64 = 0.0
+      if is_finite_f64(item.value) and item.value > 0.0
+        ratio = item.value / scale_max
+        if !is_finite_f64(ratio) or ratio > 1.0
+          ratio = 1.0
+        elsif ratio < 0.0
+          ratio = 0.0
+        end
+      end
+      max_eighths = bar_w * 8
+      eighths = (ratio * max_eighths.to_f64 + 0.5).to_i32
+      if ratio > 0.0 and eighths == 0 and max_eighths > 0
+        eighths = 1
+      end
+      if eighths < 0
+        eighths = 0
+      elsif eighths > max_eighths
+        eighths = max_eighths
+      end
+      full_cols = eighths / 8
+      partial = eighths % 8
+      bx: I32 = 0
+      while bx < full_cols
+        buf.put_char(bar_x + bx, y, 0x2588, bar_st)
+        bx += 1
+      end
+      if partial > 0 and full_cols < bar_w
+        cp = 0x2590 - partial.to_u32
+        buf.put_char(bar_x + full_cols, y, cp, bar_st)
+      end
+    end
+
+    if detail_w > 0 and item.detail.len > 0
+      ddw = cell.str_display_width(item.detail).to_i32
+      if ddw <= detail_w
+        _ = buf.put_str_clipped(detail_x + (detail_w - ddw), y, ddw, item.detail, detail_st)
+      else
+        _ = buf.put_str_clipped(detail_x, y, detail_w, item.detail, detail_st)
+      end
+    end
+
+    row += 1
   end
 end

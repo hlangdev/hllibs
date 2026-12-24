@@ -1,0 +1,1099 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Compact API signature index generator for hllibs.
+# Scans package src/ trees and emits a grep-friendly symbol index (hllibs.sig).
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/io" as io
+import "std/map" as map
+import "std/path" as path
+import "std/str" as str
+
+struct ModFile
+  pkg: String
+  mod_name: String
+  file_path: String
+end
+
+struct LineScan
+  code: String
+  toks: Array[String]
+  in_str: Bool
+end
+
+struct PeelRes
+  rest: String
+  is_priv: Bool
+  is_nogc: Bool
+  export_attr: String
+end
+
+struct DefSig
+  name: String
+  params: String
+  ret: String
+  valid: Bool
+end
+
+@[nogc]
+def is_ws(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\n' or c == '\r'
+end
+
+@[nogc]
+def is_ident_char(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+end
+
+@[nogc]
+def str_less(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def sort_strings(arr: Array[String]) -> Void
+  i: Usize = 1
+  while i < arr.len
+    cur = arr[i]
+    j = i
+    while j > 0 and str_less(cur, arr[j - 1])
+      arr[j] = arr[j - 1]
+      j -= 1
+    end
+    arr[j] = cur
+    i += 1
+  end
+end
+
+def sort_mod_files(arr: Array[ModFile]) -> Void
+  i: Usize = 1
+  while i < arr.len
+    cur = arr[i]
+    j = i
+    while j > 0 and (str_less(cur.pkg, arr[j - 1].pkg) or (cur.pkg == arr[j - 1].pkg and str_less(cur.mod_name, arr[j - 1].mod_name)))
+      arr[j] = arr[j - 1]
+      j -= 1
+    end
+    arr[j] = cur
+    i += 1
+  end
+end
+
+def split_lines(src: String) -> Array[String]
+  lines = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < src.len
+    if src[i] == '\n'
+      stop = i
+      if stop > start and src[stop - 1] == '\r'
+        stop -= 1
+      end
+      lines.push(src.slice(start, stop).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  if start < src.len
+    stop = src.len
+    if stop > start and src[stop - 1] == '\r'
+      stop -= 1
+    end
+    lines.push(src.slice(start, stop).to_string)
+  end
+  lines
+end
+
+def scan_line(raw: String, start_in_str: Bool) -> LineScan
+  toks = Array[String].new()
+  i: Usize = 0
+  in_str = start_in_str
+  in_char = false
+  code_end = raw.len
+
+  while i < raw.len
+    c = raw[i]
+    if in_str
+      if c == '\\' and i + 1 < raw.len
+        i += 2
+        next
+      end
+      if c == '#' and i + 1 < raw.len and raw[i + 1] == 123
+        i += 2
+        interp_d: I64 = 1
+        interp_str = false
+        interp_char = false
+        while i < raw.len and interp_d > 0
+          ic = raw[i]
+          if interp_str
+            if ic == '\\' and i + 1 < raw.len
+              i += 2
+              next
+            end
+            if ic == '"'
+              interp_str = false
+            end
+          elsif interp_char
+            if ic == '\\' and i + 1 < raw.len
+              i += 2
+              next
+            end
+            if ic == '\''
+              interp_char = false
+            end
+          else
+            if ic == '"'
+              interp_str = true
+            elsif ic == '\''
+              interp_char = true
+            elsif ic == 123
+              interp_d += 1
+            elsif ic == 125
+              interp_d -= 1
+            end
+          end
+          i += 1
+        end
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      if c == '\\' and i + 1 < raw.len
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if c == '#'
+      code_end = i
+      break
+    end
+    if c == '"'
+      in_str = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_char = true
+      i += 1
+      next
+    end
+    if is_ident_char(c)
+      st = i
+      while i < raw.len and is_ident_char(raw[i])
+        i += 1
+      end
+      toks.push(raw.slice(st, i).to_string)
+      next
+    end
+    if c == '(' or c == ')' or c == '[' or c == ']' or c == '{' or c == '}' or c == '.' or c == ':' or c == '@'
+      toks.push(raw.slice(i, i + 1).to_string)
+    end
+    i += 1
+  end
+
+  code = str.trim(raw.slice(0, code_end).to_string)
+  LineScan.new(code, toks, in_str)
+end
+
+def count_paren_delta(code: String) -> I64
+  d: I64 = 0
+  in_str = false
+  in_char = false
+  i: Usize = 0
+  while i < code.len
+    c = code[i]
+    if in_str
+      if c == '\\' and i + 1 < code.len
+        i += 2
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      if c == '\\' and i + 1 < code.len
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if c == '"'
+      in_str = true
+    elsif c == '\''
+      in_char = true
+    elsif c == '('
+      d += 1
+    elsif c == ')'
+      d -= 1
+    end
+    i += 1
+  end
+  d
+end
+
+def normalize_sig_ws(s: String) -> String
+  out = Array[U8].new()
+  in_str = false
+  in_char = false
+  pending_sp = false
+  prev_is_open = false
+  i: Usize = 0
+
+  while i < s.len
+    c = s[i]
+    if in_str
+      out.push(c)
+      prev_is_open = false
+      if c == '\\' and i + 1 < s.len
+        out.push(s[i + 1])
+        i += 2
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      out.push(c)
+      prev_is_open = false
+      if c == '\\' and i + 1 < s.len
+        out.push(s[i + 1])
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if is_ws(c)
+      pending_sp = true
+      i += 1
+      next
+    end
+    if c == '"'
+      if pending_sp and out.len > 0 and !prev_is_open
+        out.push(' ')
+      end
+      pending_sp = false
+      prev_is_open = false
+      in_str = true
+      out.push(c)
+      i += 1
+      next
+    end
+    if c == '\''
+      if pending_sp and out.len > 0 and !prev_is_open
+        out.push(' ')
+      end
+      pending_sp = false
+      prev_is_open = false
+      in_char = true
+      out.push(c)
+      i += 1
+      next
+    end
+    if c == ')'
+      if out.len > 0 and out[out.len - 1] == ','
+        _ = out.pop()
+      end
+      pending_sp = false
+      prev_is_open = false
+      out.push(c)
+      i += 1
+      next
+    end
+    if c == ']' or c == ','
+      pending_sp = false
+      prev_is_open = false
+      out.push(c)
+      i += 1
+      next
+    end
+    if pending_sp and out.len > 0 and !prev_is_open
+      out.push(' ')
+    end
+    pending_sp = false
+    out.push(c)
+    prev_is_open = (c == '(' or c == '[')
+    i += 1
+  end
+
+  str.trim(out.as_slice.to_string)
+end
+
+def is_block_opener(t: String) -> Bool
+  t == "struct" or t == "union" or t == "class" or t == "enum" or t == "interface" or t == "def" or t == "if" or t == "unless" or t == "while" or t == "for" or t == "match" or t == "do"
+end
+
+def token_depth_delta(toks: Array[String]) -> I64
+  if toks.len == 0
+    return 0
+  end
+  first = toks[0]
+  if first == "priv" and toks.len > 1
+    first = toks[1]
+  end
+  if first == "extern"
+    k: Usize = 0
+    while k < toks.len
+      if toks[k] == "def"
+        return 0
+      end
+      k += 1
+    end
+  end
+
+  delta: I64 = 0
+  i: Usize = 0
+  while i < toks.len
+    t = toks[i]
+    prev = ""
+    if i > 0
+      prev = toks[i - 1]
+    end
+    nxt = ""
+    if i + 1 < toks.len
+      nxt = toks[i + 1]
+    end
+    if prev != "." and nxt != ":"
+      if is_block_opener(t)
+        delta += 1
+      elsif t == "end"
+        delta -= 1
+      end
+    end
+    i += 1
+  end
+  delta
+end
+
+def starts_with_kw(s: String, kw: String) -> Bool
+  if !str.starts_with(s, kw)
+    return false
+  end
+  if s.len == kw.len
+    return true
+  end
+  !is_ident_char(s[kw.len])
+end
+
+def peel_prefixes(code: String, init_priv: Bool, init_nogc: Bool, init_export: String) -> PeelRes
+  is_priv = init_priv
+  is_nogc = init_nogc
+  export_attr = init_export
+  pos: Usize = 0
+
+  while pos < code.len
+    while pos < code.len and is_ws(code[pos])
+      pos += 1
+    end
+    if pos >= code.len
+      break
+    end
+    rem = code.slice(pos, code.len).to_string
+    if starts_with_kw(rem, "priv")
+      is_priv = true
+      pos += 4
+      next
+    end
+    if pos + 1 < code.len and code[pos] == '@' and code[pos + 1] == '['
+      j = pos + 2
+      bd: I64 = 1
+      in_str = false
+      while j < code.len and bd > 0
+        c = code[j]
+        if in_str
+          if c == '\\' and j + 1 < code.len
+            j += 2
+            next
+          end
+          if c == '"'
+            in_str = false
+          end
+        else
+          if c == '"'
+            in_str = true
+          elsif c == '['
+            bd += 1
+          elsif c == ']'
+            bd -= 1
+          end
+        end
+        j += 1
+      end
+      attr = code.slice(pos, j).to_string
+      if attr == "@[nogc]"
+        is_nogc = true
+      elsif str.starts_with(attr, "@[export")
+        export_attr = attr
+      end
+      pos = j
+      next
+    end
+    break
+  end
+
+  rest = ""
+  if pos < code.len
+    rest = str.trim(code.slice(pos, code.len).to_string)
+  end
+  PeelRes.new(rest, is_priv, is_nogc, export_attr)
+end
+
+def find_top_char(s: String, target: U8) -> I64
+  bd: I64 = 0
+  pd: I64 = 0
+  in_str = false
+  in_char = false
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if in_str
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if c == '"'
+      in_str = true
+    elsif c == '\''
+      in_char = true
+    elsif c == target and bd == 0 and pd == 0
+      return i.to_i64
+    elsif c == '['
+      bd += 1
+    elsif c == ']'
+      if bd > 0
+        bd -= 1
+      end
+    elsif c == '('
+      pd += 1
+    elsif c == ')'
+      if pd > 0
+        pd -= 1
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+def extract_base_type_name(type_hdr: String) -> String
+  i: Usize = 0
+  while i < type_hdr.len and is_ident_char(type_hdr[i])
+    i += 1
+  end
+  type_hdr.slice(0, i).to_string
+end
+
+def parse_def_sig(raw_sig: String) -> DefSig
+  sig = str.trim(raw_sig)
+  open_pos = find_top_char(sig, '(')
+  if open_pos <= 0
+    return DefSig.new("", "", "", false)
+  end
+  name = normalize_sig_ws(sig.slice(0, open_pos.to_usize).to_string)
+  if name.len == 0
+    return DefSig.new("", "", "", false)
+  end
+
+  # Find matching ')' for the parameter list.
+  pd: I64 = 0
+  in_str = false
+  in_char = false
+  close_pos: I64 = -1
+  i = open_pos.to_usize
+  while i < sig.len
+    c = sig[i]
+    if in_str
+      if c == '\\' and i + 1 < sig.len
+        i += 2
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      if c == '\\' and i + 1 < sig.len
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if c == '"'
+      in_str = true
+    elsif c == '\''
+      in_char = true
+    elsif c == '('
+      pd += 1
+    elsif c == ')'
+      pd -= 1
+      if pd == 0
+        close_pos = i.to_i64
+        break
+      end
+    end
+    i += 1
+  end
+
+  if close_pos < 0
+    return DefSig.new("", "", "", false)
+  end
+
+  params = normalize_sig_ws(sig.slice(open_pos.to_usize + 1, close_pos.to_usize).to_string)
+  tail = ""
+  if close_pos.to_usize + 1 < sig.len
+    tail = str.trim(sig.slice(close_pos.to_usize + 1, sig.len).to_string)
+  end
+
+  ret = "Void"
+  if str.starts_with(tail, "->")
+    after_arrow = str.trim(tail.slice(2, tail.len).to_string)
+    # Strip trailing extern symbol binding (= "c_name") if present.
+    eq_pos = find_top_char(after_arrow, '=')
+    if eq_pos >= 0
+      after_arrow = str.trim(after_arrow.slice(0, eq_pos.to_usize).to_string)
+    end
+    if after_arrow.len > 0
+      ret = normalize_sig_ws(after_arrow)
+    end
+  end
+
+  DefSig.new(name, params, ret, true)
+end
+
+def find_extern_def_tail(s: String) -> String?
+  in_str = false
+  in_char = false
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if in_str
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if c == '"'
+        in_str = false
+      end
+      i += 1
+      next
+    end
+    if in_char
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if c == '\''
+        in_char = false
+      end
+      i += 1
+      next
+    end
+    if c == '"'
+      in_str = true
+      i += 1
+      next
+    end
+    if c == '\''
+      in_char = true
+      i += 1
+      next
+    end
+    if is_ident_char(c)
+      st = i
+      while i < s.len and is_ident_char(s[i])
+        i += 1
+      end
+      word = s.slice(st, i).to_string
+      if word == "def"
+        if i < s.len
+          return str.trim(s.slice(i, s.len).to_string)
+        end
+        return ""
+      end
+      next
+    end
+    i += 1
+  end
+  nil
+end
+
+def emit_unique(out: io.ByteBuf, seen: map.StrIntMap, line: String) -> Usize
+  if seen.has(line)
+    return 0
+  end
+  seen.set(line, 1)
+  out.write_str(line)
+  out.write_byte('\n')
+  1
+end
+
+def index_file(mf: ModFile, out: io.ByteBuf) -> Usize
+  src_opt = fs.read_file(mf.file_path)
+  if src_opt == nil
+    return 0
+  end
+  lines = split_lines(src_opt)
+  seen = map.StrIntMap.new()
+  count: Usize = 0
+
+  depth: I64 = 0
+  in_str = false
+  in_container = false
+  container_name = ""
+  container_priv = false
+  container_is_interface = false
+
+  pending_priv = false
+  pending_nogc = false
+  pending_export = ""
+
+  idx: Usize = 0
+  while idx < lines.len
+    ls = scan_line(lines[idx], in_str)
+    in_str = ls.in_str
+    code = ls.code
+
+    if code.len == 0
+      idx += 1
+      next
+    end
+
+    # Inside function/method/enum bodies: only track block nesting depth.
+    if depth >= 2 or (depth >= 1 and !in_container)
+      depth += token_depth_delta(ls.toks)
+      if depth <= 0
+        depth = 0
+        in_container = false
+        container_name = ""
+        container_priv = false
+        container_is_interface = false
+        pending_priv = false
+        pending_nogc = false
+        pending_export = ""
+      end
+      idx += 1
+      next
+    end
+
+    # At depth 0 (top-level) or depth 1 inside a struct/class/interface.
+    peeled = peel_prefixes(code, pending_priv, pending_nogc, pending_export)
+    if peeled.rest.len == 0
+      pending_priv = peeled.is_priv
+      pending_nogc = peeled.is_nogc
+      pending_export = peeled.export_attr
+      idx += 1
+      next
+    end
+
+    is_priv = peeled.is_priv
+    is_nogc = peeled.is_nogc
+    export_attr = peeled.export_attr
+    rest = peeled.rest
+
+    # Reset pending attributes now that they have attached to this declaration/statement.
+    pending_priv = false
+    pending_nogc = false
+    pending_export = ""
+
+    if depth == 1 and in_container
+      if starts_with_kw(rest, "end")
+        depth = 0
+        in_container = false
+        container_name = ""
+        container_priv = false
+        container_is_interface = false
+        idx += 1
+        next
+      end
+
+      is_mut = false
+      def_tail = ""
+      is_method = false
+      if starts_with_kw(rest, "mut")
+        after_mut = str.trim(rest.slice(3, rest.len).to_string)
+        if starts_with_kw(after_mut, "def")
+          is_mut = true
+          is_method = true
+          def_tail = str.trim(after_mut.slice(3, after_mut.len).to_string)
+        end
+      elsif starts_with_kw(rest, "def")
+        is_method = true
+        def_tail = str.trim(rest.slice(3, rest.len).to_string)
+      end
+
+      if is_method
+        sig_buf = def_tail
+        pd = count_paren_delta(sig_buf)
+        while pd > 0 and idx + 1 < lines.len
+          idx += 1
+          cont = scan_line(lines[idx], in_str)
+          in_str = cont.in_str
+          if cont.code.len > 0
+            sig_buf = sig_buf + " " + cont.code
+            pd += count_paren_delta(cont.code)
+          end
+        end
+
+        if !container_priv and !is_priv
+          ds = parse_def_sig(sig_buf)
+          if ds.valid
+            line = "method #{mf.pkg}.#{mf.mod_name}.#{container_name}.#{ds.name}(#{ds.params}) -> #{ds.ret}"
+            if is_mut
+              line = line + " mut"
+            end
+            if is_nogc
+              line = line + " @[nogc]"
+            end
+            if export_attr.len > 0
+              line = line + " " + export_attr
+            end
+            count += emit_unique(out, seen, line)
+          end
+        end
+
+        if !container_is_interface
+          depth += 1
+        end
+        idx += 1
+        next
+      end
+
+      # Non-method member inside struct/class/interface (e.g., field).
+      depth += token_depth_delta(ls.toks)
+      if depth <= 0
+        depth = 0
+        in_container = false
+        container_name = ""
+        container_priv = false
+        container_is_interface = false
+      end
+      idx += 1
+      next
+    end
+
+    # Top-level (depth == 0) declarations.
+    if starts_with_kw(rest, "struct") or starts_with_kw(rest, "class") or starts_with_kw(rest, "enum") or starts_with_kw(rest, "interface") or starts_with_kw(rest, "union")
+      kw_end: Usize = 0
+      while kw_end < rest.len and is_ident_char(rest[kw_end])
+        kw_end += 1
+      end
+      kw = rest.slice(0, kw_end).to_string
+      hdr = normalize_sig_ws(rest.slice(kw_end, rest.len).to_string)
+      if !is_priv and hdr.len > 0
+        count += emit_unique(out, seen, "#{kw} #{mf.pkg}.#{mf.mod_name}.#{hdr}")
+      end
+      if kw == "struct" or kw == "class" or kw == "interface"
+        in_container = true
+        container_name = extract_base_type_name(hdr)
+        container_priv = is_priv
+        container_is_interface = (kw == "interface")
+      end
+      depth = 1
+      idx += 1
+      next
+    end
+
+    if starts_with_kw(rest, "type")
+      after_type = str.trim(rest.slice(4, rest.len).to_string)
+      eq_pos = find_top_char(after_type, '=')
+      if eq_pos > 0 and !is_priv
+        lhs = normalize_sig_ws(after_type.slice(0, eq_pos.to_usize).to_string)
+        rhs = normalize_sig_ws(after_type.slice(eq_pos.to_usize + 1, after_type.len).to_string)
+        if lhs.len > 0 and rhs.len > 0
+          count += emit_unique(out, seen, "type #{mf.pkg}.#{mf.mod_name}.#{lhs} = #{rhs}")
+        end
+      end
+      idx += 1
+      next
+    end
+
+    if starts_with_kw(rest, "const")
+      after_const = str.trim(rest.slice(5, rest.len).to_string)
+      eq_pos = find_top_char(after_const, '=')
+      lhs = after_const
+      if eq_pos >= 0
+        lhs = after_const.slice(0, eq_pos.to_usize).to_string
+      end
+      lhs = normalize_sig_ws(lhs)
+      if !is_priv and lhs.len > 0
+        count += emit_unique(out, seen, "const #{mf.pkg}.#{mf.mod_name}.#{lhs}")
+      end
+      idx += 1
+      next
+    end
+
+    if starts_with_kw(rest, "extern")
+      sig_buf = rest
+      pd = count_paren_delta(sig_buf)
+      while pd > 0 and idx + 1 < lines.len
+        idx += 1
+        cont = scan_line(lines[idx], in_str)
+        in_str = cont.in_str
+        if cont.code.len > 0
+          sig_buf = sig_buf + " " + cont.code
+          pd += count_paren_delta(cont.code)
+        end
+      end
+      if !is_priv and export_attr.len > 0
+        ext_tail = find_extern_def_tail(sig_buf)
+        if ext_tail != nil
+          ds = parse_def_sig(ext_tail)
+          if ds.valid
+            line = "fn #{mf.pkg}.#{mf.mod_name}.#{ds.name}(#{ds.params}) -> #{ds.ret}"
+            if is_nogc
+              line = line + " @[nogc]"
+            end
+            line = line + " " + export_attr
+            count += emit_unique(out, seen, line)
+          end
+        end
+      end
+      idx += 1
+      next
+    end
+
+    is_mut_fn = false
+    fn_tail = ""
+    is_fn = false
+    if starts_with_kw(rest, "mut")
+      after_mut = str.trim(rest.slice(3, rest.len).to_string)
+      if starts_with_kw(after_mut, "def")
+        is_mut_fn = true
+        is_fn = true
+        fn_tail = str.trim(after_mut.slice(3, after_mut.len).to_string)
+      end
+    elsif starts_with_kw(rest, "def")
+      is_fn = true
+      fn_tail = str.trim(rest.slice(3, rest.len).to_string)
+    end
+
+    if is_fn
+      sig_buf = fn_tail
+      pd = count_paren_delta(sig_buf)
+      while pd > 0 and idx + 1 < lines.len
+        idx += 1
+        cont = scan_line(lines[idx], in_str)
+        in_str = cont.in_str
+        if cont.code.len > 0
+          sig_buf = sig_buf + " " + cont.code
+          pd += count_paren_delta(cont.code)
+        end
+      end
+
+      if !is_priv
+        ds = parse_def_sig(sig_buf)
+        if ds.valid
+          line = "fn #{mf.pkg}.#{mf.mod_name}.#{ds.name}(#{ds.params}) -> #{ds.ret}"
+          if is_mut_fn
+            line = line + " mut"
+          end
+          if is_nogc
+            line = line + " @[nogc]"
+          end
+          if export_attr.len > 0
+            line = line + " " + export_attr
+          end
+          count += emit_unique(out, seen, line)
+        end
+      end
+
+      depth = 1
+      idx += 1
+      next
+    end
+
+    # Other top-level statements (imports, globals, static_assert, etc.).
+    depth += token_depth_delta(ls.toks)
+    if depth < 0
+      depth = 0
+    end
+    idx += 1
+  end
+
+  count
+end
+
+def is_skipped_dir(name: String) -> Bool
+  if name.len == 0 or name[0] == '.'
+    return true
+  end
+  name == "build" or name == "tests" or name == "examples" or name == "tools" or name == "wiki" or name == "docs" or name == "target"
+end
+
+def collect_src_modules(pkg: String, dir: String, mod_prefix: String, out: Array[ModFile]) -> Void
+  match fs.list_dir(dir)
+  when .err(_)
+    return
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      ent = entries[i]
+      full = path.join(dir, ent.name)
+      match ent.kind
+      when .dir
+        if !is_skipped_dir(ent.name)
+          next_prefix = ent.name
+          if mod_prefix.len > 0
+            next_prefix = mod_prefix + "." + ent.name
+          end
+          collect_src_modules(pkg, full, next_prefix, out)
+        end
+      when .file
+        if str.ends_with(ent.name, ".hln") and ent.name.len > 4
+          stem = ent.name.slice(0, ent.name.len - 4).to_string
+          mod_name = stem
+          if mod_prefix.len > 0
+            mod_name = mod_prefix + "." + stem
+          end
+          out.push(ModFile.new(pkg, mod_name, full))
+        end
+      else
+      end
+      i += 1
+    end
+  end
+end
+
+def eputs(msg: String) -> Void
+  _ = fs.stderr_file().write_str(msg + "\n")
+end
+
+def main() -> I32
+  argv = env.args()
+  root_dir = "."
+  out_path = "hllibs.sig"
+
+  ai: Usize = 1
+  while ai < argv.len
+    arg = argv[ai]
+    if arg == "--root" and ai + 1 < argv.len
+      ai += 1
+      root_dir = argv[ai]
+    elsif arg == "--out" and ai + 1 < argv.len
+      ai += 1
+      out_path = argv[ai]
+    elsif arg == "-h" or arg == "--help"
+      puts("Usage: gen_sig [--root <dir>] [--out <file>]")
+      return 0
+    else
+      eputs("gen_sig: unknown argument '#{arg}'")
+      return 2
+    end
+    ai += 1
+  end
+
+  pkg_names = Array[String].new()
+  match fs.list_dir(root_dir)
+  when .err(msg)
+    eputs("gen_sig: failed to list '#{root_dir}': #{msg}")
+    return 1
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      ent = entries[i]
+      match ent.kind
+      when .dir
+        if !is_skipped_dir(ent.name)
+          src_dir = path.join(path.join(root_dir, ent.name), "src")
+          if fs.is_dir(src_dir)
+            pkg_names.push(ent.name)
+          end
+        end
+      else
+      end
+      i += 1
+    end
+  end
+
+  sort_strings(pkg_names)
+
+  mods = Array[ModFile].new()
+  pi: Usize = 0
+  while pi < pkg_names.len
+    pkg = pkg_names[pi]
+    src_dir = path.join(path.join(root_dir, pkg), "src")
+    collect_src_modules(pkg, src_dir, "", mods)
+    pi += 1
+  end
+
+  sort_mod_files(mods)
+
+  buf = io.ByteBuf.new()
+  buf.write_str("# hllibs compact API signature index (generated by tools/gen_sig.hln; regenerate with: make sig)\n")
+  buf.write_str("# Search: rg \"hl_zip\\.\" hllibs.sig | rg \"^fn .*@\\[nogc\\]\" hllibs.sig | grep \"Canvas\" hllibs.sig\n")
+  buf.write_str("# Format: <kind> <pkg>.<mod>.<symbol> (kinds: struct class enum interface type const fn method)\n")
+
+  total_syms: Usize = 0
+  mi: Usize = 0
+  while mi < mods.len
+    total_syms += index_file(mods[mi], buf)
+    mi += 1
+  end
+
+  out_str = buf.to_string()
+  if !fs.write_file(out_path, out_str)
+    eputs("gen_sig: failed to write '#{out_path}'")
+    return 1
+  end
+
+  puts("#{out_path}: indexed #{pkg_names.len} packages (#{mods.len} modules), #{total_syms} symbols (#{out_str.len} bytes)")
+  0
+end

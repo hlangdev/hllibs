@@ -1,0 +1,565 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Language catalog: canonical colors, extensions, filenames, categories,
+# and comment styles for major languages plus H, HV, Blood, Fire, Alien, and Metal.
+
+import str
+import path
+
+class LangDef
+  id: I32
+  name: String
+  slug: String
+  color: String
+  text_color: String
+  category: String
+  comment_kind: I32
+  # comment_kind:
+  #   0 = none / data
+  #   1 = // and /* */
+  #   2 = #
+  #   3 = -- and {- -} / --[[ ]]
+  #   4 = ;
+  #   5 = <!-- -->
+  #   6 = %
+  #   7 = ! / C (Fortran)
+  #   8 = # and // (H/HV/hybrid)
+  #   9 = // and # (Nix/etc)
+  #   10 = ; and // (Alien / Alien-H)
+  is_new: Bool
+
+  def initialize(
+    id: I32,
+    name: String,
+    slug: String,
+    color: String,
+    text_color: String,
+    category: String,
+    comment_kind: I32,
+    is_new: Bool
+  )
+    @id = id
+    @name = name
+    @slug = slug
+    @color = color
+    @text_color = text_color
+    @category = category
+    @comment_kind = comment_kind
+    @is_new = is_new
+  end
+end
+
+def lang_count() -> I32
+  82
+end
+
+def build_languages() -> Array[LangDef]
+  langs = Array[LangDef].new()
+  # Highlighted modern/new languages requested (IDs 0..5)
+  langs.push(LangDef.new(0, "H", "h", "#9b1b4a", "#ffffff", "Systems", 2, true))
+  langs.push(LangDef.new(1, "HV", "hv", "#1f6feb", "#ffffff", "Systems", 2, true))
+  langs.push(LangDef.new(2, "Blood", "blood", "#dc1f3a", "#ffffff", "Systems", 1, true))
+  langs.push(LangDef.new(3, "Fire", "fire", "#ff6b1a", "#111111", "Systems", 3, true))
+  langs.push(LangDef.new(4, "Alien", "alien", "#14b8a6", "#0b1917", "Systems", 10, true))
+  langs.push(LangDef.new(5, "Metal", "metal", "#8f14e9", "#ffffff", "GPU / Shader", 1, true))
+
+  # Core systems languages (6..19)
+  langs.push(LangDef.new(6, "C", "c", "#555555", "#ffffff", "Systems", 1, false))
+  langs.push(LangDef.new(7, "C++", "cpp", "#f34b7d", "#111111", "Systems", 1, false))
+  langs.push(LangDef.new(8, "Rust", "rust", "#dea584", "#111111", "Systems", 1, false))
+  langs.push(LangDef.new(9, "Go", "go", "#00add8", "#0b1920", "Systems", 1, false))
+  langs.push(LangDef.new(10, "Zig", "zig", "#ec915c", "#111111", "Systems", 1, false))
+  langs.push(LangDef.new(11, "D", "d", "#ba595e", "#ffffff", "Systems", 1, false))
+  langs.push(LangDef.new(12, "V", "v", "#4f87c4", "#ffffff", "Systems", 1, false))
+  langs.push(LangDef.new(13, "Nim", "nim", "#ffc200", "#111111", "Systems", 2, false))
+  langs.push(LangDef.new(14, "Odin", "odin", "#60affe", "#0b1929", "Systems", 1, false))
+  langs.push(LangDef.new(15, "C3", "c3", "#2563eb", "#ffffff", "Systems", 1, false))
+  langs.push(LangDef.new(16, "Carbon", "carbon", "#374151", "#ffffff", "Systems", 1, false))
+  langs.push(LangDef.new(17, "Hare", "hare", "#9d7cd8", "#111111", "Systems", 1, false))
+  langs.push(LangDef.new(18, "Assembly", "assembly", "#6e4c13", "#ffffff", "Systems", 4, false))
+  langs.push(LangDef.new(19, "Fortran", "fortran", "#4d41b1", "#ffffff", "Systems", 7, false))
+
+  # Managed / Application (20..31)
+  langs.push(LangDef.new(20, "C#", "csharp", "#178600", "#ffffff", "Application", 1, false))
+  langs.push(LangDef.new(21, "Java", "java", "#b07219", "#ffffff", "Application", 1, false))
+  langs.push(LangDef.new(22, "Kotlin", "kotlin", "#a97bff", "#111111", "Application", 1, false))
+  langs.push(LangDef.new(23, "Swift", "swift", "#f05138", "#111111", "Application", 1, false))
+  langs.push(LangDef.new(24, "Objective-C", "objc", "#438eff", "#111111", "Application", 1, false))
+  langs.push(LangDef.new(25, "Objective-C++", "objcpp", "#6866fb", "#ffffff", "Application", 1, false))
+  langs.push(LangDef.new(26, "Scala", "scala", "#c22d40", "#ffffff", "Application", 1, false))
+  langs.push(LangDef.new(27, "Groovy", "groovy", "#4298b8", "#0b1920", "Application", 1, false))
+  langs.push(LangDef.new(28, "Dart", "dart", "#00b4ab", "#0b1918", "Application", 1, false))
+  langs.push(LangDef.new(29, "Crystal", "crystal", "#4b5563", "#ffffff", "Application", 2, false))
+  langs.push(LangDef.new(30, "Ada", "ada", "#02f88c", "#0b1f14", "Systems", 3, false))
+  langs.push(LangDef.new(31, "COBOL", "cobol", "#005ca5", "#ffffff", "Application", 7, false))
+
+  # Web / Frontend (32..40)
+  langs.push(LangDef.new(32, "JavaScript", "javascript", "#f1e05a", "#111111", "Web", 1, false))
+  langs.push(LangDef.new(33, "TypeScript", "typescript", "#3178c6", "#ffffff", "Web", 1, false))
+  langs.push(LangDef.new(34, "HTML", "html", "#e34c26", "#111111", "Web", 5, false))
+  langs.push(LangDef.new(35, "CSS", "css", "#663399", "#ffffff", "Web", 1, false))
+  langs.push(LangDef.new(36, "SCSS", "scss", "#c6538c", "#ffffff", "Web", 1, false))
+  langs.push(LangDef.new(37, "Vue", "vue", "#41b883", "#0b1e16", "Web", 5, false))
+  langs.push(LangDef.new(38, "Svelte", "svelte", "#ff3e00", "#111111", "Web", 5, false))
+  langs.push(LangDef.new(39, "Astro", "astro", "#ff5a03", "#111111", "Web", 5, false))
+  langs.push(LangDef.new(40, "Solidity", "solidity", "#aa6746", "#ffffff", "Web", 1, false))
+
+  # Scripting / Data / Scientific (41..51)
+  langs.push(LangDef.new(41, "Python", "python", "#3572a5", "#ffffff", "Scripting", 2, false))
+  langs.push(LangDef.new(42, "Ruby", "ruby", "#701516", "#ffffff", "Scripting", 2, false))
+  langs.push(LangDef.new(43, "PHP", "php", "#4f5d95", "#ffffff", "Scripting", 1, false))
+  langs.push(LangDef.new(44, "Perl", "perl", "#0298c3", "#0b1920", "Scripting", 2, false))
+  langs.push(LangDef.new(45, "Lua", "lua", "#2c3eaa", "#ffffff", "Scripting", 3, false))
+  langs.push(LangDef.new(46, "R", "r", "#198ce7", "#ffffff", "Data", 2, false))
+  langs.push(LangDef.new(47, "Julia", "julia", "#a270ba", "#111111", "Data", 2, false))
+  langs.push(LangDef.new(48, "MATLAB", "matlab", "#e16737", "#111111", "Data", 6, false))
+  langs.push(LangDef.new(49, "Shell", "shell", "#89e051", "#111f08", "Scripting", 2, false))
+  langs.push(LangDef.new(50, "PowerShell", "powershell", "#012456", "#ffffff", "Scripting", 2, false))
+  langs.push(LangDef.new(51, "Batch", "batch", "#c1f12e", "#111111", "Scripting", 0, false))
+
+  # Functional / Proof / Lisp (52..62)
+  langs.push(LangDef.new(52, "OCaml", "ocaml", "#ef7a08", "#111111", "Functional", 3, false))
+  langs.push(LangDef.new(53, "Haskell", "haskell", "#5e5086", "#ffffff", "Functional", 3, false))
+  langs.push(LangDef.new(54, "Elixir", "elixir", "#6e4a7e", "#ffffff", "Functional", 2, false))
+  langs.push(LangDef.new(55, "Erlang", "erlang", "#b83998", "#ffffff", "Functional", 6, false))
+  langs.push(LangDef.new(56, "Clojure", "clojure", "#db5855", "#111111", "Functional", 4, false))
+  langs.push(LangDef.new(57, "F#", "fsharp", "#b845fc", "#111111", "Functional", 1, false))
+  langs.push(LangDef.new(58, "Gleam", "gleam", "#ffaff3", "#1a0a18", "Functional", 1, false))
+  langs.push(LangDef.new(59, "Lean", "lean", "#4361ee", "#ffffff", "Proof", 3, false))
+  langs.push(LangDef.new(60, "Scheme", "scheme", "#1e4aec", "#ffffff", "Functional", 4, false))
+  langs.push(LangDef.new(61, "Common Lisp", "lisp", "#3fb68b", "#0b1e17", "Functional", 4, false))
+  langs.push(LangDef.new(62, "Prolog", "prolog", "#74283c", "#ffffff", "Logic", 6, false))
+
+  # GPU / Shader / HDL (63..69)
+  langs.push(LangDef.new(63, "GLSL", "glsl", "#5686a5", "#ffffff", "GPU / Shader", 1, false))
+  langs.push(LangDef.new(64, "HLSL", "hlsl", "#aace60", "#111b08", "GPU / Shader", 1, false))
+  langs.push(LangDef.new(65, "WGSL", "wgsl", "#1a5e9a", "#ffffff", "GPU / Shader", 1, false))
+  langs.push(LangDef.new(66, "CUDA", "cuda", "#3a7d44", "#ffffff", "GPU / Shader", 1, false))
+  langs.push(LangDef.new(67, "Verilog", "verilog", "#b2b7f8", "#111122", "HDL", 1, false))
+  langs.push(LangDef.new(68, "SystemVerilog", "systemverilog", "#dae1c2", "#1a1f10", "HDL", 1, false))
+  langs.push(LangDef.new(69, "VHDL", "vhdl", "#adb2cb", "#11131a", "HDL", 3, false))
+
+  # Query / Schema / Build / Config / Docs (70..81)
+  langs.push(LangDef.new(70, "SQL", "sql", "#e38c00", "#111111", "Data", 3, false))
+  langs.push(LangDef.new(71, "Protobuf", "protobuf", "#7497bb", "#111922", "Schema", 1, false))
+  langs.push(LangDef.new(72, "GraphQL", "graphql", "#e10098", "#ffffff", "Schema", 2, false))
+  langs.push(LangDef.new(73, "Nix", "nix", "#7e7eff", "#111122", "Build / Config", 2, false))
+  langs.push(LangDef.new(74, "HCL", "hcl", "#844fba", "#ffffff", "Build / Config", 2, false))
+  langs.push(LangDef.new(75, "CMake", "cmake", "#da3434", "#ffffff", "Build / Config", 2, false))
+  langs.push(LangDef.new(76, "Makefile", "makefile", "#427819", "#ffffff", "Build / Config", 2, false))
+  langs.push(LangDef.new(77, "Meson", "meson", "#007800", "#ffffff", "Build / Config", 2, false))
+  langs.push(LangDef.new(78, "Dockerfile", "dockerfile", "#384d54", "#ffffff", "Build / Config", 2, false))
+  langs.push(LangDef.new(79, "YAML", "yaml", "#cb171e", "#ffffff", "Config", 2, false))
+  langs.push(LangDef.new(80, "TOML", "toml", "#9c4221", "#ffffff", "Config", 2, false))
+  langs.push(LangDef.new(81, "JSON", "json", "#64748b", "#ffffff", "Config", 0, false))
+
+  langs
+end
+
+def detect_lang_id(file_path: String) -> I32
+  base = str.to_lower(path.basename(file_path))
+  if base == "makefile" or base == "gnumakefile" or base == "bsdmakefile" or str.ends_with(base, ".mk")
+    return 76
+  end
+  if base == "cmakelists.txt" or str.ends_with(base, ".cmake")
+    return 75
+  end
+  if base == "meson.build" or base == "meson_options.txt"
+    return 77
+  end
+  if base == "dockerfile" or str.starts_with(base, "dockerfile.") or base == "containerfile"
+    return 78
+  end
+  if base == "package.blood" or base == "workspace.blood"
+    return 2
+  end
+  if base == "justfile" or base == "flake.lock"
+    if base == "flake.lock"
+      return 81
+    end
+    return 76
+  end
+  if base == "cargo.toml" or base == "pyproject.toml" or base == "hlpkg.toml"
+    return 80
+  end
+  if base == "build.bazel" or base == "workspace.bazel" or base == "workspace" or base == "build"
+    if base == "build.bazel" or base == "workspace.bazel"
+      return 41
+    end
+    return -1
+  end
+
+  ext = str.to_lower(path.extension(base))
+  if ext == ""
+    return -1
+  end
+
+  # New / requested languages
+  if ext == ".hln"
+    return 0
+  end
+  if ext == ".hlv"
+    return 1
+  end
+  if ext == ".blood"
+    return 2
+  end
+  if ext == ".fire"
+    return 3
+  end
+  if ext == ".aln" or ext == ".al"
+    return 4
+  end
+  if ext == ".metal"
+    return 5
+  end
+
+  # Systems
+  if ext == ".c" or ext == ".h"
+    return 6
+  end
+  if ext == ".cc" or ext == ".cpp" or ext == ".cxx" or ext == ".hh" or ext == ".hpp" or ext == ".hxx" or ext == ".ipp" or ext == ".tpp"
+    return 7
+  end
+  if ext == ".rs"
+    return 8
+  end
+  if ext == ".go"
+    return 9
+  end
+  if ext == ".zig" or ext == ".zon"
+    return 10
+  end
+  if ext == ".d" or ext == ".di"
+    return 11
+  end
+  if ext == ".v" or ext == ".vv" or ext == ".vsh"
+    return 12
+  end
+  if ext == ".nim" or ext == ".nims" or ext == ".nimble"
+    return 13
+  end
+  if ext == ".odin"
+    return 14
+  end
+  if ext == ".c3" or ext == ".c3i" or ext == ".c3t"
+    return 15
+  end
+  if ext == ".carbon"
+    return 16
+  end
+  if ext == ".ha"
+    return 17
+  end
+  if ext == ".s" or ext == ".asm" or ext == ".nasm" or ext == ".inc"
+    return 18
+  end
+  if ext == ".f" or ext == ".f90" or ext == ".f95" or ext == ".f03" or ext == ".f08" or ext == ".for"
+    return 19
+  end
+
+  # Managed / App
+  if ext == ".cs" or ext == ".csx"
+    return 20
+  end
+  if ext == ".java"
+    return 21
+  end
+  if ext == ".kt" or ext == ".kts"
+    return 22
+  end
+  if ext == ".swift"
+    return 23
+  end
+  if ext == ".m"
+    return 24
+  end
+  if ext == ".mm"
+    return 25
+  end
+  if ext == ".scala" or ext == ".sc" or ext == ".sbt"
+    return 26
+  end
+  if ext == ".groovy" or ext == ".gradle" or ext == ".gvy"
+    return 27
+  end
+  if ext == ".dart"
+    return 28
+  end
+  if ext == ".cr"
+    return 29
+  end
+  if ext == ".adb" or ext == ".ads"
+    return 30
+  end
+  if ext == ".cob" or ext == ".cbl" or ext == ".cpy"
+    return 31
+  end
+
+  # Web
+  if ext == ".js" or ext == ".mjs" or ext == ".cjs" or ext == ".jsx"
+    return 32
+  end
+  if ext == ".ts" or ext == ".mts" or ext == ".cts" or ext == ".tsx"
+    return 33
+  end
+  if ext == ".html" or ext == ".htm" or ext == ".xhtml"
+    return 34
+  end
+  if ext == ".css"
+    return 35
+  end
+  if ext == ".scss" or ext == ".sass"
+    return 36
+  end
+  if ext == ".vue"
+    return 37
+  end
+  if ext == ".svelte"
+    return 38
+  end
+  if ext == ".astro"
+    return 39
+  end
+  if ext == ".sol"
+    return 40
+  end
+
+  # Scripting / Data
+  if ext == ".py" or ext == ".pyi" or ext == ".pyw"
+    return 41
+  end
+  if ext == ".rb" or ext == ".rake" or ext == ".gemspec"
+    return 42
+  end
+  if ext == ".php" or ext == ".phtml"
+    return 43
+  end
+  if ext == ".pl" or ext == ".pm" or ext == ".t"
+    return 44
+  end
+  if ext == ".lua" or ext == ".luau"
+    return 45
+  end
+  if ext == ".r" or ext == ".rmd"
+    return 46
+  end
+  if ext == ".jl"
+    return 47
+  end
+  if ext == ".mat"
+    return 48
+  end
+  if ext == ".sh" or ext == ".bash" or ext == ".zsh" or ext == ".fish" or ext == ".ksh"
+    return 49
+  end
+  if ext == ".ps1" or ext == ".psm1" or ext == ".psd1"
+    return 50
+  end
+  if ext == ".bat" or ext == ".cmd"
+    return 51
+  end
+
+  # Functional / Proof
+  if ext == ".ml" or ext == ".mli"
+    return 52
+  end
+  if ext == ".hs" or ext == ".lhs"
+    return 53
+  end
+  if ext == ".ex" or ext == ".exs"
+    return 54
+  end
+  if ext == ".erl" or ext == ".hrl"
+    return 55
+  end
+  if ext == ".clj" or ext == ".cljs" or ext == ".cljc" or ext == ".edn"
+    return 56
+  end
+  if ext == ".fs" or ext == ".fsi" or ext == ".fsx"
+    return 57
+  end
+  if ext == ".gleam"
+    return 58
+  end
+  if ext == ".lean"
+    return 59
+  end
+  if ext == ".scm" or ext == ".ss" or ext == ".rkt"
+    return 60
+  end
+  if ext == ".lisp" or ext == ".lsp" or ext == ".cl" or ext == ".el"
+    return 61
+  end
+  if ext == ".pro" or ext == ".prolog"
+    return 62
+  end
+
+  # GPU / Shader / HDL
+  if ext == ".glsl" or ext == ".vert" or ext == ".frag" or ext == ".comp" or ext == ".geom" or ext == ".tesc" or ext == ".tese"
+    return 63
+  end
+  if ext == ".hlsl" or ext == ".hlsli" or ext == ".fx" or ext == ".usf" or ext == ".ush"
+    return 64
+  end
+  if ext == ".wgsl"
+    return 65
+  end
+  if ext == ".cu" or ext == ".cuh"
+    return 66
+  end
+  if ext == ".vlg" or ext == ".vh"
+    return 67
+  end
+  if ext == ".sv" or ext == ".svh"
+    return 68
+  end
+  if ext == ".vhd" or ext == ".vhdl"
+    return 69
+  end
+
+  # Query / Schema / Config
+  if ext == ".sql" or ext == ".ddl"
+    return 70
+  end
+  if ext == ".proto"
+    return 71
+  end
+  if ext == ".graphql" or ext == ".gql"
+    return 72
+  end
+  if ext == ".nix"
+    return 73
+  end
+  if ext == ".hcl" or ext == ".tf" or ext == ".tfvars"
+    return 74
+  end
+  if ext == ".yaml" or ext == ".yml"
+    return 79
+  end
+  if ext == ".toml"
+    return 80
+  end
+  if ext == ".json" or ext == ".jsonc"
+    return 81
+  end
+  if ext == ".xml" or ext == ".svg" or ext == ".plist" or ext == ".csproj" or ext == ".vbproj" or ext == ".fsproj" or ext == ".xaml"
+    return 34
+  end
+
+  -1
+end
+
+def detect_lang_by_shebang(content: String) -> I32
+  if !str.starts_with(content, "#!")
+    return -1
+  end
+  nl = str.index_of(content, "\n")
+  line = content
+  if nl != nil
+    if nl < 160
+      line = content.slice(0, nl).to_string
+    end
+  else
+    if content.len > 160
+      line = content.slice(0, 160).to_string
+    end
+  end
+  low = str.to_lower(line)
+  if str.contains(low, "python")
+    return 41
+  end
+  if str.contains(low, "node") or str.contains(low, "deno") or str.contains(low, "bun")
+    return 32
+  end
+  if str.contains(low, "bash") or str.contains(low, "/sh") or str.contains(low, "zsh") or str.contains(low, "fish") or str.contains(low, "env sh")
+    return 49
+  end
+  if str.contains(low, "ruby")
+    return 42
+  end
+  if str.contains(low, "perl")
+    return 44
+  end
+  if str.contains(low, "lua")
+    return 45
+  end
+  if str.contains(low, "php")
+    return 43
+  end
+  if str.contains(low, "elixir")
+    return 54
+  end
+  if str.contains(low, "pwsh") or str.contains(low, "powershell")
+    return 50
+  end
+  -1
+end
+
+def is_build_manifest(file_path: String) -> String
+  base = str.to_lower(path.basename(file_path))
+  if base == "makefile" or base == "gnumakefile" or base == "bsdmakefile"
+    return "Make"
+  end
+  if base == "cmakelists.txt"
+    return "CMake"
+  end
+  if base == "build.zig" or base == "build.zig.zon"
+    return "Zig Build"
+  end
+  if base == "cargo.toml"
+    return "Cargo"
+  end
+  if base == "package.json"
+    return "npm / Node"
+  end
+  if base == "go.mod"
+    return "Go Modules"
+  end
+  if base == "pyproject.toml" or base == "setup.py"
+    return "Python Build"
+  end
+  if base == "meson.build"
+    return "Meson"
+  end
+  if base == "pom.xml"
+    return "Maven"
+  end
+  if base == "build.gradle" or base == "build.gradle.kts"
+    return "Gradle"
+  end
+  if base == "package.swift"
+    return "SwiftPM"
+  end
+  if base == "hlpkg.toml"
+    return "H (hlpkg)"
+  end
+  if base == "package.blood" or base == "workspace.blood"
+    return "Blood Pkg"
+  end
+  if base == "dockerfile" or base == "containerfile"
+    return "Docker"
+  end
+  if base == "flake.nix"
+    return "Nix Flake"
+  end
+  if base == "build.bazel" or base == "workspace.bazel" or base == "module.bazel"
+    return "Bazel"
+  end
+  if str.ends_with(base, ".csproj") or str.ends_with(base, ".sln")
+    return ".NET / MSBuild"
+  end
+  if base == "build.ninja"
+    return "Ninja"
+  end
+  if base == "mix.exs"
+    return "Mix (Elixir)"
+  end
+  if base == "dune-project"
+    return "Dune (OCaml)"
+  end
+  if base == "cabal.project" or str.ends_with(base, ".cabal") or base == "stack.yaml"
+    return "Cabal / Stack"
+  end
+  ""
+end

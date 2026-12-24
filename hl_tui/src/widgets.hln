@@ -1135,3 +1135,836 @@ class ViewportState
     end
   end
 end
+
+# --- Dashboard KPI Card, Key Hints, Markdown Viewer, & Dependency Graph ---
+
+# Draw a bordered KPI metric card with an accent-colored title, bold metric value,
+# and optional dimmed subtitle line.
+def draw_stat_card(buf: cell.Buffer, area: layout.Rect, title: String, value: String, subtitle: String, accent: cell.Color, border: BorderStyle = BorderStyle.rounded) -> Void
+  if area.is_empty()
+    return
+  end
+
+  buf.fill_rect(area.x, area.y, area.w, area.h, cell.cell_blank())
+
+  border_st = cell.style_default().with_fg(accent)
+  title_st = cell.style_default().with_fg(accent).with_bold(true)
+  value_st = cell.style_default().with_fg(accent).with_bold(true)
+  sub_st = cell.style_default().with_dim(true)
+
+  if border == BorderStyle.none or area.w < 2 or area.h < 2
+    if area.h == 1
+      cx = area.x
+      max_x = area.x + area.w
+      if title.len > 0 and cx < max_x
+        cx += buf.put_str_clipped(cx, area.y, max_x - cx, title, title_st)
+        if value.len > 0 and cx + 2 <= max_x
+          cx += buf.put_str_clipped(cx, area.y, max_x - cx, ": ", sub_st)
+        end
+      end
+      if value.len > 0 and cx < max_x
+        _ = buf.put_str_clipped(cx, area.y, max_x - cx, value, value_st)
+      end
+      return
+    end
+    if title.len > 0
+      _ = buf.put_str_clipped(area.x, area.y, area.w, title, title_st)
+    end
+    if area.h >= 2 and value.len > 0
+      _ = buf.put_str_clipped(area.x, area.y + 1, area.w, value, value_st)
+    end
+    if area.h >= 3 and subtitle.len > 0
+      _ = buf.put_str_clipped(area.x, area.y + 2, area.w, subtitle, sub_st)
+    end
+    return
+  end
+
+  inner = draw_box(buf, area, "", border, border_st)
+  if title.len > 0 and area.w >= 4
+    title_str = " " + title + " "
+    _ = buf.put_str_clipped(area.x + 1, area.y, area.w - 2, title_str, title_st)
+  end
+
+  if inner.is_empty()
+    return
+  end
+
+  pad_x: I32 = 0
+  if inner.w >= 4
+    pad_x = 1
+  end
+  tx = inner.x + pad_x
+  tw = inner.w - pad_x * 2
+  if tw <= 0
+    return
+  end
+
+  if inner.h == 1
+    cx = tx
+    max_x = tx + tw
+    if value.len > 0
+      cx += buf.put_str_clipped(cx, inner.y, max_x - cx, value, value_st)
+    end
+    if subtitle.len > 0 and cx + 2 <= max_x
+      _ = buf.put_str_clipped(cx + 1, inner.y, max_x - (cx + 1), subtitle, sub_st)
+    end
+    return
+  end
+
+  content_h: I32 = 1
+  if subtitle.len > 0
+    content_h = 2
+  end
+  start_y = inner.y + (inner.h - content_h) / 2
+  if value.len > 0
+    _ = buf.put_str_clipped(tx, start_y, tw, value, value_st)
+  end
+  if subtitle.len > 0 and start_y + 1 < inner.y + inner.h
+    _ = buf.put_str_clipped(tx, start_y + 1, tw, subtitle, sub_st)
+  end
+end
+
+# Draw a horizontal status/controls bar with bracketed keycaps and action labels,
+# e.g. `[1-4] Tabs  [/] Filter  [j/k] Move  [q] Quit`.
+def draw_key_hints(buf: cell.Buffer, area: layout.Rect, keys: Array[String], labels: Array[String], key_style: cell.Style, label_style: cell.Style) -> Void
+  if area.is_empty()
+    return
+  end
+  buf.fill_rect(area.x, area.y, area.w, 1, cell.cell_blank(label_style))
+  count = keys.len
+  if labels.len < count
+    count = labels.len
+  end
+  if count == 0
+    return
+  end
+
+  cx = area.x
+  max_x = area.x + area.w
+  i: Usize = 0
+  while i < count and cx < max_x
+    if i > 0
+      sep_w = buf.put_str_clipped(cx, area.y, max_x - cx, "  ", label_style)
+      cx += sep_w
+      if cx >= max_x
+        break
+      end
+    end
+    k = keys[i]
+    cap = k
+    if !(k.len >= 2 and k[0] == '[' and k[k.len - 1] == ']')
+      cap = "[" + k + "]"
+    end
+    kw = buf.put_str_clipped(cx, area.y, max_x - cx, cap, key_style)
+    cx += kw
+    if cx >= max_x
+      break
+    end
+    lbl = labels[i]
+    if lbl.len > 0
+      lw = buf.put_str_clipped(cx, area.y, max_x - cx, " " + lbl, label_style)
+      cx += lw
+    end
+    i += 1
+  end
+end
+
+priv struct StyledGlyph
+  cp: U32
+  style: cell.Style
+  width: I32
+end
+
+priv def append_str_glyphs(out: Array[StyledGlyph], text: String, style: cell.Style) -> Void
+  src = text.slice(0, text.len)
+  i: Usize = 0
+  while i < src.len
+    cp: U32 = 32
+    if src[i] < 0x80
+      cp = src[i].to_u32
+      i += 1
+    else
+      step = uni.decode_utf8_bytes(src.ptr, src.len, i)
+      cp = step.cp
+      if step.size == 0
+        i += 1
+      else
+        i += step.size
+      end
+    end
+    sanitized = cell.sanitize_cell_cp(cp)
+    cw = cell.char_display_width(sanitized).to_i32
+    if cw > 0
+      out.push(StyledGlyph { cp: sanitized, style: style, width: cw })
+    end
+  end
+end
+
+priv def parse_md_inline_glyphs(text: String, text_style: cell.Style, code_style: cell.Style) -> Array[StyledGlyph]
+  out = Array[StyledGlyph].new()
+  src = text.slice(0, text.len)
+  i: Usize = 0
+  while i < src.len
+    # Inline code span: `...`
+    if src[i] == '`'
+      close_idx: I64 = -1
+      j = i + 1
+      while j < src.len
+        if src[j] == '`'
+          close_idx = j.to_i64
+          break
+        end
+        j += 1
+      end
+      if close_idx > (i + 1).to_i64
+        append_str_glyphs(out, text.slice(i + 1, close_idx.to_usize).to_string, code_style)
+        i = close_idx.to_usize + 1
+        next
+      end
+    end
+    # Bold span: **...**
+    if i + 1 < src.len and src[i] == '*' and src[i + 1] == '*'
+      close_idx: I64 = -1
+      j = i + 2
+      while j + 1 < src.len
+        if src[j] == '*' and src[j + 1] == '*'
+          close_idx = j.to_i64
+          break
+        end
+        j += 1
+      end
+      if close_idx > (i + 2).to_i64
+        append_str_glyphs(out, text.slice(i + 2, close_idx.to_usize).to_string, text_style.with_bold(true))
+        i = close_idx.to_usize + 2
+        next
+      end
+    end
+    cp: U32 = 32
+    if src[i] < 0x80
+      cp = src[i].to_u32
+      i += 1
+    else
+      step = uni.decode_utf8_bytes(src.ptr, src.len, i)
+      cp = step.cp
+      if step.size == 0
+        i += 1
+      else
+        i += step.size
+      end
+    end
+    sanitized = cell.sanitize_cell_cp(cp)
+    cw = cell.char_display_width(sanitized).to_i32
+    if cw > 0
+      out.push(StyledGlyph { cp: sanitized, style: text_style, width: cw })
+    end
+  end
+  out
+end
+
+priv def make_indent_glyphs(count: I32, style: cell.Style) -> Array[StyledGlyph]
+  out = Array[StyledGlyph].new()
+  i: I32 = 0
+  while i < count
+    out.push(StyledGlyph { cp: 32, style: style, width: 1 })
+    i += 1
+  end
+  out
+end
+
+priv def wrap_styled_line(out_lines: Array[Array[StyledGlyph]], prefix: Array[StyledGlyph], cont_indent: I32, body: Array[StyledGlyph], max_w: I32, pad_style: cell.Style) -> Void
+  if max_w <= 0
+    return
+  end
+  indent = cont_indent
+  if indent < 0
+    indent = 0
+  end
+  if indent >= max_w
+    indent = 0
+  end
+
+  cur = Array[StyledGlyph].new()
+  cur_w: I32 = 0
+  pi: Usize = 0
+  while pi < prefix.len
+    g = prefix[pi]
+    if cur_w + g.width > max_w
+      break
+    end
+    cur.push(g)
+    cur_w += g.width
+    pi += 1
+  end
+  line_start_w = cur_w
+
+  if body.len == 0
+    out_lines.push(cur)
+    return
+  end
+
+  i: Usize = 0
+  while i < body.len
+    while i < body.len and body[i].cp == 32
+      i += 1
+    end
+    if i >= body.len
+      break
+    end
+    w_start = i
+    word_w: I32 = 0
+    while i < body.len and body[i].cp != 32
+      word_w += body[i].width
+      i += 1
+    end
+    w_end = i
+
+    if cur_w > line_start_w and cur_w + 1 + word_w <= max_w
+      sp_style = pad_style
+      if w_start > 0 and body[w_start - 1].cp == 32
+        sp_style = body[w_start - 1].style
+      end
+      cur.push(StyledGlyph { cp: 32, style: sp_style, width: 1 })
+      cur_w += 1
+      k = w_start
+      while k < w_end
+        cur.push(body[k])
+        cur_w += body[k].width
+        k += 1
+      end
+      next
+    end
+
+    if cur_w > line_start_w
+      out_lines.push(cur)
+      cur = make_indent_glyphs(indent, pad_style)
+      cur_w = indent
+      line_start_w = indent
+    end
+
+    if cur_w + word_w <= max_w
+      k = w_start
+      while k < w_end
+        cur.push(body[k])
+        cur_w += body[k].width
+        k += 1
+      end
+    else
+      # Hard-break an oversized word by display columns.
+      k = w_start
+      while k < w_end
+        g = body[k]
+        if cur_w > line_start_w and cur_w + g.width > max_w
+          out_lines.push(cur)
+          cur = make_indent_glyphs(indent, pad_style)
+          cur_w = indent
+          line_start_w = indent
+        end
+        if cur_w + g.width <= max_w
+          cur.push(g)
+          cur_w += g.width
+        elsif cur_w == line_start_w
+          # Wide glyph cannot fit in max_w; skip without looping.
+          if g.width <= max_w
+            cur.push(g)
+            cur_w += g.width
+          end
+        end
+        k += 1
+      end
+    end
+  end
+
+  out_lines.push(cur)
+end
+
+priv def is_md_hr(line: String) -> Bool
+  marker: U8 = 0
+  count: I32 = 0
+  i: Usize = 0
+  while i < line.len
+    b = line[i]
+    if b == ' ' or b == '\t'
+      i += 1
+      next
+    end
+    if b == '-' or b == '*' or b == '_'
+      if marker == 0
+        marker = b
+      elsif marker != b
+        return false
+      end
+      count += 1
+    else
+      return false
+    end
+    i += 1
+  end
+  count >= 3
+end
+
+priv def draw_styled_glyph_row(buf: cell.Buffer, x: I32, y: I32, max_w: I32, glyphs: Array[StyledGlyph]) -> Void
+  col: I32 = 0
+  i: Usize = 0
+  while i < glyphs.len and col < max_w
+    g = glyphs[i]
+    if col + g.width > max_w
+      break
+    end
+    buf.put_char(x + col, y, g.cp, g.style)
+    col += g.width
+    i += 1
+  end
+end
+
+# Render Markdown text supporting `#`/`##`/`###` headings, `-`/`*` bullet lists,
+# `` `inline code` ``, `**bold**`, fenced code blocks, and `---` horizontal rules,
+# with display-width-aware word wrapping and vertical scrolling.
+# Returns the total number of laid-out visual lines (for scroll clamping / scrollbars).
+def draw_markdown(buf: cell.Buffer, area: layout.Rect, md_text: String, scroll: I32, base_style: cell.Style, heading_style: cell.Style, code_style: cell.Style) -> I32
+  if area.is_empty()
+    return 0
+  end
+
+  raw_lines = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < md_text.len
+    if md_text[i] == '\n'
+      stop = i
+      if stop > start and md_text[stop - 1] == '\r'
+        stop -= 1
+      end
+      raw_lines.push(md_text.slice(start, stop).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  if md_text.len > 0
+    stop_last = md_text.len
+    if stop_last > start and md_text[stop_last - 1] == '\r'
+      stop_last -= 1
+    end
+    raw_lines.push(md_text.slice(start, stop_last).to_string)
+  end
+
+  visual = Array[Array[StyledGlyph]].new()
+  in_fence = false
+  li: Usize = 0
+  while li < raw_lines.len
+    line = raw_lines[li]
+    # Trim leading spaces for block-marker detection.
+    lead: Usize = 0
+    while lead < line.len and line[lead] == ' '
+      lead += 1
+    end
+
+    # Fenced code block toggle (```)
+    if lead + 3 <= line.len and line[lead] == '`' and line[lead + 1] == '`' and line[lead + 2] == '`'
+      in_fence = !in_fence
+      li += 1
+      next
+    end
+
+    if in_fence
+      pref = make_indent_glyphs(2, code_style)
+      body = Array[StyledGlyph].new()
+      append_str_glyphs(body, line, code_style)
+      # Preserve verbatim indentation inside code blocks without word collapsing.
+      row_g = Array[StyledGlyph].new()
+      cw: I32 = 0
+      pi: Usize = 0
+      while pi < pref.len and cw + pref[pi].width <= area.w
+        row_g.push(pref[pi])
+        cw += pref[pi].width
+        pi += 1
+      end
+      bi: Usize = 0
+      while bi < body.len
+        g = body[bi]
+        if cw > 0 and cw + g.width > area.w
+          visual.push(row_g)
+          row_g = make_indent_glyphs(2, code_style)
+          cw = row_g.len.to_i32
+          if cw >= area.w
+            row_g = Array[StyledGlyph].new()
+            cw = 0
+          end
+        end
+        if cw + g.width <= area.w
+          row_g.push(g)
+          cw += g.width
+        end
+        bi += 1
+      end
+      visual.push(row_g)
+      li += 1
+      next
+    end
+
+    if lead >= line.len
+      visual.push(Array[StyledGlyph].new())
+      li += 1
+      next
+    end
+
+    if is_md_hr(line)
+      hr = Array[StyledGlyph].new()
+      hr_st = base_style.with_dim(true)
+      c: I32 = 0
+      while c < area.w
+        hr.push(StyledGlyph { cp: 0x2500, style: hr_st, width: 1 })
+        c += 1
+      end
+      visual.push(hr)
+      li += 1
+      next
+    end
+
+    # Headings: #, ##, ###...
+    if line[lead] == '#'
+      hashes: Usize = 0
+      while lead + hashes < line.len and line[lead + hashes] == '#' and hashes < 6
+        hashes += 1
+      end
+      if hashes > 0 and lead + hashes < line.len and line[lead + hashes] == ' '
+        h_text = line.slice(lead + hashes + 1, line.len).to_string
+        h_st = heading_style
+        if hashes == 1
+          h_st = heading_style.with_bold(true).with_underline(true)
+        elsif hashes == 2
+          h_st = heading_style.with_bold(true)
+        end
+        empty_pref = Array[StyledGlyph].new()
+        body = parse_md_inline_glyphs(h_text, h_st, code_style)
+        wrap_styled_line(visual, empty_pref, 0, body, area.w, h_st)
+        li += 1
+        next
+      end
+    end
+
+    # Unordered bullets: - item or * item
+    if lead + 2 <= line.len and (line[lead] == '-' or line[lead] == '*') and line[lead + 1] == ' '
+      indent_cols = lead.to_i32
+      max_indent = area.w / 2
+      if indent_cols > max_indent
+        indent_cols = max_indent
+      end
+      pref = make_indent_glyphs(indent_cols, base_style)
+      pref.push(StyledGlyph { cp: 0x2022, style: heading_style, width: 1 })
+      pref.push(StyledGlyph { cp: 32, style: base_style, width: 1 })
+      b_text = line.slice(lead + 2, line.len).to_string
+      body = parse_md_inline_glyphs(b_text, base_style, code_style)
+      wrap_styled_line(visual, pref, indent_cols + 2, body, area.w, base_style)
+      li += 1
+      next
+    end
+
+    # Standard paragraph text with inline code / bold spans
+    empty_pref = Array[StyledGlyph].new()
+    body = parse_md_inline_glyphs(line, base_style, code_style)
+    wrap_styled_line(visual, empty_pref, 0, body, area.w, base_style)
+    li += 1
+  end
+
+  off = scroll
+  if off < 0
+    off = 0
+  end
+
+  row: I32 = 0
+  while row < area.h
+    y = area.y + row
+    buf.fill_rect(area.x, y, area.w, 1, cell.cell_blank(base_style))
+    v_idx = off + row
+    if v_idx >= 0 and v_idx.to_usize < visual.len
+      draw_styled_glyph_row(buf, area.x, y, area.w, visual[v_idx.to_usize])
+    end
+    row += 1
+  end
+
+  visual.len.to_i32
+end
+
+struct TuiGraphNode
+  label: String
+  sublabel: String
+  color: cell.Color
+end
+
+struct TuiGraphEdge
+  from_idx: I32
+  to_idx: I32
+  kind: String
+  weight: I64
+end
+
+priv def fmt_i64_dec(v: I64) -> String
+  out = io.ByteBuf.new()
+  mag: U64 = 0
+  if v < 0
+    out.write_byte('-')
+    mag = (~v.to_u64) + 1
+  else
+    mag = v.to_u64
+  end
+  if mag == 0
+    out.write_byte('0')
+    return out.to_string()
+  end
+  tmp: StaticArray[U8, 24] = StaticArray[U8, 24].zero()
+  len: Usize = 0
+  while mag > 0 and len < 24
+    d = (mag % 10).to_u8
+    tmp[len] = '0' + d
+    len += 1
+    mag /= 10
+  end
+  while len > 0
+    len -= 1
+    out.write_byte(tmp[len])
+  end
+  out.to_string()
+end
+
+priv def format_edge_arrow(kind: String, weight: I64) -> String
+  if kind.len == 0 and weight <= 1
+    return " -----> "
+  end
+  out = io.ByteBuf.new()
+  out.write_str(" --(")
+  if kind.len > 0
+    out.write_str(kind)
+    if weight > 1
+      out.write_str(" x")
+      out.write_str(fmt_i64_dec(weight))
+    end
+  else
+    out.write_byte('x')
+    out.write_str(fmt_i64_dec(weight))
+  end
+  out.write_str(")--> ")
+  out.to_string()
+end
+
+priv def glyph_row_width(glyphs: Array[StyledGlyph]) -> I32
+  w: I32 = 0
+  i: Usize = 0
+  while i < glyphs.len
+    w += glyphs[i].width
+    i += 1
+  end
+  w
+end
+
+priv def append_clipped_sublabel(out: Array[StyledGlyph], sublabel: String, avail: I32, style: cell.Style) -> Void
+  if sublabel.len == 0 or avail < 4
+    return
+  end
+  sub_g = Array[StyledGlyph].new()
+  append_str_glyphs(sub_g, sublabel, style)
+  sub_w = glyph_row_width(sub_g)
+  if 2 + sub_w <= avail
+    append_str_glyphs(out, "  ", style)
+    k: Usize = 0
+    while k < sub_g.len
+      out.push(sub_g[k])
+      k += 1
+    end
+    return
+  end
+  if avail < 6
+    return
+  end
+  append_str_glyphs(out, "  ", style)
+  budget = avail - 3
+  used: I32 = 0
+  k: Usize = 0
+  while k < sub_g.len
+    g = sub_g[k]
+    if used + g.width > budget
+      break
+    end
+    out.push(g)
+    used += g.width
+    k += 1
+  end
+  out.push(StyledGlyph { cp: 0x2026, style: style, width: 1 })
+end
+
+# Render an interactive dependency/flow visualizer centered on `selected_idx`,
+# displaying incoming and outgoing edges with colored node badges and box art.
+def draw_dep_graph(buf: cell.Buffer, area: layout.Rect, nodes: Array[TuiGraphNode], edges: Array[TuiGraphEdge], selected_idx: I32, scroll: I32, style: cell.Style, accent_style: cell.Style) -> Void
+  if area.is_empty()
+    return
+  end
+  buf.fill_rect(area.x, area.y, area.w, area.h, cell.cell_blank(style))
+
+  if nodes.len == 0
+    _ = buf.put_str_clipped(area.x, area.y, area.w, "(no nodes)", style.with_dim(true))
+    return
+  end
+
+  sel = selected_idx
+  if sel < 0
+    sel = 0
+  elsif sel.to_usize >= nodes.len
+    sel = (nodes.len - 1).to_i32
+  end
+  sel_node = nodes[sel.to_usize]
+
+  incoming = Array[TuiGraphEdge].new()
+  outgoing = Array[TuiGraphEdge].new()
+  ei: Usize = 0
+  while ei < edges.len
+    e = edges[ei]
+    if e.from_idx >= 0 and e.from_idx.to_usize < nodes.len and e.to_idx >= 0 and e.to_idx.to_usize < nodes.len
+      if e.to_idx == sel
+        incoming.push(e)
+      end
+      if e.from_idx == sel
+        outgoing.push(e)
+      end
+    end
+    ei += 1
+  end
+
+  dim_st = style.with_dim(true)
+  sel_badge_st = style.with_fg(sel_node.color).with_bold(true)
+
+  # Header banner for focused node on row 0
+  hdr = Array[StyledGlyph].new()
+  append_str_glyphs(hdr, "◆ ", accent_style.with_bold(true))
+  append_str_glyphs(hdr, "[" + sel_node.label + "]", sel_badge_st)
+  if sel_node.sublabel.len > 0
+    append_str_glyphs(hdr, "  " + sel_node.sublabel, dim_st)
+  end
+  append_str_glyphs(hdr, "   in:" + fmt_i64_dec(incoming.len.to_i64) + "  out:" + fmt_i64_dec(outgoing.len.to_i64), accent_style)
+  draw_styled_glyph_row(buf, area.x, area.y, area.w, hdr)
+
+  if area.h == 1
+    return
+  end
+
+  body_y = area.y + 1
+  if area.h >= 3
+    c: I32 = 0
+    while c < area.w
+      buf.put_char(area.x + c, area.y + 1, 0x2500, dim_st)
+      c += 1
+    end
+    body_y = area.y + 2
+  end
+
+  body_h = (area.y + area.h) - body_y
+  if body_h <= 0
+    return
+  end
+
+  est_rows: Usize = 3
+  if incoming.len == 0
+    est_rows += 1
+  else
+    est_rows += incoming.len
+  end
+  if outgoing.len == 0
+    est_rows += 1
+  else
+    est_rows += outgoing.len
+  end
+  show_sb = est_rows > body_h.to_usize and area.w >= 12
+  content_w = area.w
+  if show_sb
+    content_w = area.w - 1
+  end
+
+  # Build scrollable edge rows
+  rows = Array[Array[StyledGlyph]].new()
+
+  # Incoming section
+  in_hdr = Array[StyledGlyph].new()
+  append_str_glyphs(in_hdr, "┌─ INCOMING (" + fmt_i64_dec(incoming.len.to_i64) + ")", accent_style.with_bold(true))
+  rows.push(in_hdr)
+
+  if incoming.len == 0
+    none_row = Array[StyledGlyph].new()
+    append_str_glyphs(none_row, "└─ (none)", dim_st)
+    rows.push(none_row)
+  else
+    ii: Usize = 0
+    while ii < incoming.len
+      e = incoming[ii]
+      src = nodes[e.from_idx.to_usize]
+      src_st = style.with_fg(src.color).with_bold(true)
+      r_g = Array[StyledGlyph].new()
+      branch = "├─ "
+      if ii + 1 == incoming.len
+        branch = "└─ "
+      end
+      append_str_glyphs(r_g, branch, dim_st)
+      append_str_glyphs(r_g, "[" + src.label + "]", src_st)
+      append_str_glyphs(r_g, format_edge_arrow(e.kind, e.weight), accent_style)
+      append_str_glyphs(r_g, "[" + sel_node.label + "]", sel_badge_st)
+      if src.sublabel.len > 0
+        rem_w = content_w - glyph_row_width(r_g)
+        append_clipped_sublabel(r_g, src.sublabel, rem_w, dim_st)
+      end
+      rows.push(r_g)
+      ii += 1
+    end
+  end
+
+  # Blank separator between sections
+  rows.push(Array[StyledGlyph].new())
+
+  # Outgoing section
+  out_hdr = Array[StyledGlyph].new()
+  append_str_glyphs(out_hdr, "┌─ OUTGOING (" + fmt_i64_dec(outgoing.len.to_i64) + ")", accent_style.with_bold(true))
+  rows.push(out_hdr)
+
+  if outgoing.len == 0
+    none_row = Array[StyledGlyph].new()
+    append_str_glyphs(none_row, "└─ (none)", dim_st)
+    rows.push(none_row)
+  else
+    oi: Usize = 0
+    while oi < outgoing.len
+      e = outgoing[oi]
+      dst = nodes[e.to_idx.to_usize]
+      dst_st = style.with_fg(dst.color).with_bold(true)
+      r_g = Array[StyledGlyph].new()
+      branch = "├─ "
+      if oi + 1 == outgoing.len
+        branch = "└─ "
+      end
+      append_str_glyphs(r_g, branch, dim_st)
+      append_str_glyphs(r_g, "[" + sel_node.label + "]", sel_badge_st)
+      append_str_glyphs(r_g, format_edge_arrow(e.kind, e.weight), accent_style)
+      append_str_glyphs(r_g, "[" + dst.label + "]", dst_st)
+      if dst.sublabel.len > 0
+        rem_w = content_w - glyph_row_width(r_g)
+        append_clipped_sublabel(r_g, dst.sublabel, rem_w, dim_st)
+      end
+      rows.push(r_g)
+      oi += 1
+    end
+  end
+
+  off = scroll
+  if off < 0
+    off = 0
+  end
+
+  r: I32 = 0
+  while r < body_h
+    r_idx = off + r
+    if r_idx >= 0 and r_idx.to_usize < rows.len
+      draw_styled_glyph_row(buf, area.x, body_y + r, content_w, rows[r_idx.to_usize])
+    end
+    r += 1
+  end
+
+  if show_sb
+    sb_rect = layout.rect_new(area.x + area.w - 1, body_y, 1, body_h)
+    draw_scrollbar(buf, sb_rect, rows.len, body_h.to_usize, off.to_usize, dim_st, accent_style)
+  end
+end

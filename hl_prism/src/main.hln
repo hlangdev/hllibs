@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# prism CLI: analyzes any open-source repository using H + optional HV
+# dual-plane sandbox and emits interactive GUI, TUI, HTML, SVG, JSON, and ANSI charts.
+
+import fs
+import path
+import str
+import args
+import process
+import graph
+import render_svg
+import render_html
+import render_json
+import render_tui
+import render_gui
+
+def print_usage() -> Void
+  puts("prism — Multi-language repo architecture & dependency chart generator (H + HV)")
+  puts("Usage:")
+  puts("  prism [repo_path] [options]")
+  puts("")
+  puts("Options:")
+  puts("  --gui                    Launch interactive native hlgui desktop dashboard")
+  puts("  --gui-screenshot <file>  Render headless hlgui dashboard to PNG or PPM")
+  puts("  --gui-tab <0..4>         Initial GUI tab (0=Overview, 1=Treemap, 2=Graph, 3=Files, 4=Guard)")
+  puts("  --theme <name>           GUI theme: dark|light|midnight|warm-paper|high-contrast|cinema|bauhaus|linen|telemetry|bento|monochrome")
+  puts("  --width <px>             GUI window/screenshot width (default: 1440)")
+  puts("  --height <px>            GUI window/screenshot height (default: 900)")
+  puts("  --tui                    Launch interactive 24-bit hl_tui terminal dashboard")
+  puts("  --tui-snapshot <file>    Render headless hl_tui dashboard snapshot to file")
+  puts("  --tui-ansi               Include 24-bit ANSI escape sequences in --tui-snapshot")
+  puts("  --tui-tab <0..3>         Initial TUI tab (0=Overview, 1=Hotspots, 2=Graph, 3=Guard)")
+  puts("  --html <file>            Write interactive HTML report (default: prism.html)")
+  puts("  --svg <file>             Write standalone SVG chart (default: prism.svg)")
+  puts("  --json <file>            Write JSON data report (optional)")
+  puts("  --out-dir <dir>          Output directory when using default filenames")
+  puts("  --license-policy <mode>  open | strict | warn | allow-all (default: open)")
+  puts("  --fail-on-reject         Exit with code 2 if closed-source / non-OSI license is found")
+  puts("  --direct                 Analyze in-process instead of spawning HV sandbox worker")
+  puts("  --worker <path>          Path to prism_worker HV binary")
+  puts("  --max-files <n>          Maximum source files to analyze (default: 1500)")
+  puts("  --jobs, -j <n>           Worker threads (1..64, default: auto CPU count up to 64)")
+  puts("  --no-color               Disable ANSI truecolor terminal bars")
+  puts("  --help                   Show this help")
+  puts("")
+  puts("Supports 80+ languages with canonical brand colors, including H, HV, Blood, Fire, Alien, and Metal.")
+end
+
+def find_default_worker() -> String
+  exe = process.exe_path()
+  if exe.len > 0
+    cand = path.join(path.dirname(exe), "prism_worker")
+    if fs.exists(cand)
+      return cand
+    end
+  end
+  if fs.exists("./build/prism_worker")
+    return "./build/prism_worker"
+  end
+  if fs.exists("./prism_worker")
+    return "./prism_worker"
+  end
+  ""
+end
+
+def main() -> I32
+  argv = process.args()
+  p = args.ArgParser.new()
+  p.set_strict(true)
+  p.register_flag("help")
+  p.register_flag("h")
+  p.register_flag("direct")
+  p.register_flag("fail-on-reject")
+  p.register_flag("no-color")
+  p.register_flag("gui")
+  p.register_flag("tui")
+  p.register_flag("tui-ansi")
+  p.register_opt("gui-screenshot")
+  p.register_opt("gui-tab")
+  p.register_opt("theme")
+  p.register_opt("width")
+  p.register_opt("height")
+  p.register_opt("tui-snapshot")
+  p.register_opt("tui-tab")
+  p.register_opt("html")
+  p.register_opt("svg")
+  p.register_opt("json")
+  p.register_opt("out-dir")
+  p.register_opt("license-policy")
+  p.register_opt("worker")
+  p.register_opt("max-files")
+  p.register_opt("jobs")
+  p.register_opt("j")
+  p.parse(argv, 1)
+
+  unk = p.first_unknown()
+  if unk != nil
+    process.eputs("error: unknown option: #{unk}")
+    return 1
+  end
+
+  if p.flags.has("help") or p.flags.has("h")
+    print_usage()
+    return 0
+  end
+
+  repo_path = "."
+  if p.positionals.len > 0
+    repo_path = p.positionals[0]
+  end
+  if !fs.exists(repo_path) or !fs.is_dir(repo_path)
+    process.eputs("error: directory not found: #{repo_path}")
+    return 1
+  end
+
+  lic_policy = "open"
+  lp_opt = p.opts.get("license-policy")
+  if lp_opt != nil
+    if lp_opt == "open" or lp_opt == "strict" or lp_opt == "warn" or lp_opt == "allow-all"
+      lic_policy = lp_opt
+    else
+      process.eputs("error: invalid --license-policy '#{lp_opt}' (expected open, strict, warn, or allow-all)")
+      return 1
+    end
+  end
+
+  max_files: Usize = 1500
+  ms_opt = p.opts.get("max-files")
+  if ms_opt != nil
+    mv_opt = str.parse_u64(ms_opt)
+    if mv_opt != nil
+      if mv_opt > 0 and mv_opt <= 50000
+        max_files = mv_opt.to_usize
+      end
+    else
+      process.eputs("error: invalid --max-files '#{ms_opt}'")
+      return 1
+    end
+  end
+
+  use_hv = !p.flags.has("direct")
+  worker_path = find_default_worker()
+  wp_opt = p.opts.get("worker")
+  if wp_opt != nil
+    worker_path = wp_opt
+  end
+
+  want_gui = p.flags.has("gui")
+  want_tui = p.flags.has("tui")
+  tui_ansi = p.flags.has("tui-ansi")
+  gui_shot = ""
+  gs_opt = p.opts.get("gui-screenshot")
+  if gs_opt != nil
+    gui_shot = gs_opt
+  end
+  tui_shot = ""
+  ts_opt = p.opts.get("tui-snapshot")
+  if ts_opt != nil
+    tui_shot = ts_opt
+  end
+
+  theme_idx: I32 = 2
+  th_opt = p.opts.get("theme")
+  if th_opt != nil
+    if th_opt == "dark"
+      theme_idx = 2
+    elsif th_opt == "light"
+      theme_idx = 3
+    else
+      parsed_ti = render_gui.parse_theme_arg(th_opt)
+      if parsed_ti < 0
+        process.eputs("error: invalid --theme '#{th_opt}' (expected #{render_gui.theme_help_list()})")
+        return 1
+      end
+      theme_idx = parsed_ti
+    end
+  end
+
+  gui_tab: I32 = 0
+  gt_opt = p.opts.get("gui-tab")
+  if gt_opt != nil
+    gtv = str.parse_u64(gt_opt)
+    if gtv == nil or gtv > 4
+      process.eputs("error: invalid --gui-tab '#{gt_opt}' (expected 0..4)")
+      return 1
+    end
+    gui_tab = gtv.to_i32
+  end
+
+  tui_tab: I32 = 0
+  tt_opt = p.opts.get("tui-tab")
+  if tt_opt != nil
+    ttv = str.parse_u64(tt_opt)
+    if ttv == nil or ttv > 3
+      process.eputs("error: invalid --tui-tab '#{tt_opt}' (expected 0..3)")
+      return 1
+    end
+    tui_tab = ttv.to_i32
+  end
+
+  gui_w: I32 = 1440
+  gw_opt = p.opts.get("width")
+  if gw_opt != nil
+    gwv = str.parse_u64(gw_opt)
+    if gwv == nil or gwv < 640 or gwv > 3840
+      process.eputs("error: invalid --width '#{gw_opt}' (expected 640..3840)")
+      return 1
+    end
+    gui_w = gwv.to_i32
+  end
+
+  gui_h: I32 = 900
+  gh_opt = p.opts.get("height")
+  if gh_opt != nil
+    ghv = str.parse_u64(gh_opt)
+    if ghv == nil or ghv < 480 or ghv > 2160
+      process.eputs("error: invalid --height '#{gh_opt}' (expected 480..2160)")
+      return 1
+    end
+    gui_h = ghv.to_i32
+  end
+
+  out_dir = "."
+  od_opt = p.opts.get("out-dir")
+  if od_opt != nil
+    out_dir = od_opt
+    if !fs.exists(out_dir)
+      _ = fs.mkdir(out_dir)
+    end
+  end
+
+  ui_only = (want_gui or want_tui or gui_shot != "" or tui_shot != "") and od_opt == nil
+
+  html_path = ""
+  if !ui_only
+    html_path = path.join(out_dir, "prism.html")
+  end
+  hp_opt = p.opts.get("html")
+  if hp_opt != nil
+    html_path = hp_opt
+  end
+
+  svg_path = ""
+  if !ui_only
+    svg_path = path.join(out_dir, "prism.svg")
+  end
+  sp_opt = p.opts.get("svg")
+  if sp_opt != nil
+    svg_path = sp_opt
+  end
+
+  json_path = ""
+  jp_opt = p.opts.get("json")
+  if jp_opt != nil
+    json_path = jp_opt
+  end
+
+  jobs: I32 = 0
+  j_opt = p.opts.get("jobs")
+  if j_opt == nil
+    j_opt = p.opts.get("j")
+  end
+  if j_opt != nil
+    jv_opt = str.parse_u64(j_opt)
+    if jv_opt == nil or jv_opt < 1 or jv_opt > 64
+      process.eputs("error: invalid --jobs '#{j_opt}' (expected integer 1..64)")
+      return 1
+    end
+    jobs = jv_opt.to_i32
+  end
+
+  report = graph.scan_repository_ex(repo_path, lic_policy, use_hv, worker_path, max_files, jobs)
+
+  if !want_tui
+    use_color = !p.flags.has("no-color")
+    process.print(render_json.render_terminal_summary(report, use_color))
+  end
+
+  if svg_path != ""
+    if fs.write_file(svg_path, render_svg.render_svg(report))
+      puts("  Wrote SVG chart:  #{svg_path}")
+    else
+      process.eputs("error: failed to write #{svg_path}")
+      return 1
+    end
+  end
+  if html_path != ""
+    if fs.write_file(html_path, render_html.render_html(report))
+      puts("  Wrote HTML chart: #{html_path}")
+    else
+      process.eputs("error: failed to write #{html_path}")
+      return 1
+    end
+  end
+  if json_path != ""
+    if fs.write_file(json_path, render_json.render_json(report))
+      puts("  Wrote JSON data:  #{json_path}")
+    else
+      process.eputs("error: failed to write #{json_path}")
+      return 1
+    end
+  end
+
+  if gui_shot != ""
+    if render_gui.render_gui_screenshot_theme(report, gui_shot, gui_w, gui_h, gui_tab, theme_idx)
+      puts("  Wrote GUI frame:  #{gui_shot} (#{gui_w}x#{gui_h})")
+    else
+      process.eputs("error: failed to render GUI screenshot #{gui_shot}")
+      return 1
+    end
+  end
+
+  if tui_shot != ""
+    snap = render_tui.render_tui_snapshot(report, 120, 36, tui_tab, tui_ansi)
+    if fs.write_file(tui_shot, snap)
+      puts("  Wrote TUI frame:  #{tui_shot} (120x36)")
+    else
+      process.eputs("error: failed to write TUI snapshot #{tui_shot}")
+      return 1
+    end
+  end
+
+  if want_tui
+    rc = render_tui.run_tui_interactive(report, tui_tab)
+    if rc != 0
+      return rc
+    end
+  end
+
+  if want_gui
+    rc = render_gui.run_gui_interactive_theme(report, gui_w, gui_h, gui_tab, theme_idx)
+    if rc != 0
+      return rc
+    end
+  end
+
+  if p.flags.has("fail-on-reject") and (report.repo_rejected or report.rejected_licenses > 0)
+    process.eputs("error: rejected by license policy (#{lic_policy}): #{report.rejected_licenses} finding(s)")
+    return 2
+  end
+  0
+end

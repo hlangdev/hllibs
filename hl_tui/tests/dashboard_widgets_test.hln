@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and VirtualTerminal snapshot tests for hl_tui's dashboard widgets:
+# draw_stacked_bar, draw_hbar_chart, draw_stat_card, draw_key_hints,
+# draw_markdown, and draw_dep_graph.
+
+import "std/str" as str
+import "std/test" as t
+import "lib" as tui
+
+def test_stacked_bar_segments_and_legend() -> Void
+  # 1. Exact eighth-block boundary transition: 25% + 75% across width 2 (16 eighths)
+  # Seg 0 owns [0, 4) -> col 0 has 4/8 left block U+258C ('▌') with fg=c0, bg=c1
+  # Seg 1 owns [4, 16) -> col 1 has full block U+2588 ('█') with fg=c1
+  c0 = tui.color_rgb(56, 189, 248)
+  c1 = tui.color_rgb(251, 146, 60)
+  segs = [
+    tui.StackedSegment { label: "H", value: 25.0, color: c0 },
+    tui.StackedSegment { label: "C", value: 75.0, color: c1 }
+  ]
+  b2 = tui.Buffer.new(2, 1)
+  tui.draw_stacked_bar(b2, tui.rect_new(0, 0, 2, 1), segs, false)
+  cell0 = b2.get_cell(0, 0)
+  cell1 = b2.get_cell(1, 0)
+  t.assert_eq_i64(cell0.ch.to_i64, 0x258C, "25%/75% boundary emits half-block U+258C")
+  t.assert(cell0.style.fg == c0, "boundary cell fg uses left segment color")
+  t.assert(cell0.style.bg == c1, "boundary cell bg uses right segment color")
+  t.assert_eq_i64(cell1.ch.to_i64, 0x2588, "second cell is full block")
+  t.assert(cell1.style.fg == c1, "second cell fg uses second segment color")
+
+  # 2. Multi-row bar when show_legend == false
+  b_tall = tui.Buffer.new(10, 3)
+  tui.draw_stacked_bar(b_tall, tui.rect_new(0, 0, 10, 3), segs, false)
+  t.assert_eq_i64(b_tall.get_cell(0, 0).ch.to_i64, 0x2588, "row 0 filled")
+  t.assert_eq_i64(b_tall.get_cell(0, 2).ch.to_i64, 0x2588, "row 2 filled when legend disabled")
+
+  # 3. Legend row beneath bar when show_legend == true and area.h >= 2
+  b_leg = tui.Buffer.new(40, 2)
+  tui.draw_stacked_bar(b_leg, tui.rect_new(0, 0, 40, 2), segs, true)
+  t.assert_eq_i64(b_leg.get_cell(0, 1).ch.to_i64, 0x25A0, "legend starts with color swatch")
+  t.assert(b_leg.get_cell(0, 1).style.fg == c0, "first swatch uses segment 0 color")
+  leg_line = b_leg.line_text(1)
+  t.assert(str.contains(leg_line, "H 25%"), "legend contains H 25%")
+  t.assert(str.contains(leg_line, "C 75%"), "legend contains C 75%")
+
+  # 4. Multi-row legend wrapping + wide CJK labels
+  c2 = tui.color_rgb(52, 211, 153)
+  cjk_segs = [
+    tui.StackedSegment { label: "日本語", value: 50.0, color: c0 },
+    tui.StackedSegment { label: "コード", value: 37.5, color: c1 },
+    tui.StackedSegment { label: "文書", value: 12.5, color: c2 }
+  ]
+  b_wrap = tui.Buffer.new(18, 3)
+  tui.draw_stacked_bar(b_wrap, tui.rect_new(0, 0, 18, 3), cjk_segs, true)
+  t.assert(str.contains(b_wrap.line_text(1), "日本語"), "row 1 has first CJK legend")
+  t.assert(str.contains(b_wrap.line_text(2), "コード"), "row 2 wraps second CJK legend")
+
+  # 5. Edge cases: zero-size rect, empty array, NaN/Inf/zero/huge values, 1x1 rect
+  zero_f: F64 = 0.0
+  nan_f = zero_f / zero_f
+  inf_f = 1.0 / zero_f
+  bad_segs = [
+    tui.StackedSegment { label: "NaN", value: nan_f, color: c0 },
+    tui.StackedSegment { label: "Inf", value: inf_f, color: c1 },
+    tui.StackedSegment { label: "Neg", value: -10.0, color: c2 }
+  ]
+  b_bad = tui.Buffer.new(10, 2)
+  tui.draw_stacked_bar(b_bad, tui.rect_new(0, 0, 10, 2), bad_segs, true)
+  t.assert_eq_i64(b_bad.get_cell(0, 0).ch.to_i64, 0x2591, "all-invalid values render light-shade empty track")
+
+  huge_f = bitcast[F64](0x7FE0000000000000)
+  huge_segs = [
+    tui.StackedSegment { label: "BigA", value: huge_f, color: c0 },
+    tui.StackedSegment { label: "BigB", value: huge_f, color: c1 }
+  ]
+  b_huge = tui.Buffer.new(10, 2)
+  tui.draw_stacked_bar(b_huge, tui.rect_new(0, 0, 10, 2), huge_segs, true)
+  t.assert(b_huge.get_cell(0, 0).style.fg == c0 and b_huge.get_cell(9, 0).style.fg == c1, "huge 1e308 values normalize without Inf overflow")
+
+  empty_segs = Array[tui.StackedSegment].new()
+  tui.draw_stacked_bar(b_bad, tui.rect_new(0, 0, 0, 0), segs, true)
+  tui.draw_stacked_bar(b_bad, tui.rect_new(0, 0, 10, 2), empty_segs, true)
+  b1 = tui.Buffer.new(1, 1)
+  tui.draw_stacked_bar(b1, tui.rect_new(0, 0, 1, 1), segs, true)
+  t.assert_eq_i64(b1.get_cell(0, 0).ch.to_i64, 0x258E, "1x1 stacked bar renders smooth 2/8 transition")
+end
+
+def test_hbar_chart_alignment_selection_and_scroll() -> Void
+  c0 = tui.color_rgb(56, 189, 248)
+  c1 = tui.color_rgb(52, 211, 153)
+  c2 = tui.color_rgb(251, 191, 36)
+  items = [
+    tui.HBarItem { label: "core", value: 100.0, detail: "100%", color: c0 },
+    tui.HBarItem { label: "ui", value: 50.0, detail: " 50%", color: c1 },
+    tui.HBarItem { label: "tiny", value: 1.0, detail: "  1%", color: c2 }
+  ]
+
+  # 1. Right-aligned labels, eighth-block bars, detail alignment, no selection
+  buf = tui.Buffer.new(30, 3)
+  tui.draw_hbar_chart(buf, tui.rect_new(0, 0, 30, 3), items, 100.0, 6, -1, 0)
+  row0 = buf.line_text(0)
+  row1 = buf.line_text(1)
+  row2 = buf.line_text(2)
+  t.assert(str.starts_with(row0, "  core "), "row 0 label right-aligned in label_w=6")
+  t.assert(str.starts_with(row1, "    ui "), "row 1 label right-aligned in label_w=6")
+  t.assert(str.ends_with(row0, "100%"), "row 0 detail right-aligned")
+  t.assert(str.ends_with(row1, " 50%"), "row 1 detail right-aligned")
+  # Bar width = 30 - 6 - 1 - 1 - 4 = 18 cols
+  t.assert_eq_i64(buf.get_cell(7, 0).ch.to_i64, 0x2588, "100% bar starts with full block")
+  t.assert(buf.get_cell(7, 0).style.fg == c0, "row 0 bar uses item 0 color")
+  t.assert_eq_i64(buf.get_cell(24, 0).ch.to_i64, 0x2588, "100% bar fills all 18 cols")
+  t.assert_eq_i64(buf.get_cell(15, 1).ch.to_i64, 0x2588, "50% bar reaches col 9 of 18")
+  t.assert_eq_i64(buf.get_cell(16, 1).ch.to_i64, 32, "50% bar stops cleanly after half")
+  # Tiny non-zero value still emits at least a 1/8 sliver or 2/8 block
+  t.assert(buf.get_cell(7, 2).ch >= 0x2588 and buf.get_cell(7, 2).ch <= 0x258F, "tiny positive item renders visible eighth block")
+
+  # 2. Row selection highlight + scrolling
+  buf_sel = tui.Buffer.new(32, 2)
+  tui.draw_hbar_chart(buf_sel, tui.rect_new(0, 0, 32, 2), items, 0.0, 6, 1, 1)
+  t.assert_eq_i64(buf_sel.get_cell(0, 0).ch.to_i64, 0x25B8, "selected scrolled row shows selection marker")
+  t.assert(buf_sel.get_cell(0, 0).style.bg.kind == tui.ColorKind.rgb, "selected row has highlighted bg")
+  t.assert(buf_sel.get_cell(0, 1).style.bg.kind == tui.ColorKind.default_color, "unselected row has default bg")
+  t.assert(str.contains(buf_sel.line_text(0), "ui"), "scroll_offset=1 shows item 1 on row 0")
+  t.assert(str.contains(buf_sel.line_text(1), "tiny"), "scroll_offset=1 shows item 2 on row 1")
+
+  # 3. CJK wide labels right-alignment & clipping + NaN/empty/zero-rect safety
+  zero_f: F64 = 0.0
+  nan_f = zero_f / zero_f
+  cjk_items = [
+    tui.HBarItem { label: "日本語", value: 80.0, detail: "80", color: c0 },
+    tui.HBarItem { label: "漢字テスト", value: nan_f, detail: "NaN", color: c1 }
+  ]
+  b_cjk = tui.Buffer.new(24, 2)
+  tui.draw_hbar_chart(b_cjk, tui.rect_new(0, 0, 24, 2), cjk_items, 100.0, 8, -1, 0)
+  # "日本語" has display width 6 -> right-aligned inside 8 starts at col 2
+  t.assert(b_cjk.get_cell(2, 0).ch == 0x65E5 and b_cjk.get_cell(3, 0).wide_cont, "CJK label right-aligned cleanly")
+  # "漢字テスト" has display width 10 > 8 -> clipped cleanly without orphan wide cell at col 7
+  t.assert(b_cjk.get_cell(6, 1).ch == 0x30B9 and b_cjk.get_cell(7, 1).wide_cont, "oversized CJK label clipped at exact wide boundary")
+
+  empty_items = Array[tui.HBarItem].new()
+  tui.draw_hbar_chart(b_cjk, tui.rect_new(0, 0, 24, 2), empty_items, 0.0, 8)
+  tui.draw_hbar_chart(b_cjk, tui.rect_new(0, 0, 0, 0), items, 0.0, 8)
+  b1 = tui.Buffer.new(1, 1)
+  tui.draw_hbar_chart(b1, tui.rect_new(0, 0, 1, 1), items, 0.0, 4, 0, -5)
+  t.assert(true, "hbar chart edge cases handled cleanly")
+end
+
+def test_stat_card_borders_and_sizes() -> Void
+  accent = tui.color_rgb(56, 189, 248)
+
+  # 1. Standard 22x4 rounded stat card
+  buf = tui.Buffer.new(22, 4)
+  tui.draw_stat_card(buf, tui.rect_new(0, 0, 22, 4), "Files", "1,248", "+42 today", accent)
+  t.assert_eq_i64(buf.get_cell(0, 0).ch.to_i64, 0x256D, "rounded top-left corner")
+  t.assert_eq_i64(buf.get_cell(21, 0).ch.to_i64, 0x256E, "rounded top-right corner")
+  t.assert(buf.get_cell(0, 0).style.fg == accent, "border uses accent color")
+  t.assert(str.contains(buf.line_text(0), " Files "), "top border displays title")
+  t.assert(buf.get_cell(2, 0).style.bold and buf.get_cell(2, 0).style.fg == accent, "title is bold accent")
+  t.assert(str.contains(buf.line_text(1), "1,248"), "row 1 displays metric value")
+  t.assert(buf.get_cell(2, 1).style.bold and buf.get_cell(2, 1).style.fg == accent, "value is bold accent")
+  t.assert(str.contains(buf.line_text(2), "+42 today"), "row 2 displays subtitle")
+  t.assert(buf.get_cell(2, 2).style.dim, "subtitle is dimmed")
+
+  # 2. Compact 3-row card puts value + subtitle inline
+  b3 = tui.Buffer.new(22, 3)
+  tui.draw_stat_card(b3, tui.rect_new(0, 0, 22, 3), "CPU", "42%", "nominal", accent, tui.BorderStyle.single)
+  t.assert_eq_i64(b3.get_cell(0, 0).ch.to_i64, 0x250C, "single border corner")
+  t.assert(str.contains(b3.line_text(1), "42%"), "3-row card shows value")
+  t.assert(str.contains(b3.line_text(1), "nominal"), "3-row card appends subtitle inline")
+
+  # 3. Borderless & 1-row card + CJK clipping + 0x0 / 1x1 safety
+  b_none = tui.Buffer.new(20, 3)
+  tui.draw_stat_card(b_none, tui.rect_new(0, 0, 20, 3), "日本語", "99%", "正常", accent, tui.BorderStyle.none)
+  t.assert(str.contains(b_none.line_text(0), "日本語"), "borderless card draws CJK title")
+  t.assert(str.contains(b_none.line_text(1), "99%"), "borderless card draws value")
+  t.assert(str.contains(b_none.line_text(2), "正常"), "borderless card draws CJK subtitle")
+
+  b_cjk_clip = tui.Buffer.new(10, 3)
+  tui.draw_stat_card(b_cjk_clip, tui.rect_new(0, 0, 10, 3), "日本語タイトル", "100", "", accent)
+  t.assert_eq_i64(b_cjk_clip.get_cell(9, 0).ch.to_i64, 0x256E, "CJK title never overwrites top-right border corner")
+
+  b1 = tui.Buffer.new(1, 1)
+  tui.draw_stat_card(b1, tui.rect_new(0, 0, 1, 1), "T", "1", "s", accent)
+  tui.draw_stat_card(b1, tui.rect_new(0, 0, 0, 0), "T", "1", "s", accent)
+  t.assert(true, "stat card tiny and zero-size rects safe")
+end
+
+def test_key_hints_formatting_and_clipping() -> Void
+  key_st = tui.style_default().with_fg(tui.color_cyan()).with_bold(true)
+  lbl_st = tui.style_default().with_fg(tui.color_white())
+  keys = ["1-4", "/", "j/k", "[q]"]
+  labels = ["Tabs", "Filter", "Move", "Quit"]
+
+  buf = tui.Buffer.new(60, 1)
+  tui.draw_key_hints(buf, tui.rect_new(0, 0, 60, 1), keys, labels, key_st, lbl_st)
+  line = buf.line_text(0)
+  t.assert(str.starts_with(line, "[1-4] Tabs  [/] Filter  [j/k] Move  [q] Quit"), "key hints format keycaps cleanly without double brackets")
+  t.assert(buf.get_cell(0, 0).style == key_st, "keycap '[' uses key_style")
+  t.assert(buf.get_cell(6, 0).style == lbl_st, "label 'Tabs' uses label_style")
+
+  # Narrow clipping & CJK & mismatched lengths & empty/zero rect
+  b_narrow = tui.Buffer.new(12, 1)
+  tui.draw_key_hints(b_narrow, tui.rect_new(0, 0, 12, 1), ["q", "x"], ["終了"], key_st, lbl_st)
+  t.assert(str.starts_with(b_narrow.line_text(0), "[q] 終了"), "CJK key hint renders cleanly and stops at shorter array len")
+
+  empty = Array[String].new()
+  tui.draw_key_hints(b_narrow, tui.rect_new(0, 0, 12, 1), empty, labels, key_st, lbl_st)
+  t.assert_eq_str(b_narrow.line_text(0), "            ", "empty keys clears row with label_style")
+  tui.draw_key_hints(b_narrow, tui.rect_new(0, 0, 0, 0), keys, labels, key_st, lbl_st)
+end
+
+def test_markdown_headings_bullets_code_rules_wrap_scroll() -> Void
+  base_st = tui.style_default()
+  head_st = tui.style_default().with_fg(tui.color_cyan()).with_bold(true)
+  code_st = tui.style_default().with_fg(tui.color_yellow()).with_bg(tui.color_rgb(30, 41, 59))
+
+  md = "# Title\n## Section\nUse `hlc run app.hln` for **fast** builds.\n---\n- First bullet item with wrapping text\n* Second bullet"
+  buf = tui.Buffer.new(28, 8)
+  total = tui.draw_markdown(buf, tui.rect_new(0, 0, 28, 8), md, 0, base_st, head_st, code_st)
+  t.assert(total >= 7, "markdown wraps into at least 7 visual lines")
+
+  # Row 0: H1 heading (bold + underline)
+  t.assert(str.starts_with(buf.line_text(0), "Title"), "row 0 renders H1 text without '# '")
+  t.assert(buf.get_cell(0, 0).style.bold and buf.get_cell(0, 0).style.underline, "H1 has bold+underline")
+
+  # Row 1: H2 heading (bold, no underline)
+  t.assert(str.starts_with(buf.line_text(1), "Section"), "row 1 renders H2 text without '## '")
+  t.assert(buf.get_cell(0, 1).style.bold and !buf.get_cell(0, 1).style.underline, "H2 has bold without underline")
+
+  # Row 2: inline code span preserves code_style including internal spaces
+  t.assert(str.starts_with(buf.line_text(2), "Use hlc run app.hln for"), "row 2 strips backticks cleanly")
+  t.assert(buf.get_cell(4, 2).style == code_st, "'h' in inline code uses code_style")
+  t.assert(buf.get_cell(7, 2).style == code_st, "space inside inline code preserves code_style")
+  t.assert(buf.get_cell(0, 2).style == base_st, "normal text uses base_style")
+
+  # Horizontal rule line uses U+2500 across width
+  found_hr = false
+  found_bullet = false
+  ry: I32 = 0
+  while ry < 8
+    if buf.get_cell(0, ry).ch == 0x2500 and buf.get_cell(27, ry).ch == 0x2500
+      found_hr = true
+    end
+    if buf.get_cell(0, ry).ch == 0x2022
+      found_bullet = true
+    end
+    ry += 1
+  end
+  t.assert(found_hr, "markdown renders full-width horizontal rule")
+  t.assert(found_bullet, "markdown renders bullet marker U+2022")
+
+  # Scrolling shifts view downward cleanly
+  b_scroll = tui.Buffer.new(28, 2)
+  total2 = tui.draw_markdown(b_scroll, tui.rect_new(0, 0, 28, 2), md, 1, base_st, head_st, code_st)
+  t.assert_eq_i64(total2.to_i64, total.to_i64, "scroll does not alter total laid-out line count")
+  t.assert(str.starts_with(b_scroll.line_text(0), "Section"), "scroll=1 places H2 on row 0")
+
+  # CJK display-width wrapping & edge cases (0x0, empty string, 1x1 with wide CJK)
+  b_cjk = tui.Buffer.new(6, 3)
+  cjk_lines = tui.draw_markdown(b_cjk, tui.rect_new(0, 0, 6, 3), "日本語テスト", 0, base_st, head_st, code_st)
+  t.assert_eq_i64(cjk_lines.to_i64, 2, "6 wide CJK chars wrap onto 2 lines in width 6")
+  t.assert_eq_i64(b_cjk.get_cell(0, 0).ch.to_i64, 0x65E5, "row 0 starts with 日")
+  t.assert_eq_i64(b_cjk.get_cell(0, 1).ch.to_i64, 0x30C6, "row 1 starts with テ")
+
+  t.assert_eq_i64(tui.draw_markdown(b_cjk, tui.rect_new(0, 0, 0, 0), md, 0, base_st, head_st, code_st).to_i64, 0, "0x0 returns 0")
+  t.assert_eq_i64(tui.draw_markdown(b_cjk, tui.rect_new(0, 0, 6, 3), "", 0, base_st, head_st, code_st).to_i64, 0, "empty markdown returns 0")
+  b1 = tui.Buffer.new(1, 1)
+  _ = tui.draw_markdown(b1, tui.rect_new(0, 0, 1, 1), "日本語", -2, base_st, head_st, code_st)
+  t.assert(true, "1x1 markdown with wide CJK terminates cleanly")
+end
+
+def test_dep_graph_incoming_outgoing_scroll_and_bounds() -> Void
+  c_a = tui.color_rgb(244, 114, 182)
+  c_b = tui.color_rgb(56, 189, 248)
+  c_c = tui.color_rgb(52, 211, 153)
+  nodes = [
+    tui.TuiGraphNode { label: "NodeA", sublabel: "caller", color: c_a },
+    tui.TuiGraphNode { label: "NodeB", sublabel: "target module", color: c_b },
+    tui.TuiGraphNode { label: "NodeC", sublabel: "日本語", color: c_c }
+  ]
+  edges = [
+    tui.TuiGraphEdge { from_idx: 0, to_idx: 1, kind: "import", weight: 4 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 2, kind: "call", weight: 1 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 0, kind: "", weight: 1 },
+    tui.TuiGraphEdge { from_idx: -1, to_idx: 1, kind: "bad", weight: 9 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 99, kind: "bad", weight: 9 }
+  ]
+  st = tui.style_default()
+  acc = tui.style_default().with_fg(tui.color_cyan())
+
+  buf = tui.Buffer.new(64, 10)
+  tui.draw_dep_graph(buf, tui.rect_new(0, 0, 64, 10), nodes, edges, 1, 0, st, acc)
+  t.assert(str.contains(buf.line_text(0), "[NodeB]") and str.contains(buf.line_text(0), "in:1") and str.contains(buf.line_text(0), "out:2"), "header shows focused node and valid edge counts ignoring OOB edges")
+  t.assert_eq_i64(buf.get_cell(0, 1).ch.to_i64, 0x2500, "row 1 renders horizontal divider")
+  t.assert(str.contains(buf.line_text(2), "INCOMING (1)"), "incoming header rendered")
+  t.assert(str.contains(buf.line_text(3), "[NodeA] --(import x4)--> [NodeB]"), "weighted incoming arrow formatted cleanly")
+  t.assert(str.contains(buf.line_text(5), "OUTGOING (2)"), "outgoing header rendered")
+  t.assert(str.contains(buf.line_text(6), "[NodeB] --(call)--> [NodeC]"), "weight-1 outgoing arrow formatted without x1")
+  t.assert(str.contains(buf.line_text(6), "日本語"), "CJK target sublabel rendered")
+  t.assert(str.contains(buf.line_text(7), "[NodeB] -----> [NodeA]"), "empty-kind arrow renders plain arrow")
+
+  # Verify colored node badge on incoming edge row (row 3: "└─ [NodeA]...")
+  t.assert(buf.get_cell(3, 3).style.fg == c_a and buf.get_cell(3, 3).style.bold, "source node badge uses node color and bold")
+
+  # Verify scrolling + automatic scrollbar in shorter area
+  b_short = tui.Buffer.new(44, 5)
+  tui.draw_dep_graph(b_short, tui.rect_new(0, 0, 44, 5), nodes, edges, 1, 3, st, acc)
+  t.assert(str.contains(b_short.line_text(2), "OUTGOING (2)"), "scroll=3 brings outgoing section to top of body")
+  sb_ch = b_short.get_cell(43, 2).ch
+  t.assert(sb_ch == 0x2588 or sb_ch == 0x2502, "scrollbar rendered on right edge when edges overflow")
+
+  # Edge cases: empty nodes, OOB selected_idx, 0x0 and 1x1 rects
+  empty_nodes = Array[tui.TuiGraphNode].new()
+  empty_edges = Array[tui.TuiGraphEdge].new()
+  b_empty = tui.Buffer.new(20, 4)
+  tui.draw_dep_graph(b_empty, tui.rect_new(0, 0, 20, 4), empty_nodes, empty_edges, 0, 0, st, acc)
+  t.assert(str.contains(b_empty.line_text(0), "(no nodes)"), "empty nodes renders placeholder")
+
+  tui.draw_dep_graph(b_empty, tui.rect_new(0, 0, 20, 4), nodes, edges, -5, -3, st, acc)
+  t.assert(str.contains(b_empty.line_text(0), "[NodeA]"), "negative selected_idx clamps to 0")
+  tui.draw_dep_graph(b_empty, tui.rect_new(0, 0, 20, 4), nodes, edges, 999, 0, st, acc)
+  t.assert(str.contains(b_empty.line_text(0), "[NodeC]"), "oversized selected_idx clamps to last node")
+
+  b1 = tui.Buffer.new(1, 1)
+  tui.draw_dep_graph(b1, tui.rect_new(0, 0, 1, 1), nodes, edges, 0, 0, st, acc)
+  tui.draw_dep_graph(b1, tui.rect_new(0, 0, 0, 0), nodes, edges, 0, 0, st, acc)
+  t.assert(true, "dep graph tiny and zero-size rects safe")
+end
+
+def test_dashboard_virtual_terminal_snapshot() -> Void
+  vt = tui.VirtualTerminal.new(100, 30)
+  buf = vt.buffer()
+  screen = tui.rect_new(0, 0, 100, 30)
+  rows = screen.split_v([
+    tui.constraint_fixed(4),
+    tui.constraint_fixed(4),
+    tui.constraint_fill(1),
+    tui.constraint_fixed(1)
+  ])
+
+  cyan = tui.color_rgb(56, 189, 248)
+  green = tui.color_rgb(52, 211, 153)
+  amber = tui.color_rgb(251, 191, 36)
+
+  kpis = rows[0].split_h([tui.constraint_fill(1), tui.constraint_fill(1), tui.constraint_fill(1)])
+  tui.draw_stat_card(buf, kpis[0], "Files", "142", "+8", cyan)
+  tui.draw_stat_card(buf, kpis[1], "LOC", "38,420", "pure H", green)
+  tui.draw_stat_card(buf, kpis[2], "Tests", "400", "all pass", amber)
+
+  lang_in = tui.draw_box(buf, rows[1], "Languages", tui.BorderStyle.rounded, tui.style_default().with_fg(cyan))
+  tui.draw_stacked_bar(buf, lang_in, [
+    tui.StackedSegment { label: "H", value: 70.0, color: cyan },
+    tui.StackedSegment { label: "C", value: 30.0, color: amber }
+  ], true)
+
+  cols = rows[2].split_h([tui.constraint_percent(50), tui.constraint_fill(1)])
+  left_s = cols[0].split_v([tui.constraint_percent(50), tui.constraint_fill(1)])
+
+  hb_in = tui.draw_box(buf, left_s[0], "Hotspots", tui.BorderStyle.rounded)
+  tui.draw_hbar_chart(buf, hb_in, [
+    tui.HBarItem { label: "widgets.hln", value: 1890.0, detail: "1,890", color: cyan },
+    tui.HBarItem { label: "charts.hln", value: 930.0, detail: "930", color: green }
+  ], 0.0, 12, 0, 0)
+
+  md_in = tui.draw_box(buf, left_s[1], "Notes", tui.BorderStyle.rounded)
+  _ = tui.draw_markdown(
+    buf,
+    md_in,
+    "# Summary\n- Ready for `prism --tui`\n---\nClean snapshot.",
+    0,
+    tui.style_default(),
+    tui.style_default().with_fg(cyan).with_bold(true),
+    tui.style_default().with_fg(amber)
+  )
+
+  dg_in = tui.draw_box(buf, cols[1], "Dependencies", tui.BorderStyle.rounded)
+  tui.draw_dep_graph(
+    buf,
+    dg_in,
+    [
+      tui.TuiGraphNode { label: "prism", sublabel: "CLI", color: amber },
+      tui.TuiGraphNode { label: "hl_tui", sublabel: "TUI", color: cyan }
+    ],
+    [tui.TuiGraphEdge { from_idx: 0, to_idx: 1, kind: "import", weight: 5 }],
+    1,
+    0,
+    tui.style_default(),
+    tui.style_default().with_fg(cyan)
+  )
+
+  tui.draw_key_hints(
+    buf,
+    rows[3],
+    ["1-4", "/", "j/k", "q"],
+    ["Tabs", "Filter", "Move", "Quit"],
+    tui.style_default().with_fg(cyan).with_bold(true),
+    tui.style_default()
+  )
+
+  diff1 = vt.flush()
+  t.assert_eq_i64(vt.frames_rendered.to_i64, 1, "first VirtualTerminal frame flushed")
+  t.assert(diff1.len > 0, "initial flush emits non-empty ANSI diff")
+  t.assert(str.contains(diff1, "38;2;56;189;248"), "ANSI diff emits 24-bit truecolor sequences")
+
+  snap = vt.screen_text()
+  t.assert(str.contains(snap, "38,420"), "snapshot contains KPI card value")
+  t.assert(str.contains(snap, "H 70%"), "snapshot contains stacked bar legend")
+  t.assert(str.contains(snap, "widgets.hln"), "snapshot contains hbar label")
+  t.assert(str.contains(snap, "prism --tui"), "snapshot contains markdown inline code")
+  t.assert(str.contains(snap, "[prism] --(import x5)--> [hl_tui]"), "snapshot contains dep graph arrow")
+  t.assert(str.contains(snap, "[1-4] Tabs  [/] Filter  [j/k] Move  [q] Quit"), "snapshot contains key hints bar")
+
+  # Second identical flush emits zero bytes
+  diff2 = vt.flush()
+  t.assert_eq_str(diff2, "", "unchanged second VirtualTerminal frame produces empty diff")
+end

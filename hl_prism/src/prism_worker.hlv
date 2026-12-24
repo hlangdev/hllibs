@@ -1,0 +1,458 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# HV dual-plane sandboxed source analyzer worker.
+# Runs with zero ambient filesystem, zero network, zero fork/io_uring/memfd.
+# Receives source chunks over HV host IPC and replies with line counts and edges.
+
+import "std/hv" as hv
+import "std/str" as str
+
+meta ScannerWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.jitter_ms < 0.005 and ev.rate_hz > 250000
+      return Action.throttle(ms: 1)
+    end
+    Action.allow
+  end
+
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Unexpected high-entropy payload in analyzer")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("Intent violation inside prism HV worker")
+  end
+end
+
+def w_first_quoted(s: String) -> String
+  dq = str.index_of(s, "\"")
+  if dq != nil
+    rest = s.slice(dq + 1, s.len).to_string
+    ep = str.index_of(rest, "\"")
+    if ep != nil and ep > 0 and ep < 160
+      return str.trim(rest.slice(0, ep).to_string)
+    end
+    return ""
+  end
+  sq = str.index_of(s, "'")
+  if sq != nil
+    rest2 = s.slice(sq + 1, s.len).to_string
+    ep2 = str.index_of(rest2, "'")
+    if ep2 != nil and ep2 > 0 and ep2 < 160
+      return str.trim(rest2.slice(0, ep2).to_string)
+    end
+  end
+  ""
+end
+
+def w_first_angled(s: String) -> String
+  lp = str.index_of(s, "<")
+  if lp == nil
+    return ""
+  end
+  rest = s.slice(lp + 1, s.len).to_string
+  rp = str.index_of(rest, ">")
+  if rp != nil and rp > 0 and rp < 160
+    return str.trim(rest.slice(0, rp).to_string)
+  end
+  ""
+end
+
+def w_take_ident(s: String) -> String
+  t = str.trim(s)
+  i: Usize = 0
+  while i < t.len
+    c = t[i]
+    ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c == 47 or c == 45 or c == 58
+    if !ok
+      break
+    end
+    i += 1
+  end
+  if i == 0 or i > 160
+    return ""
+  end
+  t.slice(0, i).to_string
+end
+
+def w_is_comment(t: String, ck: I32) -> Bool
+  if ck == 1
+    return str.starts_with(t, "//") or str.starts_with(t, "/*") or str.starts_with(t, "*")
+  end
+  if ck == 2
+    return str.starts_with(t, "#")
+  end
+  if ck == 3
+    return str.starts_with(t, "--") or str.starts_with(t, "{-") or str.starts_with(t, "(*")
+  end
+  if ck == 4
+    return str.starts_with(t, ";")
+  end
+  if ck == 5
+    return str.starts_with(t, "<!--")
+  end
+  if ck == 6
+    return str.starts_with(t, "%")
+  end
+  if ck == 7
+    return str.starts_with(t, "!") or str.starts_with(t, "*>")
+  end
+  if ck == 10
+    return str.starts_with(t, ";") or str.starts_with(t, "//")
+  end
+  false
+end
+
+def w_push_edge(edges: Array[String], kind: String, target: String) -> Void
+  if edges.len >= 40
+    return
+  end
+  cleaned = str.replace_all(str.trim(target), "|", "_")
+  cleaned = str.replace_all(cleaned, "\n", "")
+  cleaned = str.replace_all(cleaned, "\r", "")
+  if cleaned.len == 0 or cleaned.len > 140
+    return
+  end
+  row = kind + "|" + cleaned
+  i: Usize = 0
+  while i < edges.len
+    if edges[i] == row
+      return
+    end
+    i += 1
+  end
+  edges.push(row)
+end
+
+def w_extract_edges(t: String, lang_id: I32, edges: Array[String]) -> Void
+  low = str.to_lower(t)
+  if lang_id == 0 or lang_id == 1
+    if str.starts_with(t, "import ")
+      q = w_first_quoted(t)
+      if q != ""
+        w_push_edge(edges, "import", q)
+      else
+        w_push_edge(edges, "import", w_take_ident(t.slice(7, t.len).to_string))
+      end
+    end
+    if str.contains(t, "extern \"C\"") or str.contains(t, "@[opaque")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    if str.contains(t, "hv_os_host_spawn") or str.contains(t, "host_send(") or str.contains(t, "host_recv(") or str.contains(t, "with_intent(")
+      w_push_edge(edges, "ipc", "HV Dual-Plane IPC")
+    end
+    if str.contains(t, "spawn_argv") or str.contains(t, "process.run") or str.contains(t, "process.capture")
+      w_push_edge(edges, "exec", "subprocess")
+    end
+    return
+  end
+  if lang_id == 2
+    if str.starts_with(t, "use ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(4, t.len).to_string))
+    end
+    if str.contains(t, "extern ") or str.contains(t, "@extern")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    return
+  end
+  if lang_id == 3
+    if str.starts_with(t, "import ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(7, t.len).to_string))
+    end
+    if str.contains(t, "extern ")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    if str.contains(t, "uses [")
+      w_push_edge(edges, "ipc", "capability-effect")
+    end
+    return
+  end
+  if lang_id == 4
+    if str.contains(t, "(import ") or str.starts_with(t, "import ")
+      q = w_first_quoted(t)
+      if q != ""
+        w_push_edge(edges, "import", q)
+      else
+        pos = str.index_of(t, "import ")
+        if pos != nil
+          w_push_edge(edges, "import", w_take_ident(t.slice(pos + 7, t.len).to_string))
+        end
+      end
+    end
+    if str.contains(t, "alien-lean") or str.contains(t, "lean ")
+      w_push_edge(edges, "build", "Lean 4")
+    end
+    if str.contains(t, "ffi") or str.contains(t, "extern")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    return
+  end
+  if lang_id == 5
+    if str.starts_with(t, "#include")
+      inc = w_first_quoted(t)
+      if inc == ""
+        inc = w_first_angled(t)
+      end
+      w_push_edge(edges, "include", inc)
+    end
+    if str.starts_with(t, "kernel ") or str.starts_with(t, "vertex ") or str.starts_with(t, "fragment ")
+      w_push_edge(edges, "shader", "GPU pipeline entry")
+    end
+    return
+  end
+  if lang_id == 6 or lang_id == 7 or lang_id == 24 or lang_id == 25 or lang_id == 63 or lang_id == 64 or lang_id == 66
+    if str.starts_with(t, "#include") or str.starts_with(t, "#import ")
+      inc = w_first_quoted(t)
+      if inc == ""
+        inc = w_first_angled(t)
+      end
+      w_push_edge(edges, "include", inc)
+    end
+    if str.contains(t, "extern \"C\"")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    if str.contains(t, "dlopen(") or str.contains(t, "LoadLibrary")
+      w_push_edge(edges, "ffi", "dynamic library")
+    end
+    if str.contains(t, "MTLDevice") or str.contains(t, "newLibraryWith")
+      w_push_edge(edges, "shader", "Metal GPU")
+    end
+    if str.contains(t, "vkCreate") or str.contains(t, "glShaderSource")
+      w_push_edge(edges, "shader", "GPU shader")
+    end
+    return
+  end
+  if lang_id == 8
+    if str.starts_with(t, "use ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(4, t.len).to_string))
+    elsif str.starts_with(t, "pub use ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(8, t.len).to_string))
+    elsif str.starts_with(t, "mod ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(4, t.len).to_string))
+    end
+    if str.contains(t, "extern \"C\"")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    return
+  end
+  if lang_id == 9
+    if str.starts_with(t, "import \"")
+      w_push_edge(edges, "import", w_first_quoted(t))
+    end
+    if str.contains(t, "import \"C\"")
+      w_push_edge(edges, "ffi", "cgo (C ABI)")
+    end
+    return
+  end
+  if lang_id == 10
+    if str.contains(t, "@import(")
+      w_push_edge(edges, "import", w_first_quoted(t))
+    end
+    if str.contains(t, "@cImport") or str.contains(t, "extern \"c\"")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    return
+  end
+  if lang_id == 32 or lang_id == 33 or lang_id == 37 or lang_id == 38 or lang_id == 39
+    if str.contains(t, " from ")
+      fp = str.index_of(t, " from ")
+      if fp != nil
+        w_push_edge(edges, "import", w_first_quoted(t.slice(fp + 6, t.len).to_string))
+      end
+    elsif str.starts_with(t, "import ") or str.contains(t, "require(")
+      w_push_edge(edges, "import", w_first_quoted(t))
+    end
+    if str.contains(t, "fetch(") or str.contains(t, "WebSocket(")
+      w_push_edge(edges, "ipc", "HTTP / WS")
+    end
+    if str.contains(t, "child_process") or str.contains(t, "spawn(")
+      w_push_edge(edges, "exec", "subprocess")
+    end
+    return
+  end
+  if lang_id == 41
+    if str.starts_with(t, "import ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(7, t.len).to_string))
+    elsif str.starts_with(t, "from ") and str.contains(t, " import ")
+      w_push_edge(edges, "import", w_take_ident(t.slice(5, t.len).to_string))
+    end
+    if str.contains(t, "ctypes") or str.contains(t, "cffi")
+      w_push_edge(edges, "ffi", "C ABI")
+    end
+    if str.contains(t, "subprocess.")
+      w_push_edge(edges, "exec", "subprocess")
+    end
+    return
+  end
+  if lang_id == 23 and str.starts_with(t, "import ")
+    tok = w_take_ident(t.slice(7, t.len).to_string)
+    w_push_edge(edges, "import", tok)
+    if tok == "Metal" or tok == "MetalKit"
+      w_push_edge(edges, "shader", "Metal GPU")
+    end
+    return
+  end
+  if lang_id == 75 or lang_id == 76 or lang_id == 77 or lang_id == 49
+    if str.contains(low, "hlc ") or str.contains(low, "hlc\t")
+      w_push_edge(edges, "build", "H (hlc)")
+    end
+    if str.contains(low, "hvc ") or str.contains(low, "hvc\t")
+      w_push_edge(edges, "build", "HV (hvc)")
+    end
+    if str.contains(low, "blood ")
+      w_push_edge(edges, "build", "Blood")
+    end
+    if str.contains(low, "firec") or str.contains(low, "fire build")
+      w_push_edge(edges, "build", "Fire")
+    end
+    if str.contains(low, "alien ") or str.contains(low, "alien-run")
+      w_push_edge(edges, "build", "Alien")
+    end
+    if str.contains(low, "xcrun") and str.contains(low, "metal")
+      w_push_edge(edges, "build", "Metal")
+    end
+    if str.contains(low, "clang") or str.contains(low, "gcc ")
+      w_push_edge(edges, "build", "C / C++")
+    end
+    if str.contains(low, "cargo ") or str.contains(low, "rustc")
+      w_push_edge(edges, "build", "Rust")
+    end
+    if str.contains(low, "go build")
+      w_push_edge(edges, "build", "Go")
+    end
+    if str.contains(low, "zig build")
+      w_push_edge(edges, "build", "Zig")
+    end
+    if str.contains(low, "python")
+      w_push_edge(edges, "build", "Python")
+    end
+    if str.contains(low, "npm ") or str.contains(low, "tsc")
+      w_push_edge(edges, "build", "JavaScript / TypeScript")
+    end
+    return
+  end
+  if str.starts_with(t, "import ") or str.starts_with(t, "require ") or str.starts_with(t, "open ")
+    q = w_first_quoted(t)
+    if q != ""
+      w_push_edge(edges, "import", q)
+    end
+  end
+end
+
+def w_analyze_payload(payload: String) -> String
+  # Format: "<lang_id>|<comment_kind>\n<source>"
+  nl = str.index_of(payload, "\n")
+  if nl == nil
+    return "0|0|0|0\n"
+  end
+  hdr = payload.slice(0, nl).to_string
+  body = ""
+  if nl + 1 < payload.len
+    body = payload.slice(nl + 1, payload.len).to_string
+  end
+
+  parts = str.split(hdr, 124)
+  lang_id: I32 = 0
+  ck: I32 = 0
+  if parts.len >= 2
+    v0 = str.parse_i64(parts[0])
+    if v0 != nil
+      lang_id = v0.to_i32
+    end
+    v1 = str.parse_i64(parts[1])
+    if v1 != nil
+      ck = v1.to_i32
+    end
+  end
+
+  edges = Array[String].new()
+  total: I64 = 0
+  code: I64 = 0
+  comment: I64 = 0
+  blank: I64 = 0
+  in_block = false
+
+  lines = str.split(body, 10)
+  i: Usize = 0
+  while i < lines.len
+    total += 1
+    t = str.trim(lines[i])
+    if t.len == 0
+      blank += 1
+    elsif in_block
+      comment += 1
+      if ck == 1 and str.contains(t, "*/")
+        in_block = false
+      elsif ck == 5 and str.contains(t, "-->")
+        in_block = false
+      elsif ck == 3 and (str.contains(t, "-}") or str.contains(t, "*)") or str.contains(t, "]]"))
+        in_block = false
+      end
+    else
+      if w_is_comment(t, ck)
+        comment += 1
+        if ck == 1 and str.starts_with(t, "/*") and !str.contains(t, "*/")
+          in_block = true
+        elsif ck == 5 and str.starts_with(t, "<!--") and !str.contains(t, "-->")
+          in_block = true
+        elsif ck == 3 and str.starts_with(t, "{-") and !str.contains(t, "-}")
+          in_block = true
+        elsif ck == 3 and str.starts_with(t, "(*") and !str.contains(t, "*)")
+          in_block = true
+        elsif ck == 3 and str.starts_with(t, "--[[") and !str.contains(t, "]]")
+          in_block = true
+        end
+      else
+        code += 1
+        w_extract_edges(t, lang_id, edges)
+      end
+    end
+    i += 1
+  end
+
+  out_parts = Array[String].new()
+  out_parts.push("#{total}|#{code}|#{comment}|#{blank}")
+  j: Usize = 0
+  while j < edges.len
+    out_parts.push(edges[j])
+    j += 1
+  end
+  str.join(out_parts, "\n") + "\n"
+end
+
+def main() -> I32
+  # Verify Target kernel sandbox blocks ambient filesystem and network access.
+  if brk.hv_os_probe_ambient_open("/etc/passwd") == 0
+    return 10
+  end
+  if brk.hv_os_probe_ambient_socket() == 0
+    return 11
+  end
+
+  while true
+    msg_type: U32 = 0
+    rr = hv.host_recv(&msg_type)
+    match rr
+    when .err(_)
+      return 0
+    when .ok(frame_bytes)
+      if msg_type == 99
+        ok_s = "BYE"
+        _ = hv.host_send(100, ok_s.slice(0, ok_s.len))
+        return 0
+      end
+      if msg_type == 1
+        payload = frame_bytes.as_slice.to_string
+        res = w_analyze_payload(payload)
+        if res.len > 60000
+          res = res.slice(0, 60000).to_string
+        end
+        _ = hv.host_send(2, res.slice(0, res.len))
+      else
+        err_s = "ERR|unknown_op"
+        _ = hv.host_send(3, err_s.slice(0, err_s.len))
+      end
+    end
+  end
+  0
+end

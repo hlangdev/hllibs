@@ -900,6 +900,42 @@ def canvas_draw_checkmark(c: Ptr[Canvas], box: Rect, col: Color) -> Void
 end
 
 @[nogc]
+def font_draw_mono_bytes(
+    fe: Ptr[FontEngine],
+    pixels: Ptr[U32],
+    stride: I32,
+    clip: Rect,
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    col: Color
+  ) -> I32
+  font_draw_raw_ex(fe, pixels, stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, true, 0, col)
+end
+
+@[nogc]
+def font_draw_tracked_bytes(
+    fe: Ptr[FontEngine],
+    pixels: Ptr[U32],
+    stride: I32,
+    clip: Rect,
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    mono: Bool,
+    tracking_px: I32,
+    col: Color
+  ) -> I32
+  font_draw_raw_ex(fe, pixels, stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, mono, tracking_px, col)
+end
+
+@[nogc]
 def canvas_draw_text_raw_px(
     c: Ptr[Canvas],
     x: I32,
@@ -914,12 +950,77 @@ def canvas_draw_text_raw_px(
   font_draw_raw(c.font, c.pixels, c.stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, col)
 end
 
+@[nogc]
+def canvas_draw_mono_raw_px(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    col: Color
+  ) -> Void
+  clip = canvas_clip(c)
+  _ = font_draw_raw_ex(c.font, c.pixels, c.stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, true, 0, col)
+end
+
+@[nogc]
+def canvas_draw_tracked_raw_px(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    mono: Bool,
+    tracking_px: I32,
+    col: Color
+  ) -> Void
+  clip = canvas_clip(c)
+  _ = font_draw_raw_ex(c.font, c.pixels, c.stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, mono, tracking_px, col)
+end
+
 def canvas_draw_text_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
   canvas_draw_text_raw_px(c, x, y, text.cstr, text.len, px_size, bold, col)
 end
 
 def canvas_measure_text_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
   font_measure_raw(c.font, text.cstr, text.len, px_size, bold)
+end
+
+def canvas_draw_mono_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
+  canvas_draw_mono_raw_px(c, x, y, text.cstr, text.len, px_size, bold, col)
+end
+
+def canvas_measure_mono_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
+  font_measure_raw_ex(c.font, text.cstr, text.len, px_size, bold, true, 0)
+end
+
+def canvas_draw_tracked_px(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    text: String,
+    px_size: I32,
+    bold: Bool,
+    mono: Bool,
+    tracking_px: I32,
+    col: Color
+  ) -> Void
+  canvas_draw_tracked_raw_px(c, x, y, text.cstr, text.len, px_size, bold, mono, tracking_px, col)
+end
+
+def canvas_measure_tracked_px(
+    c: Ptr[Canvas],
+    text: String,
+    px_size: I32,
+    bold: Bool,
+    mono: Bool,
+    tracking_px: I32
+  ) -> I32
+  font_measure_raw_ex(c.font, text.cstr, text.len, px_size, bold, mono, tracking_px)
 end
 
 def canvas_text_height_px(c: Ptr[Canvas], px_size: I32, bold: Bool) -> I32

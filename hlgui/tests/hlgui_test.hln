@@ -2207,3 +2207,440 @@ def test_adversarial_edge_cases_scale_splits_drag_multiline_popups_and_charts() 
   u.end_frame()
   t.assert(true, "sparkline and plot_lines tolerate NaN, Inf, min==max, and height<=0")
 end
+
+def test_theme_midnight_and_warm_paper() -> Void
+  mid = theme_midnight()
+  paper = theme_warm_paper()
+
+  t.assert(mid.is_dark, "theme_midnight is dark")
+  t.assert_eq(mid.corner_radius, 10, "theme_midnight corner_radius is 10")
+  t.assert_eq(mid.bg.r.to_i32, 0x0B, "theme_midnight bg R")
+  t.assert_eq(mid.bg.g.to_i32, 0x0F, "theme_midnight bg G")
+  t.assert_eq(mid.bg.b.to_i32, 0x19, "theme_midnight bg B")
+  t.assert_eq(mid.panel_bg.r.to_i32, 0x15, "theme_midnight panel_bg R")
+  t.assert_eq(mid.panel_border.r.to_i32, 0x26, "theme_midnight panel_border R")
+  t.assert_eq(mid.text.r.to_i32, 0xF8, "theme_midnight text R")
+  t.assert_eq(mid.accent.r.to_i32, 0x38, "theme_midnight accent R")
+  t.assert_eq(mid.accent_end.r.to_i32, 0x81, "theme_midnight accent_end R")
+
+  t.assert(!paper.is_dark, "theme_warm_paper is light")
+  t.assert_eq(paper.corner_radius, 10, "theme_warm_paper corner_radius is 10")
+  t.assert_eq(paper.bg.r.to_i32, 0xFA, "theme_warm_paper bg R")
+  t.assert_eq(paper.bg.g.to_i32, 0xF7, "theme_warm_paper bg G")
+  t.assert_eq(paper.bg.b.to_i32, 0xF2, "theme_warm_paper bg B")
+  t.assert_eq(paper.panel_bg.r.to_i32, 0xFF, "theme_warm_paper panel_bg R")
+  t.assert_eq(paper.panel_border.r.to_i32, 0xE2, "theme_warm_paper panel_border R")
+  t.assert_eq(paper.text.r.to_i32, 0x1F, "theme_warm_paper text R")
+  t.assert_eq(paper.accent.r.to_i32, 0x2E, "theme_warm_paper accent R")
+  t.assert_eq(paper.accent.g.to_i32, 0x6F, "theme_warm_paper accent G")
+  t.assert_eq(paper.accent.b.to_i32, 0x40, "theme_warm_paper accent B")
+
+  # Verify distinct framebuffers render for midnight vs warm_paper
+  w: I32 = 320
+  h: I32 = 160
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc theme preview fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, mid, inp)
+
+  u.begin_frame(c, mid, inp)
+  u.stat_card("Throughput", "12.4 GB/s", "PCIe Gen4", mid.accent)
+  u.end_frame()
+  copy_fb(snap_px, px, total)
+
+  u.begin_frame(c, paper, inp)
+  u.stat_card("Throughput", "12.4 GB/s", "PCIe Gen4", paper.accent)
+  u.end_frame()
+
+  diff = count_diff_pixels(px, snap_px, w, 0, 0, w, h)
+  t.assert(diff > 40000, "theme_midnight and theme_warm_paper render distinct frames")
+end
+
+def test_stat_card_pill_tag_and_search_input() -> Void
+  w: I32 = 560
+  h: I32 = 260
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc dashboard widgets fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  th = theme_midnight()
+  u = Ui.new(c, th, inp)
+
+  # Baseline empty frame
+  u.begin_frame(c, th, inp)
+  u.end_frame()
+  copy_fb(snap_px, px, total)
+
+  # Frame 1: stat_card + inline pill_tag row + search_input
+  tag1_x = Array[I32].new()
+  tag1_x.push(0)
+  tag2_x = Array[I32].new()
+  tag2_x.push(0)
+  search_r = Array[Rect].new()
+  search_r.push(Rect.new(0, 0, 0, 0))
+  query = ""
+
+  u.begin_frame(c, th, inp)
+  u.stat_card("Active Nodes", "1,024", "+18% vs baseline", color_from_hex(0x38BDF8), 240, 86)
+  card_r = u.last_rect
+  u.hstack(28, 8) do |row|
+    row.pill_tag("Alpha", color_with_alpha(th.accent, 42), th.accent)
+    tag1_x[0] = row.last_rect.x
+    row.pill_tag("Beta", color_with_alpha(th.success, 42), th.success)
+    tag2_x[0] = row.last_rect.x
+  end
+  query = u.search_input("sym_q", query, "Filter symbols...")
+  search_r[0] = u.last_rect
+  u.end_frame()
+
+  t.assert_eq(card_r.w, 240, "stat_card honors explicit width")
+  t.assert_eq(card_r.h, 86, "stat_card honors explicit height")
+  t.assert(tag2_x[0] > tag1_x[0] + 40, "pill_tag advances horizontally inline")
+
+  diff_card = count_diff_pixels(px, snap_px, w, card_r.x, card_r.y, card_r.w, card_r.h)
+  diff_pills = count_diff_pixels(px, snap_px, w, tag1_x[0], 118, 200, 32)
+  sr = search_r[0]
+  diff_search = count_diff_pixels(px, snap_px, w, sr.x, sr.y, sr.w, sr.h)
+  t.assert(diff_card > 12000, "stat_card renders distinct non-background pixels")
+  t.assert(diff_pills > 800, "pill_tag renders distinct pill pixels")
+  t.assert(diff_search > 3000, "search_input renders rounded bar, icon, and placeholder")
+
+  # Frame 2: click search_input and type "prism"
+  inp.clear_frame_edges()
+  inp.mouse_x = sr.x + 80
+  inp.mouse_y = sr.y + sr.h / 2
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  inp.push_text("prism")
+  u.begin_frame(c, th, inp)
+  u.stat_card("Active Nodes", "1,024", "+18% vs baseline", color_from_hex(0x38BDF8), 240, 86)
+  u.hstack(28, 8) do |row|
+    row.pill_tag("Alpha", color_with_alpha(th.accent, 42), th.accent)
+    row.pill_tag("Beta", color_with_alpha(th.success, 42), th.success)
+  end
+  query = u.search_input("sym_q", query, "Filter symbols...")
+  u.end_frame()
+  t.assert_eq_str(query, "prism", "search_input accepts typed text on focus")
+  t.assert(u.cursor_hint == CursorShape.text, "hovering search_input text area sets text cursor")
+
+  # Frame 3: click right clear button to reset search_input
+  inp.clear_frame_edges()
+  inp.mouse_x = sr.x + sr.w - 18
+  inp.mouse_y = sr.y + sr.h / 2
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, th, inp)
+  u.stat_card("Active Nodes", "1,024", "+18% vs baseline", color_from_hex(0x38BDF8), 240, 86)
+  u.hstack(28, 8) do |row|
+    row.pill_tag("Alpha", color_with_alpha(th.accent, 42), th.accent)
+    row.pill_tag("Beta", color_with_alpha(th.success, 42), th.success)
+  end
+  query = u.search_input("sym_q", query, "Filter symbols...")
+  u.end_frame()
+  t.assert_eq_str(query, "", "search_input clear button resets value to empty string")
+end
+
+def test_stacked_bar_and_donut_chart_hover_and_pixels() -> Void
+  w: I32 = 480
+  h: I32 = 320
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc charts2 fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  th = theme_midnight()
+  u = Ui.new(c, th, inp)
+
+  empty_segs = Array[BarSegment].new()
+  segs = [
+    BarSegment.new("H", 50.0, color_from_hex(0x38BDF8)),
+    BarSegment.new("C11", 30.0, color_from_hex(0x818CF8)),
+    BarSegment.new("GLSL", 20.0, color_from_hex(0x34D399))
+  ]
+
+  # Frame 1: empty segments baseline
+  u.begin_frame(c, th, inp)
+  hb_empty = u.stacked_bar(empty_segs, 22)
+  hd_empty = u.donut_chart(empty_segs, 190, 34, "", "")
+  u.end_frame()
+  t.assert_eq(hb_empty, -1, "empty stacked_bar returns -1")
+  t.assert_eq(hd_empty, -1, "empty donut_chart returns -1")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: populated stacked_bar + donut_chart without hover
+  u.begin_frame(c, th, inp)
+  hb0 = u.stacked_bar(segs, 22)
+  bar_r = u.last_rect
+  hd0 = u.donut_chart(segs, 190, 34, "100%", "Indexed")
+  donut_r = u.last_rect
+  u.end_frame()
+  t.assert_eq(hb0, -1, "unhovered stacked_bar returns -1")
+  t.assert_eq(hd0, -1, "unhovered donut_chart returns -1")
+
+  diff_bar = count_diff_pixels(px, snap_px, w, bar_r.x, bar_r.y, bar_r.w, bar_r.h)
+  diff_donut = count_diff_pixels(px, snap_px, w, donut_r.x, donut_r.y, donut_r.w, donut_r.h)
+  t.assert(diff_bar > 5000, "stacked_bar renders distinct colored segment pixels")
+  t.assert(diff_donut > 8000, "donut_chart renders anti-aliased arcs and center labels")
+
+  copy_fb(snap_px, px, total)
+
+  # Frame 3: hover second segment of stacked_bar (50%..80% of bar width)
+  inp.clear_frame_edges()
+  inp.mouse_x = bar_r.x + (bar_r.w * 65) / 100
+  inp.mouse_y = bar_r.y + bar_r.h / 2
+  u.begin_frame(c, th, inp)
+  hb1 = u.stacked_bar(segs, 22)
+  hd1 = u.donut_chart(segs, 190, 34, "100%", "Indexed")
+  u.end_frame()
+  t.assert_eq(hb1, 1, "hovering middle segment of stacked_bar returns index 1")
+  t.assert_eq(hd1, -1, "donut_chart returns -1 when pointer is over stacked_bar")
+  diff_bar_hov = count_diff_pixels(px, snap_px, w, bar_r.x, bar_r.y, bar_r.w, bar_r.h)
+  t.assert(diff_bar_hov > 1000, "hovering stacked_bar visibly highlights hovered segment")
+
+  # Frame 4: hover first slice of donut_chart (3 o'clock is inside 0..50% clockwise from 12 o'clock)
+  cx = donut_r.x + donut_r.w / 2
+  cy = donut_r.y + donut_r.h / 2
+  inp.clear_frame_edges()
+  inp.mouse_x = cx + 72
+  inp.mouse_y = cy
+  u.begin_frame(c, th, inp)
+  _ = u.stacked_bar(segs, 22)
+  hd2 = u.donut_chart(segs, 190, 34, "100%", "Indexed")
+  u.end_frame()
+  t.assert_eq(hd2, 0, "hovering 3 o'clock slice of donut_chart returns index 0")
+  diff_donut_hov = count_diff_pixels(px, snap_px, w, donut_r.x, donut_r.y, donut_r.w, donut_r.h)
+  t.assert(diff_donut_hov > 800, "hovering donut_chart pops and brightens active slice")
+
+  # Frame 5: pointer inside center hole of donut_chart returns -1
+  inp.clear_frame_edges()
+  inp.mouse_x = cx
+  inp.mouse_y = cy
+  u.begin_frame(c, th, inp)
+  _ = u.stacked_bar(segs, 22)
+  hd_hole = u.donut_chart(segs, 190, 34, "100%", "Indexed")
+  u.end_frame()
+  t.assert_eq(hd_hole, -1, "pointer inside donut center hole returns -1")
+
+  # Frame 6: NaN / negative / zero segment values handled cleanly without panic
+  nan_d = 0.0 / 0.0
+  wild_segs = [
+    BarSegment.new("BadNaN", nan_d, rgb(255, 0, 0)),
+    BarSegment.new("Neg", -10.0, rgb(0, 255, 0)),
+    BarSegment.new("Zero", 0.0, rgb(0, 0, 255)),
+    BarSegment.new("Ok", 42.0, rgb(56, 189, 248))
+  ]
+  inp.clear_frame_edges()
+  u.begin_frame(c, th, inp)
+  _ = u.stacked_bar(wild_segs, 18)
+  _ = u.donut_chart(wild_segs, 120, 24, "42", "Valid")
+  u.end_frame()
+  t.assert(true, "stacked_bar and donut_chart tolerate NaN, negative, and zero values")
+end
+
+def test_treemap_and_node_graph_interaction_and_pixels() -> Void
+  w: I32 = 640
+  h: I32 = 520
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc treemap/graph fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  th = theme_warm_paper()
+  u = Ui.new(c, th, inp)
+
+  tm_items = [
+    TreemapItem.new("core/ui.hln", "4.8k LOC", 4800.0, color_from_hex(0x0284C7)),
+    TreemapItem.new("core/canvas.hln", "1.1k LOC", 1100.0, color_from_hex(0x6366F1)),
+    TreemapItem.new("core/font.hln", "810 LOC", 810.0, color_from_hex(0x0D9488)),
+    TreemapItem.new("core/theme.hln", "150 LOC", 150.0, color_from_hex(0xD97706))
+  ]
+
+  g_nodes = [
+    GraphNode.new("n0", "entry", "main.hln", 0.15.to_f32, 0.25.to_f32, color_from_hex(0x38BDF8), 5),
+    GraphNode.new("n1", "ui", "widgets", 0.50.to_f32, 0.50.to_f32, color_from_hex(0x818CF8), 10),
+    GraphNode.new("n2", "canvas", "SDF 2D", 0.85.to_f32, 0.75.to_f32, color_from_hex(0x34D399), 8)
+  ]
+  g_edges = [
+    GraphEdge.new(0, 1, "calls", color_from_hex(0x38BDF8), 3),
+    GraphEdge.new(1, 2, "draws", color_from_hex(0x818CF8), 4),
+    GraphEdge.new(1, 1, "loop", color_from_hex(0xFBBF24), 1),
+    GraphEdge.new(-1, 99, "bad", color_from_hex(0xFF0000), 1)
+  ]
+
+  # Baseline empty frame
+  u.begin_frame(c, th, inp)
+  u.end_frame()
+  copy_fb(snap_px, px, total)
+
+  # Frame 1: render treemap + node_graph without clicks
+  u.begin_frame(c, th, inp)
+  tm_click0 = u.treemap(tm_items, 580, 190, 0)
+  tm_r = u.last_rect
+  ng_click0 = u.node_graph(g_nodes, g_edges, 580, 240, -1)
+  ng_r = u.last_rect
+  u.end_frame()
+  t.assert_eq(tm_click0, -1, "treemap returns -1 without click")
+  t.assert_eq(ng_click0, -1, "node_graph returns -1 without click")
+
+  diff_tm = count_diff_pixels(px, snap_px, w, tm_r.x, tm_r.y, tm_r.w, tm_r.h)
+  diff_ng = count_diff_pixels(px, snap_px, w, ng_r.x, ng_r.y, ng_r.w, ng_r.h)
+  t.assert(diff_tm > 60000, "treemap renders distinct colored tile pixels")
+  t.assert(diff_ng > 20000, "node_graph renders backdrop, edges, arrowheads, and node cards")
+
+  # Frame 2: click largest treemap tile (left side of treemap -> item 0)
+  inp.clear_frame_edges()
+  inp.mouse_x = tm_r.x + 60
+  inp.mouse_y = tm_r.y + 60
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, th, inp)
+  tm_click1 = u.treemap(tm_items, 580, 190, 0)
+  _ = u.node_graph(g_nodes, g_edges, 580, 240, -1)
+  u.end_frame()
+  t.assert_eq(tm_click1, 0, "clicking largest treemap tile returns item index 0")
+
+  copy_fb(snap_px, px, total)
+
+  # Frame 3: click center node of node_graph (x_norm=0.5, y_norm=0.5 -> index 1)
+  inp.clear_frame_edges()
+  inp.mouse_x = ng_r.x + ng_r.w / 2
+  inp.mouse_y = ng_r.y + ng_r.h / 2
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, th, inp)
+  _ = u.treemap(tm_items, 580, 190, 0)
+  ng_click1 = u.node_graph(g_nodes, g_edges, 580, 240, 1)
+  u.end_frame()
+  t.assert_eq(ng_click1, 1, "clicking center node in node_graph returns node index 1")
+
+  # Selecting/hovering a node visibly updates graph highlight/dimming pixels
+  diff_ng_sel = count_diff_pixels(px, snap_px, w, ng_r.x, ng_r.y, ng_r.w, ng_r.h)
+  t.assert(diff_ng_sel > 1500, "selecting node in node_graph updates card glow and edge highlights")
+
+  # Frame 4: empty inputs and NaN coordinates render safely without panic
+  empty_tm = Array[TreemapItem].new()
+  empty_nodes = Array[GraphNode].new()
+  empty_edges = Array[GraphEdge].new()
+  nan_f = (0.0 / 0.0).to_f32
+  nan_nodes = [GraphNode.new("x", "NaN Node", "", nan_f, nan_f, th.accent, 1)]
+  inp.clear_frame_edges()
+  u.begin_frame(c, th, inp)
+  t.assert_eq(u.treemap(empty_tm, 200, 80, -1), -1, "empty treemap returns -1 safely")
+  t.assert_eq(u.node_graph(empty_nodes, empty_edges, 200, 100, -1), -1, "empty node_graph returns -1 safely")
+  t.assert_eq(u.node_graph(nan_nodes, empty_edges, 200, 100, 0), -1, "NaN node coordinates clamped safely")
+  u.end_frame()
+end
+
+def test_extended_theme_presets_and_pixel_parity() -> Void
+  t.assert_eq(theme_preset_count(), 11, "11 total theme presets registered")
+  t.assert_eq(theme_index_from_name("cinema"), 5, "parse cinema theme")
+  t.assert_eq(theme_index_from_name("Bauhaus"), 6, "parse bauhaus case-insensitively")
+  t.assert_eq(theme_index_from_name("swiss"), 6, "parse swiss alias")
+  t.assert_eq(theme_index_from_name("linen"), 7, "parse linen theme")
+  t.assert_eq(theme_index_from_name("espresso"), 7, "parse espresso alias")
+  t.assert_eq(theme_index_from_name("telemetry"), 8, "parse telemetry theme")
+  t.assert_eq(theme_index_from_name("f1"), 8, "parse f1 alias")
+  t.assert_eq(theme_index_from_name("bento"), 9, "parse bento theme")
+  t.assert_eq(theme_index_from_name("monochrome"), 10, "parse monochrome theme")
+  t.assert_eq(theme_index_from_name("leica"), 10, "parse leica alias")
+  t.assert_eq(theme_index_from_name("unknown-theme"), -1, "unknown theme returns -1")
+
+  # Verify Bauhaus sharp corners and light mode, Cinema/Telemetry/Bento/Monochrome dark mode
+  t.assert_eq(theme_bauhaus().corner_radius, 0, "bauhaus uses sharp 0px corners")
+  t.assert(!theme_bauhaus().is_dark, "bauhaus is light theme")
+  t.assert(!theme_linen().is_dark, "linen is light theme")
+  t.assert(theme_cinema().is_dark, "cinema is dark theme")
+  t.assert(theme_telemetry().is_dark, "telemetry is dark theme")
+  t.assert(theme_bento().is_dark, "bento is dark theme")
+  t.assert(theme_monochrome().is_dark, "monochrome is dark theme")
+
+  # Verify all 11 presets round-trip via slug and render distinct pixel frames
+  w: I32 = 360
+  h: I32 = 220
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  prev = t_calloc(total, 4)
+  t.assert(raw != nil and prev != nil, "alloc theme preview fbs")
+  defer t_free(raw)
+  defer t_free(prev)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  prev_px = bitcast[Ptr[U32]](prev)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_cinema(), inp)
+
+  idx: I32 = 5
+  while idx < theme_preset_count()
+    slug = theme_preset_slug(idx)
+    t.assert_eq(theme_index_from_name(slug), idx, "preset slug round-trips")
+    t.assert(theme_preset_name(idx).len > 0, "preset display name non-empty")
+    th = theme_by_index(idx)
+    u.begin_frame(c, th, inp)
+    u.header_bar("H Studio", theme_preset_name(idx)) do |bar|
+      bar.badge("HV", th.success)
+    end
+    u.panel("Telemetry", 110) do |p|
+      p.stat_card("LOC", "218.5k", slug, th.accent, 220, 68)
+    end
+    u.end_frame()
+    if idx > 5
+      diff = count_diff_pixels(px, prev_px, w, 0, 0, w, h)
+      t.assert(diff > 10000, "each extended theme preset renders distinct visual pixels")
+    end
+    copy_fb(prev_px, px, total)
+    idx += 1
+  end
+end

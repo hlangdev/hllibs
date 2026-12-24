@@ -1,0 +1,584 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Interactive repository dashboard showcasing hl_tui's dashboard widgets:
+# draw_stat_card, draw_stacked_bar, draw_hbar_chart, draw_markdown,
+# draw_dep_graph, and draw_key_hints.
+#
+# Usage:
+#   hlc -O2 -I src examples/dashboard_demo.hln -o build/dashboard_demo
+#   ./build/dashboard_demo --snapshot
+#   ./build/dashboard_demo --snapshot --tab=2
+#   ./build/dashboard_demo --plain
+#   ./build/dashboard_demo
+
+import "std/env" as env
+import "std/io" as io
+import "std/unicode" as uni
+import "lib" as tui
+
+class DemoState
+  active_tab: Usize
+  selected_bar: I32
+  bar_scroll: I32
+  selected_node: I32
+  graph_scroll: I32
+  md_scroll: I32
+  md_total_lines: I32
+
+  def initialize()
+    @active_tab = 0
+    @selected_bar = 0
+    @bar_scroll = 0
+    @selected_node = 1
+    @graph_scroll = 0
+    @md_scroll = 0
+    @md_total_lines = 0
+  end
+end
+
+def palette_cyan() -> tui.Color
+  tui.color_rgb(56, 189, 248)
+end
+
+def palette_emerald() -> tui.Color
+  tui.color_rgb(52, 211, 153)
+end
+
+def palette_amber() -> tui.Color
+  tui.color_rgb(251, 191, 36)
+end
+
+def palette_violet() -> tui.Color
+  tui.color_rgb(167, 139, 250)
+end
+
+def palette_rose() -> tui.Color
+  tui.color_rgb(244, 114, 182)
+end
+
+def palette_orange() -> tui.Color
+  tui.color_rgb(251, 146, 60)
+end
+
+def palette_slate() -> tui.Color
+  tui.color_rgb(148, 163, 184)
+end
+
+def build_segments() -> Array[tui.StackedSegment]
+  [
+    tui.StackedSegment { label: "H", value: 62.4, color: palette_cyan() },
+    tui.StackedSegment { label: "C", value: 18.6, color: palette_orange() },
+    tui.StackedSegment { label: "Shell", value: 9.2, color: palette_emerald() },
+    tui.StackedSegment { label: "Markdown", value: 6.3, color: palette_violet() },
+    tui.StackedSegment { label: "TOML", value: 3.5, color: palette_rose() }
+  ]
+end
+
+def build_hbar_items() -> Array[tui.HBarItem]
+  [
+    tui.HBarItem { label: "widgets.hln", value: 1890.0, detail: "1,890 LOC (31%)", color: palette_cyan() },
+    tui.HBarItem { label: "term.hln", value: 1295.0, detail: "1,295 LOC (21%)", color: palette_emerald() },
+    tui.HBarItem { label: "charts.hln", value: 930.0, detail: "  930 LOC (15%)", color: palette_amber() },
+    tui.HBarItem { label: "cell.hln", value: 841.0, detail: "  841 LOC (14%)", color: palette_violet() },
+    tui.HBarItem { label: "layout.hln", value: 415.0, detail: "  415 LOC  (7%)", color: palette_orange() },
+    tui.HBarItem { label: "lib.hln", value: 423.0, detail: "  423 LOC  (7%)", color: palette_rose() },
+    tui.HBarItem { label: "demo.hln", value: 310.0, detail: "  310 LOC  (5%)", color: palette_slate() }
+  ]
+end
+
+def build_graph_nodes() -> Array[tui.TuiGraphNode]
+  [
+    tui.TuiGraphNode { label: "prism", sublabel: "Repo analyzer CLI", color: palette_rose() },
+    tui.TuiGraphNode { label: "hl_tui", sublabel: "Pure-H TUI toolkit", color: palette_cyan() },
+    tui.TuiGraphNode { label: "widgets", sublabel: "Cards, MD, graphs", color: palette_emerald() },
+    tui.TuiGraphNode { label: "charts", sublabel: "Stacked & HBar", color: palette_amber() },
+    tui.TuiGraphNode { label: "cell", sublabel: "2D diff renderer", color: palette_violet() },
+    tui.TuiGraphNode { label: "term", sublabel: "Raw TTY & Virtual", color: palette_orange() },
+    tui.TuiGraphNode { label: "std/unicode", sublabel: "UTF-8 & widths", color: palette_slate() }
+  ]
+end
+
+def build_graph_edges() -> Array[tui.TuiGraphEdge]
+  [
+    tui.TuiGraphEdge { from_idx: 0, to_idx: 1, kind: "import", weight: 6 },
+    tui.TuiGraphEdge { from_idx: 0, to_idx: 6, kind: "import", weight: 2 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 2, kind: "re-export", weight: 15 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 3, kind: "re-export", weight: 5 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 4, kind: "re-export", weight: 8 },
+    tui.TuiGraphEdge { from_idx: 1, to_idx: 5, kind: "re-export", weight: 9 },
+    tui.TuiGraphEdge { from_idx: 2, to_idx: 4, kind: "import", weight: 4 },
+    tui.TuiGraphEdge { from_idx: 2, to_idx: 5, kind: "import", weight: 2 },
+    tui.TuiGraphEdge { from_idx: 2, to_idx: 6, kind: "import", weight: 3 },
+    tui.TuiGraphEdge { from_idx: 3, to_idx: 4, kind: "import", weight: 4 },
+    tui.TuiGraphEdge { from_idx: 3, to_idx: 6, kind: "import", weight: 2 },
+    tui.TuiGraphEdge { from_idx: 4, to_idx: 6, kind: "import", weight: 5 },
+    tui.TuiGraphEdge { from_idx: 5, to_idx: 4, kind: "import", weight: 3 }
+  ]
+end
+
+def sample_markdown() -> String
+  b = io.ByteBuf.new()
+  b.write_str("# Architecture Overview\n")
+  b.write_str("Pure-H terminal UI library using double-buffered `Buffer` diffs and zero external C dependencies.\n")
+  b.write_str("---\n")
+  b.write_str("## Dashboard Widgets\n")
+  b.write_str("- **Stacked Bar**: smooth eighth-block `24-bit` truecolor transitions with legend\n")
+  b.write_str("- **Horizontal Bars**: right-aligned labels, `▏▎▍▌▋▊▉█` precision, row focus\n")
+  b.write_str("- **Dep Graph**: incoming and outgoing module arrows with weighted badges\n")
+  b.write_str("- **Markdown**: headings, bullets, `inline code`, and rules with CJK wrapping\n")
+  b.write_str("---\n")
+  b.write_str("## Quick Verification\n")
+  b.write_str("```\n")
+  b.write_str("make -C hl_tui build test\n")
+  b.write_str("hlc -O2 -I src examples/dashboard_demo.hln -o build/dashboard_demo\n")
+  b.write_str("./build/dashboard_demo --snapshot\n")
+  b.write_str("```\n")
+  b.write_str("* Use `1-4` to switch tabs, `j/k` to navigate items, and `q` to quit.")
+  b.to_string()
+end
+
+def render_dashboard(buf: tui.Buffer, st: DemoState) -> Void
+  buf.clear()
+  screen = tui.rect_new(0, 0, buf.width, buf.height)
+  if screen.is_empty()
+    return
+  end
+
+  root = screen.split_v([
+    tui.constraint_fixed(1),
+    tui.constraint_fixed(4),
+    tui.constraint_fixed(4),
+    tui.constraint_fill(1),
+    tui.constraint_fixed(1)
+  ])
+
+  header_r = root[0]
+  kpi_r = root[1]
+  lang_r = root[2]
+  body_r = root[3]
+  footer_r = root[4]
+
+  # 1. Header bar with brand badge + tabs
+  hdr_bg = tui.color_rgb(15, 23, 42)
+  hdr_base = tui.style_default().with_fg(palette_slate()).with_bg(hdr_bg)
+  hdr_brand = tui.style_default().with_fg(tui.color_rgb(15, 23, 42)).with_bg(palette_cyan()).with_bold(true)
+  tab_active = tui.style_default().with_fg(palette_cyan()).with_bg(tui.color_rgb(30, 41, 59)).with_bold(true)
+
+  buf.fill_rect(header_r.x, header_r.y, header_r.w, 1, tui.cell_blank(hdr_base))
+  brand_w = buf.put_str_clipped(header_r.x, header_r.y, header_r.w, " ◆ hl_tui Dashboard ", hdr_brand)
+  if header_r.w > brand_w + 2
+    tab_rect = tui.rect_new(header_r.x + brand_w + 1, header_r.y, header_r.w - brand_w - 1, 1)
+    tabs = [" 1 Overview ", " 2 Hotspots ", " 3 Dependencies ", " 4 Notes "]
+    tui.draw_tabs(buf, tab_rect, tabs, st.active_tab, hdr_base, tab_active, "│")
+  end
+
+  # 2. Row of 4 KPI Stat Cards
+  kpis = kpi_r.split_h([
+    tui.constraint_fill(1),
+    tui.constraint_fill(1),
+    tui.constraint_fill(1),
+    tui.constraint_fill(1)
+  ])
+  tui.draw_stat_card(buf, kpis[0], "Source Files", "142", "+8 this release", palette_cyan(), tui.BorderStyle.rounded)
+  tui.draw_stat_card(buf, kpis[1], "Lines of Code", "38,420", "94.2% pure H", palette_emerald(), tui.BorderStyle.rounded)
+  tui.draw_stat_card(buf, kpis[2], "Modules", "18", "0 dep cycles", palette_amber(), tui.BorderStyle.rounded)
+  tui.draw_stat_card(buf, kpis[3], "Test Checks", "379 pass", "0 failed · 42ms", palette_violet(), tui.BorderStyle.rounded)
+
+  # 3. Language Composition Stacked Bar
+  box_border = tui.style_default().with_fg(tui.color_rgb(71, 85, 105))
+  lang_inner = tui.draw_box(buf, lang_r, "Language Composition", tui.BorderStyle.rounded, box_border)
+  tui.draw_stacked_bar(buf, lang_inner, build_segments(), true)
+
+  # 4. Active Tab Main Body
+  items = build_hbar_items()
+  nodes = build_graph_nodes()
+  edges = build_graph_edges()
+
+  md_base = tui.style_default()
+  md_heading = tui.style_default().with_fg(palette_cyan()).with_bold(true)
+  md_code = tui.style_default().with_fg(palette_amber()).with_bg(tui.color_rgb(30, 41, 59))
+  graph_accent = tui.style_default().with_fg(palette_cyan())
+
+  if st.active_tab == 0
+    cols = body_r.split_h([tui.constraint_percent(52), tui.constraint_fill(1)])
+    left_rows = cols[0].split_v([tui.constraint_percent(55), tui.constraint_fill(1)])
+    right_rows = cols[1].split_v([tui.constraint_fill(1), tui.constraint_fixed(5)])
+
+    hbar_inner = tui.draw_box(buf, left_rows[0], "Module Size Hotspots", tui.BorderStyle.rounded, box_border)
+    tui.draw_hbar_chart(buf, hbar_inner, items, 0.0, 12, st.selected_bar, st.bar_scroll)
+
+    md_inner = tui.draw_box(buf, left_rows[1], "Repository Notes", tui.BorderStyle.rounded, box_border)
+    st.md_total_lines = tui.draw_markdown(buf, md_inner, sample_markdown(), st.md_scroll, md_base, md_heading, md_code)
+
+    graph_inner = tui.draw_box(buf, right_rows[0], "Dependency Flow", tui.BorderStyle.rounded, box_border)
+    tui.draw_dep_graph(buf, graph_inner, nodes, edges, st.selected_node, st.graph_scroll, tui.style_default(), graph_accent)
+
+    act_inner = tui.draw_box(buf, right_rows[1], "Activity & Coverage", tui.BorderStyle.rounded, box_border)
+    if act_inner.h >= 2
+      act_rows = act_inner.split_v([tui.constraint_fill(1), tui.constraint_fixed(1)])
+      spark_vals = [
+        8.0, 11.0, 14.0, 12.0, 18.0, 22.0, 19.0, 25.0, 31.0, 28.0, 34.0, 39.0,
+        36.0, 42.0, 46.0, 41.0, 49.0, 53.0, 48.0, 56.0, 61.0, 58.0, 64.0, 62.0,
+        68.0, 72.0, 67.0, 74.0, 79.0, 75.0, 82.0, 86.0, 81.0, 88.0, 84.0, 91.0,
+        87.0, 93.0, 89.0, 95.0, 92.0, 97.0, 94.0, 98.0, 96.0, 100.0
+      ]
+      tui.draw_sparkline(buf, act_rows[0], spark_vals, tui.style_default().with_fg(palette_emerald()))
+      tui.draw_gauge(
+        buf,
+        act_rows[1],
+        0.92,
+        "Test Coverage 92%",
+        tui.style_default().with_fg(tui.color_rgb(15, 23, 42)).with_bg(palette_emerald()).with_bold(true),
+        tui.style_default().with_fg(palette_slate())
+      )
+    end
+  elsif st.active_tab == 1
+    hbar_inner = tui.draw_box(buf, body_r, "Module Size & Complexity Hotspots", tui.BorderStyle.rounded, box_border)
+    tui.draw_hbar_chart(buf, hbar_inner, items, 0.0, 16, st.selected_bar, st.bar_scroll)
+  elsif st.active_tab == 2
+    gcols = body_r.split_h([tui.constraint_fixed(24), tui.constraint_fill(1)])
+    n_inner = tui.draw_box(buf, gcols[0], "Modules", tui.BorderStyle.rounded, box_border)
+    n_labels = Array[String].new()
+    ni: Usize = 0
+    while ni < nodes.len
+      n_labels.push(nodes[ni].label)
+      ni += 1
+    end
+    sel_st = tui.style_default().with_fg(tui.color_rgb(240, 246, 255)).with_bg(tui.color_rgb(38, 46, 62)).with_bold(true)
+    tui.draw_list(buf, n_inner, n_labels, st.selected_node, 0, tui.style_default(), sel_st)
+
+    g_inner = tui.draw_box(buf, gcols[1], "Interactive Dependency Visualizer", tui.BorderStyle.rounded, box_border)
+    tui.draw_dep_graph(buf, g_inner, nodes, edges, st.selected_node, st.graph_scroll, tui.style_default(), graph_accent)
+  else
+    md_inner = tui.draw_box(buf, body_r, "Documentation & Notes (Markdown)", tui.BorderStyle.rounded, box_border)
+    st.md_total_lines = tui.draw_markdown(buf, md_inner, sample_markdown(), st.md_scroll, md_base, md_heading, md_code)
+    if st.md_total_lines > md_inner.h and md_inner.w >= 4
+      tui.draw_scrollbar(
+        buf,
+        md_inner,
+        st.md_total_lines.to_usize,
+        md_inner.h.to_usize,
+        st.md_scroll.to_usize,
+        tui.style_default().with_dim(true),
+        tui.style_default().with_fg(palette_cyan())
+      )
+    end
+  end
+
+  # 5. Bottom Key Hints Bar
+  key_st = tui.style_default().with_fg(palette_cyan()).with_bg(tui.color_rgb(30, 41, 59)).with_bold(true)
+  lbl_st = tui.style_default().with_fg(palette_slate()).with_bg(hdr_bg)
+  keys = ["1-4", "Tab", "j/k", "u/d", "q"]
+  labels = ["Tabs", "Next View", "Move", "Scroll", "Quit"]
+  tui.draw_key_hints(buf, footer_r, keys, labels, key_st, lbl_st)
+end
+
+# Render a Buffer row-by-row with 24-bit ANSI SGR styling and trailing newlines,
+# suitable for clean headless snapshot previews without overwriting terminal scrollback.
+def push_u32(out: io.ByteBuf, val: U32) -> Void
+  if val == 0
+    out.write_byte('0')
+    return
+  end
+  tmp: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  n: Usize = 0
+  v = val
+  while v > 0 and n < 16
+    tmp[n] = '0' + (v % 10).to_u8
+    n += 1
+    v /= 10
+  end
+  while n > 0
+    n -= 1
+    out.write_byte(tmp[n])
+  end
+end
+
+def write_sgr(out: io.ByteBuf, st: tui.Style) -> Void
+  out.write_byte(0x1B)
+  out.write_str("[0")
+  if st.bold
+    out.write_str(";1")
+  end
+  if st.dim
+    out.write_str(";2")
+  end
+  if st.italic
+    out.write_str(";3")
+  end
+  if st.underline
+    out.write_str(";4")
+  end
+  if st.reverse
+    out.write_str(";7")
+  end
+  match st.fg.kind
+  when .default_color
+  when .ansi16
+    out.write_byte(';')
+    if st.fg.index < 8
+      push_u32(out, 30 + st.fg.index.to_u32)
+    else
+      push_u32(out, 90 + (st.fg.index - 8).to_u32)
+    end
+  when .indexed256
+    out.write_str(";38;5;")
+    push_u32(out, st.fg.index.to_u32)
+  when .rgb
+    out.write_str(";38;2;")
+    push_u32(out, st.fg.r.to_u32)
+    out.write_byte(';')
+    push_u32(out, st.fg.g.to_u32)
+    out.write_byte(';')
+    push_u32(out, st.fg.b.to_u32)
+  end
+  match st.bg.kind
+  when .default_color
+  when .ansi16
+    out.write_byte(';')
+    if st.bg.index < 8
+      push_u32(out, 40 + st.bg.index.to_u32)
+    else
+      push_u32(out, 100 + (st.bg.index - 8).to_u32)
+    end
+  when .indexed256
+    out.write_str(";48;5;")
+    push_u32(out, st.bg.index.to_u32)
+  when .rgb
+    out.write_str(";48;2;")
+    push_u32(out, st.bg.r.to_u32)
+    out.write_byte(';')
+    push_u32(out, st.bg.g.to_u32)
+    out.write_byte(';')
+    push_u32(out, st.bg.b.to_u32)
+  end
+  out.write_byte('m')
+end
+
+def buffer_to_ansi_lines(buf: tui.Buffer) -> String
+  out = io.ByteBuf.new()
+  tmp: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
+  y: I32 = 0
+  while y < buf.height
+    cur_st = tui.style_default()
+    has_st = false
+    x: I32 = 0
+    while x < buf.width
+      c = buf.get_cell(x, y)
+      if c.wide_cont
+        x += 1
+        next
+      end
+      if !has_st
+        if !c.style.is_default()
+          write_sgr(out, c.style)
+        end
+        cur_st = c.style
+        has_st = true
+      elsif c.style != cur_st
+        write_sgr(out, c.style)
+        cur_st = c.style
+      end
+      n = uni.encode_utf8_lossy(c.ch, &tmp[0], 4)
+      k: Usize = 0
+      while k < n
+        out.write_byte(tmp[k])
+        k += 1
+      end
+      x += 1
+    end
+    if has_st and !cur_st.is_default()
+      out.write_byte(0x1B)
+      out.write_str("[0m")
+    end
+    if y + 1 < buf.height
+      out.write_byte('\n')
+    end
+    y += 1
+  end
+  out.to_string()
+end
+
+def run_snapshot(st: DemoState, plain: Bool) -> Void
+  vt = tui.VirtualTerminal.new(100, 30)
+  render_dashboard(vt.buffer(), st)
+  _ = vt.flush()
+  if plain
+    puts(vt.screen_text())
+  else
+    puts(buffer_to_ansi_lines(vt.front))
+  end
+end
+
+def run_interactive(st: DemoState) -> Void
+  term = tui.Terminal.new()
+  if !term.is_interactive()
+    run_snapshot(st, false)
+    return
+  end
+
+  _ = term.enter_raw_mode()
+  term.enter_alt_screen()
+  term.hide_cursor()
+  defer term.close()
+
+  item_count = build_hbar_items().len.to_i32
+  node_count = build_graph_nodes().len.to_i32
+
+  running = true
+  while running
+    sz = term.size()
+    if term.buffer().width != sz.width or term.buffer().height != sz.height
+      term.back.resize(sz.width, sz.height)
+      term.front.resize(sz.width, sz.height)
+    end
+    render_dashboard(term.buffer(), st)
+    _ = term.flush_diff()
+
+    ev = term.read_event()
+    if ev == nil
+      break
+    end
+    match ev
+    when .key(ke)
+      match ke.code
+      when .escape
+        running = false
+      when .tab
+        st.active_tab = (st.active_tab + 1) % 4
+      when .back_tab
+        st.active_tab = (st.active_tab + 3) % 4
+      when .up
+        if st.active_tab == 2
+          if st.selected_node > 0
+            st.selected_node -= 1
+            st.graph_scroll = 0
+          end
+        elsif st.active_tab == 3
+          if st.md_scroll > 0
+            st.md_scroll -= 1
+          end
+        else
+          if st.selected_bar > 0
+            st.selected_bar -= 1
+            if st.selected_bar < st.bar_scroll
+              st.bar_scroll = st.selected_bar
+            end
+          end
+        end
+      when .down
+        if st.active_tab == 2
+          if st.selected_node + 1 < node_count
+            st.selected_node += 1
+            st.graph_scroll = 0
+          end
+        elsif st.active_tab == 3
+          st.md_scroll += 1
+        else
+          if st.selected_bar + 1 < item_count
+            st.selected_bar += 1
+          end
+        end
+      when .page_up
+        if st.md_scroll > 5
+          st.md_scroll -= 5
+        else
+          st.md_scroll = 0
+        end
+      when .page_down
+        st.md_scroll += 5
+      when .char_key
+        if ke.ctrl and ke.ch == 'c'.to_u32
+          running = false
+        elsif ke.ch == 'q'.to_u32
+          running = false
+        elsif ke.ch == '1'.to_u32
+          st.active_tab = 0
+        elsif ke.ch == '2'.to_u32
+          st.active_tab = 1
+        elsif ke.ch == '3'.to_u32
+          st.active_tab = 2
+        elsif ke.ch == '4'.to_u32
+          st.active_tab = 3
+        elsif ke.ch == 'k'.to_u32
+          if st.active_tab == 2
+            if st.selected_node > 0
+              st.selected_node -= 1
+              st.graph_scroll = 0
+            end
+          elsif st.active_tab == 3
+            if st.md_scroll > 0
+              st.md_scroll -= 1
+            end
+          else
+            if st.selected_bar > 0
+              st.selected_bar -= 1
+              if st.selected_bar < st.bar_scroll
+                st.bar_scroll = st.selected_bar
+              end
+            end
+          end
+        elsif ke.ch == 'j'.to_u32
+          if st.active_tab == 2
+            if st.selected_node + 1 < node_count
+              st.selected_node += 1
+              st.graph_scroll = 0
+            end
+          elsif st.active_tab == 3
+            st.md_scroll += 1
+          else
+            if st.selected_bar + 1 < item_count
+              st.selected_bar += 1
+            end
+          end
+        elsif ke.ch == 'u'.to_u32
+          if st.graph_scroll > 0
+            st.graph_scroll -= 1
+          end
+          if st.md_scroll > 0
+            st.md_scroll -= 1
+          end
+        elsif ke.ch == 'd'.to_u32
+          st.graph_scroll += 1
+          st.md_scroll += 1
+        end
+      else
+      end
+    else
+    end
+  end
+end
+
+def main() -> I32
+  argv = env.args()
+  snapshot = false
+  plain = false
+  st = DemoState.new()
+
+  i: Usize = 1
+  while i < argv.len
+    a = argv[i]
+    if a == "--snapshot"
+      snapshot = true
+    elsif a == "--plain"
+      plain = true
+    elsif a == "--tab=0"
+      st.active_tab = 0
+    elsif a == "--tab=1"
+      st.active_tab = 1
+    elsif a == "--tab=2"
+      st.active_tab = 2
+    elsif a == "--tab=3"
+      st.active_tab = 3
+    end
+    i += 1
+  end
+
+  if snapshot or plain
+    run_snapshot(st, plain)
+  else
+    run_interactive(st)
+  end
+  0
+end

@@ -1,0 +1,990 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Interactive desktop GUI and headless PNG/PPM dashboard for prism powered by
+# hlgui, hlgraphics, hlwin, and hl_image.
+
+import str
+import fs
+import math
+import graph
+import render_svg
+import "hlgraphics/color" as hcol
+import "hlgraphics/font" as hfont
+import "hlgraphics/canvas" as hcan
+import "hlwin/events" as hev
+import "hlwin/window" as hwin
+import "hlgui/ui" as hgui
+import "hl_image/lib" as hlimg
+
+extern "C" def pg_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def pg_free(ptr: Ptr[U8]?) -> Void = "free"
+
+priv def hex_nib(b: U8) -> U32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_u32
+  elsif b >= 'a' and b <= 'f'
+    return (b - 'a').to_u32 + 10
+  elsif b >= 'A' and b <= 'F'
+    return (b - 'A').to_u32 + 10
+  end
+  0
+end
+
+priv def hex_to_color(hex: String) -> hcol.Color
+  if hex.len < 6
+    return hcol.color_from_hex(0x64748B)
+  end
+  off: Usize = 0
+  if hex[0] == 35
+    off = 1
+  end
+  if off + 6 > hex.len
+    return hcol.color_from_hex(0x64748B)
+  end
+  v: U32 = 0
+  i: Usize = 0
+  while i < 6
+    v = (v << 4) | hex_nib(hex[off + i])
+    i += 1
+  end
+  hcol.color_from_hex(v)
+end
+
+priv def lang_color_gui(report: graph.RepoReport, lang_id: I32) -> hcol.Color
+  if lang_id >= 0 and lang_id.to_usize < report.catalog.len
+    return hex_to_color(report.catalog[lang_id.to_usize].color)
+  end
+  hcol.color_from_hex(0x64748B)
+end
+
+priv def lang_text_color_gui(report: graph.RepoReport, lang_id: I32) -> hcol.Color
+  if lang_id >= 0 and lang_id.to_usize < report.catalog.len
+    return hex_to_color(report.catalog[lang_id.to_usize].text_color)
+  end
+  hcol.color_from_hex(0xFFFFFF)
+end
+
+priv def lang_name_gui(report: graph.RepoReport, lang_id: I32) -> String
+  if lang_id >= 0 and lang_id.to_usize < report.catalog.len
+    return report.catalog[lang_id.to_usize].name
+  end
+  "Other"
+end
+
+priv def fmt_bytes_gui(b: I64) -> String
+  if b >= 1048576
+    return "#{b / 1048576}.#{(b % 1048576) / 104858} MB"
+  elsif b >= 1024
+    return "#{b / 1024}.#{(b % 1024) / 102} KB"
+  end
+  "#{b} B"
+end
+
+priv class GuiDirGroup
+  name: String
+  code_lines: I64
+  total_lines: I64
+  files: I64
+  bytes: I64
+  dom_lang: I32
+  dom_code: I64
+
+  def initialize(name: String, dom_lang: I32)
+    @name = name
+    @code_lines = 0
+    @total_lines = 0
+    @files = 0
+    @bytes = 0
+    @dom_lang = dom_lang
+    @dom_code = 0
+  end
+end
+
+priv class GuiState
+  active_tab: I32
+  theme_idx: I32
+  search_query: String
+  selected_treemap: I32
+  selected_node: I32
+  selected_file_row: I32
+  hovered_lang: I32
+  segments: Array[hgui.BarSegment]
+  dir_groups: Array[GuiDirGroup]
+  treemap_items: Array[hgui.TreemapItem]
+  graph_nodes: Array[hgui.GraphNode]
+  graph_edges: Array[hgui.GraphEdge]
+  top_files: Array[graph.FileNode]
+
+  def initialize(initial_tab: I32, theme_idx: I32)
+    t = initial_tab
+    if t < 0 or t > 4
+      t = 0
+    end
+    @active_tab = t
+    ti = theme_idx % hgui.theme_preset_count()
+    if ti < 0
+      ti = ti + hgui.theme_preset_count()
+    end
+    @theme_idx = ti
+    @search_query = ""
+    @selected_treemap = 0
+    @selected_node = 0
+    @selected_file_row = 0
+    @hovered_lang = -1
+    @segments = Array[hgui.BarSegment].new()
+    @dir_groups = Array[GuiDirGroup].new()
+    @treemap_items = Array[hgui.TreemapItem].new()
+    @graph_nodes = Array[hgui.GraphNode].new()
+    @graph_edges = Array[hgui.GraphEdge].new()
+    @top_files = Array[graph.FileNode].new()
+  end
+end
+
+priv def find_gui_group(groups: Array[GuiDirGroup], name: String) -> I32
+  i: Usize = 0
+  while i < groups.len
+    if groups[i].name == name
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+priv def build_gui_state(report: graph.RepoReport, initial_tab: I32, theme_idx: I32) -> GuiState
+  st = GuiState.new(initial_tab, theme_idx)
+
+  # 1. Language segments (top 8 + Other)
+  other_code: I64 = 0
+  i: Usize = 0
+  while i < report.lang_stats.len
+    ls = report.lang_stats[i]
+    if i < 8
+      st.segments.push(hgui.BarSegment {
+        label: lang_name_gui(report, ls.lang_id),
+        value: ls.code_lines.to_f64,
+        col: lang_color_gui(report, ls.lang_id)
+      })
+    else
+      other_code += ls.code_lines
+    end
+    i += 1
+  end
+  if other_code > 0
+    st.segments.push(hgui.BarSegment {
+      label: "Other",
+      value: other_code.to_f64,
+      col: hcol.color_from_hex(0x64748B)
+    })
+  end
+
+  # 2. Top source files sorted descending by code_lines (top 120 for table & fallback graph)
+  all_f = Array[graph.FileNode].new()
+  fi: Usize = 0
+  while fi < report.files.len
+    all_f.push(report.files[fi])
+    fi += 1
+  end
+  fcap: Usize = 120
+  if all_f.len < fcap
+    fcap = all_f.len
+  end
+  a: Usize = 0
+  while a < fcap
+    best = a
+    b = a + 1
+    while b < all_f.len
+      if all_f[b].code_lines > all_f[best].code_lines
+        best = b
+      end
+      b += 1
+    end
+    if best != a
+      tmp = all_f[a]
+      all_f[a] = all_f[best]
+      all_f[best] = tmp
+    end
+    st.top_files.push(all_f[a])
+    a += 1
+  end
+
+  # 3. Directory group aggregation
+  gi: Usize = 0
+  while gi < report.files.len
+    f = report.files[gi]
+    idx = find_gui_group(st.dir_groups, f.dir_group)
+    if idx < 0
+      g = GuiDirGroup.new(f.dir_group, f.lang_id)
+      g.code_lines = f.code_lines
+      g.total_lines = f.total_lines
+      g.files = 1
+      g.bytes = f.bytes
+      g.dom_code = f.code_lines
+      st.dir_groups.push(g)
+    else
+      g = st.dir_groups[idx.to_usize]
+      g.code_lines += f.code_lines
+      g.total_lines += f.total_lines
+      g.files += 1
+      g.bytes += f.bytes
+      if f.code_lines > g.dom_code
+        g.dom_code = f.code_lines
+        g.dom_lang = f.lang_id
+      end
+    end
+    gi += 1
+  end
+
+  # Sort dir_groups descending by code_lines
+  ga: Usize = 0
+  while ga < st.dir_groups.len
+    best = ga
+    gb = ga + 1
+    while gb < st.dir_groups.len
+      if st.dir_groups[gb].code_lines > st.dir_groups[best].code_lines
+        best = gb
+      end
+      gb += 1
+    end
+    if best != ga
+      tmp = st.dir_groups[ga]
+      st.dir_groups[ga] = st.dir_groups[best]
+      st.dir_groups[best] = tmp
+    end
+    ga += 1
+  end
+
+  # 4. Treemap items (top 14 dir groups when >= 4 dirs, else top 12 files)
+  if st.dir_groups.len >= 4
+    tm_cap: Usize = 14
+    if st.dir_groups.len < tm_cap
+      tm_cap = st.dir_groups.len
+    end
+    ti: Usize = 0
+    while ti < tm_cap
+      g = st.dir_groups[ti]
+      st.treemap_items.push(hgui.TreemapItem {
+        label: g.name,
+        subtitle: "#{render_svg.fmt_num(g.code_lines)} LOC · #{g.files} files",
+        value: g.code_lines.to_f64,
+        col: lang_color_gui(report, g.dom_lang)
+      })
+      ti += 1
+    end
+  else
+    tm_cap: Usize = 12
+    if st.top_files.len < tm_cap
+      tm_cap = st.top_files.len
+    end
+    ti: Usize = 0
+    while ti < tm_cap
+      f = st.top_files[ti]
+      st.treemap_items.push(hgui.TreemapItem {
+        label: f.base_name,
+        subtitle: "#{render_svg.fmt_num(f.code_lines)} LOC · #{lang_name_gui(report, f.lang_id)}",
+        value: f.code_lines.to_f64,
+        col: lang_color_gui(report, f.lang_id)
+      })
+      ti += 1
+    end
+  end
+
+  # 5. Interactive dependency graph (top 10 dir groups on spacious elliptic ring, or top 9 files)
+  pi2 = 6.283185307179586
+  if st.dir_groups.len >= 4
+    ncap: Usize = 10
+    if st.dir_groups.len < ncap
+      ncap = st.dir_groups.len
+    end
+    ni: Usize = 0
+    while ni < ncap
+      g = st.dir_groups[ni]
+      ang = -1.57079632679 + (pi2 * ni.to_f64) / ncap.to_f64
+      rx = 0.36
+      ry = 0.34
+      # Keep inner core node centered if >= 6 groups
+      xn = (0.50 + rx * math.cos_f64(ang)).to_f32
+      yn = (0.50 + ry * math.sin_f64(ang)).to_f32
+      if ncap >= 7 and ni == 0
+        xn = 0.50.to_f32
+        yn = 0.50.to_f32
+      elsif ncap >= 7
+        ang2 = -1.57079632679 + (pi2 * (ni - 1).to_f64) / (ncap - 1).to_f64
+        xn = (0.50 + 0.38 * math.cos_f64(ang2)).to_f32
+        yn = (0.50 + 0.36 * math.sin_f64(ang2)).to_f32
+      end
+      st.graph_nodes.push(hgui.GraphNode {
+        id: g.name,
+        label: g.name,
+        sublabel: "#{render_svg.fmt_num(g.code_lines)} LOC · #{lang_name_gui(report, g.dom_lang)}",
+        x_norm: xn,
+        y_norm: yn,
+        col: lang_color_gui(report, g.dom_lang),
+        weight: g.code_lines
+      })
+      ni += 1
+    end
+
+    # Aggregate weighted group edges (top 24 edges to stay crystal-clear)
+    ei: Usize = 0
+    while ei < report.edges.len
+      e = report.edges[ei]
+      if e.from_file_id >= 0 and e.to_file_id >= 0 and e.from_file_id.to_usize < report.files.len and e.to_file_id.to_usize < report.files.len
+        fg = report.files[e.from_file_id.to_usize].dir_group
+        tg = report.files[e.to_file_id.to_usize].dir_group
+        if fg != tg
+          si = find_gui_group(st.dir_groups, fg)
+          di = find_gui_group(st.dir_groups, tg)
+          if si >= 0 and di >= 0 and si.to_usize < ncap and di.to_usize < ncap
+            merged = false
+            mi: Usize = 0
+            while mi < st.graph_edges.len
+              if st.graph_edges[mi].from_idx == si and st.graph_edges[mi].to_idx == di
+                st.graph_edges[mi].weight += 1
+                st.graph_edges[mi].label = "#{e.kind} (#{st.graph_edges[mi].weight})"
+                merged = true
+                break
+              end
+              mi += 1
+            end
+            if !merged and st.graph_edges.len < 24
+              st.graph_edges.push(hgui.GraphEdge {
+                from_idx: si,
+                to_idx: di,
+                label: e.kind,
+                col: lang_color_gui(report, e.from_lang),
+                weight: 1
+              })
+            end
+          end
+        end
+      end
+      ei += 1
+    end
+  else
+    ncap: Usize = 9
+    if st.top_files.len < ncap
+      ncap = st.top_files.len
+    end
+    ni: Usize = 0
+    while ni < ncap
+      f = st.top_files[ni]
+      ang = -1.57079632679 + (pi2 * ni.to_f64) / ncap.to_f64
+      xn = (0.50 + 0.36 * math.cos_f64(ang)).to_f32
+      yn = (0.50 + 0.34 * math.sin_f64(ang)).to_f32
+      st.graph_nodes.push(hgui.GraphNode {
+        id: f.rel_path,
+        label: f.base_name,
+        sublabel: "#{render_svg.fmt_num(f.code_lines)} LOC · #{lang_name_gui(report, f.lang_id)}",
+        x_norm: xn,
+        y_norm: yn,
+        col: lang_color_gui(report, f.lang_id),
+        weight: f.code_lines
+      })
+      ni += 1
+    end
+    ei: Usize = 0
+    while ei < report.edges.len
+      e = report.edges[ei]
+      si: I32 = -1
+      di: I32 = -1
+      k: Usize = 0
+      while k < ncap
+        if st.top_files[k].id == e.from_file_id
+          si = k.to_i32
+        end
+        if st.top_files[k].id == e.to_file_id
+          di = k.to_i32
+        end
+        k += 1
+      end
+      if si >= 0 and di >= 0 and si != di and st.graph_edges.len < 24
+        st.graph_edges.push(hgui.GraphEdge {
+          from_idx: si,
+          to_idx: di,
+          label: e.kind,
+          col: lang_color_gui(report, e.from_lang),
+          weight: 1
+        })
+      end
+      ei += 1
+    end
+  end
+
+  # Auto-select highest-degree node so the dependency graph & inspector open highlighted
+  if st.graph_nodes.len > 0 and st.graph_edges.len > 0
+    best_deg: I64 = -1
+    best_idx: I32 = 0
+    ni: Usize = 0
+    while ni < st.graph_nodes.len
+      deg: I64 = 0
+      ei: Usize = 0
+      while ei < st.graph_edges.len
+        if st.graph_edges[ei].from_idx == ni.to_i32 or st.graph_edges[ei].to_idx == ni.to_i32
+          deg += st.graph_edges[ei].weight
+        end
+        ei += 1
+      end
+      if deg > best_deg
+        best_deg = deg
+        best_idx = ni.to_i32
+      end
+      ni += 1
+    end
+    st.selected_node = best_idx
+  end
+  st
+end
+
+priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState) -> Void
+  # Header Bar
+  sub = "#{render_svg.fmt_num(report.total_files)} files · #{render_svg.fmt_num(report.total_code)} code LOC · #{report.lang_stats.len} languages"
+  u.header_bar("prism — #{report.repo_name}", sub) do |bar|
+    hv_lbl = "Direct"
+    hv_col = hcol.color_from_hex(0xF59E0B)
+    if report.hv_active
+      hv_lbl = "HV Sandbox"
+      hv_col = hcol.color_from_hex(0x10B981)
+    end
+    lic_lbl = report.repo_license
+    if lic_lbl.len > 18
+      lic_lbl = lic_lbl.slice(0, 18).to_string
+    end
+    th_lbl = "Theme: #{hgui.theme_preset_name(st.theme_idx)}"
+    w1 = hcan.canvas_measure_text_px(&bar.canvas, hv_lbl, 12, true) + 26
+    w2 = hcan.canvas_measure_text_px(&bar.canvas, lic_lbl, 12, true) + 26
+    w3 = hcan.canvas_measure_text_px(&bar.canvas, th_lbl, 12, true) + 24
+    if w3 < 96
+      w3 = 96
+    end
+    bar.push_right(w1 + w2 + w3 + 20)
+    bar.badge(hv_lbl, hv_col)
+    bar.badge(lic_lbl, hcol.color_from_hex(0x38BDF8))
+    if bar.compact_button(th_lbl)
+      st.theme_idx = (st.theme_idx + 1) % hgui.theme_preset_count()
+    end
+  end
+
+  # Navigation Tabs
+  tab_names = ["Overview", "Treemap", "Dependency Graph", "Files", "Build & Guard"]
+  st.active_tab = u.tabs(tab_names, st.active_tab)
+
+  avail_w = u.available_width()
+  col_gap: I32 = 14
+
+  # 4 KPI Stat Cards Row (shared across Overview, or compact top metrics)
+  if st.active_tab == 0
+    card_w = (avail_w - col_gap * 3) / 4
+    top_lang_sub = "No languages"
+    if report.lang_stats.len > 0
+      t0 = report.lang_stats[0]
+      top_lang_sub = "#{lang_name_gui(report, t0.lang_id)} (#{render_svg.fmt_pct(t0.code_lines, report.total_code)})"
+    end
+    u.hstack(88, col_gap) do |row|
+      row.stat_card("Source Files", render_svg.fmt_num(report.total_files), "#{fmt_bytes_gui(report.total_bytes)} · #{report.skipped_binaries} bin skipped", hcol.color_from_hex(0x38BDF8), card_w, 86)
+      row.stat_card("Lines of Code", render_svg.fmt_num(report.total_code), "#{render_svg.fmt_num(report.total_lines)} total · #{render_svg.fmt_num(report.total_comment)} comments", hcol.color_from_hex(0x10B981), card_w, 86)
+      row.stat_card("Languages", "#{report.lang_stats.len}", "Lead: #{top_lang_sub}", hcol.color_from_hex(0xF59E0B), card_w, 86)
+      row.stat_card("Dependency Edges", render_svg.fmt_num(report.edges.len.to_i64), "#{report.builds.len} build(s) · #{report.lang_flows.len} cross-lang", hcol.color_from_hex(0xA78BFA), card_w, 86)
+    end
+    u.space(6)
+
+    # Stacked Language Composition Panel
+    u.panel("Language Composition", 132) do |p|
+      hov = p.stacked_bar(st.segments, 22)
+      if hov >= 0
+        st.hovered_lang = hov
+      end
+      p.space(2)
+      p.hstack(26, 6) do |pr|
+        li: Usize = 0
+        while li < report.lang_stats.len and li < 7
+          ls = report.lang_stats[li]
+          pct = render_svg.fmt_pct(ls.code_lines, report.total_code)
+          pr.pill_tag(
+            "#{lang_name_gui(report, ls.lang_id)} #{pct}",
+            lang_color_gui(report, ls.lang_id),
+            lang_text_color_gui(report, ls.lang_id)
+          )
+          li += 1
+        end
+      end
+    end
+    u.space(6)
+
+    # Bottom 2-column visual showcase: Left Donut + Breakdown, Right Treemap + Node Graph
+    rem_h = u.canvas.height - 380
+    if rem_h < 340
+      rem_h = 340
+    end
+    left_w = (avail_w * 37) / 100
+    right_w = avail_w - col_gap - left_w
+
+    u.columns(rem_h, col_gap) do |row|
+      row.panel_w("Language Share", left_w, rem_h) do |p|
+        _ = p.donut_chart(st.segments, 188, 34, render_svg.fmt_num(report.total_code), "code LOC")
+        p.separator()
+        li: Usize = 0
+        while li < report.lang_stats.len and li < 8
+          ls = report.lang_stats[li]
+          pct = render_svg.fmt_pct(ls.code_lines, report.total_code)
+          p.kv_row(
+            lang_name_gui(report, ls.lang_id),
+            "#{render_svg.fmt_num(ls.code_lines)} LOC (#{pct}) · #{ls.files}f",
+            lang_color_gui(report, ls.lang_id)
+          )
+          li += 1
+        end
+      end
+
+      row.panel_w("Module Architecture & Treemap", right_w, rem_h) do |p|
+        inner_w = right_w - 28
+        if inner_w < 300
+          inner_w = 300
+        end
+        top_h = (rem_h - 86) / 2
+        bot_h = rem_h - 86 - top_h
+        if top_h < 130
+          top_h = 130
+        end
+        if bot_h < 130
+          bot_h = 130
+        end
+        clicked_tm = p.treemap(st.treemap_items, inner_w, top_h, st.selected_treemap)
+        if clicked_tm >= 0
+          st.selected_treemap = clicked_tm
+        end
+        p.space(6)
+        clicked_nd = p.node_graph(st.graph_nodes, st.graph_edges, inner_w, bot_h, st.selected_node)
+        if clicked_nd >= 0
+          st.selected_node = clicked_nd
+        end
+      end
+    end
+  elsif st.active_tab == 1
+    # Full Treemap + Inspector Tab
+    body_h = u.canvas.height - 156
+    if body_h < 420
+      body_h = 420
+    end
+    map_w = (avail_w * 70) / 100
+    side_w = avail_w - col_gap - map_w
+
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("Interactive Codebase Treemap (click any tile to inspect)", map_w, body_h) do |p|
+        tm_w = map_w - 28
+        tm_h = body_h - 56
+        if tm_w < 320
+          tm_w = 320
+        end
+        if tm_h < 280
+          tm_h = 280
+        end
+        clicked = p.treemap(st.treemap_items, tm_w, tm_h, st.selected_treemap)
+        if clicked >= 0
+          st.selected_treemap = clicked
+        end
+      end
+
+      row.panel_w("Tile Inspector", side_w, body_h) do |p|
+        idx = st.selected_treemap
+        if st.dir_groups.len >= 4 and idx >= 0 and idx.to_usize < st.dir_groups.len
+          g = st.dir_groups[idx.to_usize]
+          p.stat_card(g.name, render_svg.fmt_num(g.code_lines), "#{g.files} files · #{fmt_bytes_gui(g.bytes)}", lang_color_gui(report, g.dom_lang), side_w - 28, 86)
+          p.space(6)
+          p.kv_row("Lead Language", lang_name_gui(report, g.dom_lang), lang_color_gui(report, g.dom_lang))
+          p.kv_row("Code Share", render_svg.fmt_pct(g.code_lines, report.total_code), u.theme.accent)
+          p.kv_row("Total Lines", render_svg.fmt_num(g.total_lines), u.theme.text)
+          p.separator()
+          p.subheading("Largest Files in #{g.name}")
+          shown = 0
+          fi: Usize = 0
+          while fi < st.top_files.len and shown < 10
+            f = st.top_files[fi]
+            if f.dir_group == g.name
+              p.kv_row(f.base_name, "#{render_svg.fmt_num(f.code_lines)} LOC", lang_color_gui(report, f.lang_id))
+              shown += 1
+            end
+            fi += 1
+          end
+        elsif idx >= 0 and idx.to_usize < st.top_files.len
+          f = st.top_files[idx.to_usize]
+          p.stat_card(f.base_name, render_svg.fmt_num(f.code_lines), f.rel_path, lang_color_gui(report, f.lang_id), side_w - 28, 86)
+          p.space(6)
+          p.kv_row("Language", lang_name_gui(report, f.lang_id), lang_color_gui(report, f.lang_id))
+          p.kv_row("Size", fmt_bytes_gui(f.bytes), u.theme.text)
+          p.kv_row("Comments", "#{f.comment_lines}", u.theme.text_muted)
+          p.kv_row("License", f.license_label, u.theme.success)
+        else
+          p.muted_label("Click a treemap tile to inspect its metrics.")
+        end
+      end
+    end
+  elsif st.active_tab == 2
+    # Full Dependency Graph + Inspector Tab
+    body_h = u.canvas.height - 156
+    if body_h < 420
+      body_h = 420
+    end
+    g_w = (avail_w * 72) / 100
+    side_w = avail_w - col_gap - g_w
+
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("Module Communication & Dependency Graph", g_w, body_h) do |p|
+        cw = g_w - 28
+        ch = body_h - 56
+        if cw < 360
+          cw = 360
+        end
+        if ch < 300
+          ch = 300
+        end
+        clicked = p.node_graph(st.graph_nodes, st.graph_edges, cw, ch, st.selected_node)
+        if clicked >= 0
+          st.selected_node = clicked
+        end
+      end
+
+      row.panel_w("Node Connections", side_w, body_h) do |p|
+        idx = st.selected_node
+        if idx >= 0 and idx.to_usize < st.graph_nodes.len
+          nd = st.graph_nodes[idx.to_usize]
+          p.stat_card(nd.label, render_svg.fmt_num(nd.weight), nd.sublabel, nd.col, side_w - 28, 86)
+          p.space(6)
+          p.subheading("Outgoing Edges")
+          out_n = 0
+          ei: Usize = 0
+          while ei < st.graph_edges.len and out_n < 7
+            e = st.graph_edges[ei]
+            if e.from_idx == idx and e.to_idx >= 0 and e.to_idx.to_usize < st.graph_nodes.len
+              dst = st.graph_nodes[e.to_idx.to_usize]
+              p.kv_row("-> #{dst.label}", "#{e.label}", dst.col)
+              out_n += 1
+            end
+            ei += 1
+          end
+          if out_n == 0
+            p.muted_label("None")
+          end
+          p.separator()
+          p.subheading("Incoming Edges")
+          in_n = 0
+          ei = 0
+          while ei < st.graph_edges.len and in_n < 7
+            e = st.graph_edges[ei]
+            if e.to_idx == idx and e.from_idx >= 0 and e.from_idx.to_usize < st.graph_nodes.len
+              src = st.graph_nodes[e.from_idx.to_usize]
+              p.kv_row("<- #{src.label}", "#{e.label}", src.col)
+              in_n += 1
+            end
+            ei += 1
+          end
+          if in_n == 0
+            p.muted_label("None")
+          end
+        else
+          p.muted_label("Click any node to highlight its edges.")
+        end
+      end
+    end
+  elsif st.active_tab == 3
+    # Searchable Files Table Tab
+    body_h = u.canvas.height - 156
+    if body_h < 420
+      body_h = 420
+    end
+    u.panel("Source File Explorer (Top #{st.top_files.len} by Code LOC)", body_h) do |p|
+      st.search_query = p.search_input("prism_files_search", st.search_query, "Filter files by path or language...")
+      p.space(6)
+      q = str.to_lower(st.search_query)
+      cols = [
+        hgui.TableColumn { title: "Path", width: 460, sortable: true },
+        hgui.TableColumn { title: "Language", width: 140, sortable: true },
+        hgui.TableColumn { title: "Code", width: 110, sortable: true },
+        hgui.TableColumn { title: "Comments", width: 110, sortable: true },
+        hgui.TableColumn { title: "Size", width: 110, sortable: true },
+        hgui.TableColumn { title: "License", width: 150, sortable: true }
+      ]
+      rows = Array[Array[String]].new()
+      fi: Usize = 0
+      while fi < st.top_files.len
+        f = st.top_files[fi]
+        ln = lang_name_gui(report, f.lang_id)
+        if q.len == 0 or str.contains(str.to_lower(f.rel_path), q) or str.contains(str.to_lower(ln), q)
+          rows.push([
+            f.rel_path,
+            ln,
+            "#{f.code_lines}",
+            "#{f.comment_lines}",
+            fmt_bytes_gui(f.bytes),
+            f.license_label
+          ])
+        end
+        fi += 1
+      end
+      tbl_h = body_h - 102
+      if tbl_h < 220
+        tbl_h = 220
+      end
+      res = p.table("prism_files_tbl", cols, rows, st.selected_file_row, tbl_h)
+      st.selected_file_row = res.selected_row
+    end
+  else
+    # Build Systems & Security Guardrails Tab
+    body_h = u.canvas.height - 156
+    if body_h < 420
+      body_h = 420
+    end
+    left_w = (avail_w - col_gap) / 2
+    right_w = avail_w - col_gap - left_w
+
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("Build Systems & Cross-Language Bridges", left_w, body_h) do |p|
+        p.subheading("Detected Build Manifests (#{report.builds.len})")
+        if report.builds.len == 0
+          p.muted_label("No build manifests detected.")
+        else
+          bi: Usize = 0
+          while bi < report.builds.len and bi < 10
+            b = report.builds[bi]
+            p.kv_row(b.system_name, b.manifest_path, u.theme.accent)
+            bi += 1
+          end
+        end
+        p.separator()
+        p.subheading("Language-to-Language Communication (#{report.lang_flows.len})")
+        if report.lang_flows.len == 0
+          p.muted_label("Single-language or isolated module graph.")
+        else
+          lfi: Usize = 0
+          while lfi < report.lang_flows.len and lfi < 10
+            lf = report.lang_flows[lfi]
+            p.kv_row(
+              "#{lang_name_gui(report, lf.from_lang)} -> #{lang_name_gui(report, lf.to_lang)}",
+              "#{lf.kind} (#{lf.count}x)",
+              lang_color_gui(report, lf.from_lang)
+            )
+            lfi += 1
+          end
+        end
+      end
+
+      row.panel_w("HV Sandbox & License Guardrails", right_w, body_h) do |p|
+        hv_s = "Direct in-process"
+        hv_c = u.theme.warning
+        if report.hv_active
+          hv_s = "HV Dual-Plane Sandbox Active"
+          hv_c = u.theme.success
+        end
+        p.kv_row("Execution Isolation", hv_s, hv_c)
+        p.kv_row("License Policy", report.license_policy, u.theme.accent)
+        p.kv_row("Detected Repo License", "#{report.repo_license} (#{report.repo_license_status})", u.theme.text)
+        p.kv_row("Skipped Binaries", "#{report.skipped_binaries}", u.theme.text_muted)
+        p.kv_row("Rejected Licenses", "#{report.rejected_licenses}", u.theme.danger)
+        p.separator()
+        p.subheading("Guard Log (#{report.rejected.len} entries)")
+        if report.rejected.len == 0
+          p.muted_label("Zero skipped or rejected files recorded.")
+        else
+          ri: Usize = 0
+          while ri < report.rejected.len and ri < 12
+            rj = report.rejected[ri]
+            p.kv_row("[#{rj.category}] #{rj.rel_path}", rj.reason, u.theme.text_muted)
+            ri += 1
+          end
+        end
+      end
+    end
+  end
+end
+
+priv def save_canvas_image(c: Ptr[hcan.Canvas], out_path: String) -> Bool
+  if str.ends_with(str.to_lower(out_path), ".png")
+    w = c.width.to_u32
+    h = c.height.to_u32
+    n = (c.width.to_i64 * c.height.to_i64).to_usize
+    rgba = Array[U8].new()
+    i: Usize = 0
+    while i < n
+      px = c.pixels[i]
+      rgba.push(((px >> 16) & 0xFF).to_u8)
+      rgba.push(((px >> 8) & 0xFF).to_u8)
+      rgba.push((px & 0xFF).to_u8)
+      rgba.push(255)
+      i += 1
+    end
+    img_res = hlimg.from_rgba(w, h, rgba.as_slice)
+    match img_res
+    when .ok(img)
+      enc_res = hlimg.encode_png(img)
+      match enc_res
+      when .ok(bytes)
+        return fs.write_bytes(out_path, bytes.as_slice)
+      when .err(_)
+        return false
+      end
+    when .err(_)
+      return false
+    end
+  end
+  hcan.canvas_save_ppm(c, out_path)
+end
+
+def parse_theme_arg(name: String) -> I32
+  hgui.theme_index_from_name(name)
+end
+
+def theme_help_list() -> String
+  hgui.theme_list_help()
+end
+
+def render_gui_screenshot_theme(
+  report: graph.RepoReport,
+  out_path: String,
+  width: I32,
+  height: I32,
+  active_tab: I32,
+  theme_idx: I32
+) -> Bool
+  w = width
+  h = height
+  if w < 800
+    w = 800
+  end
+  if h < 540
+    h = 540
+  end
+  raw_opt = pg_calloc((w.to_i64 * h.to_i64).to_usize, 4)
+  if raw_opt == nil
+    return false
+  end
+  defer pg_free(raw_opt)
+
+  fe = hfont.font_engine_empty()
+  _ = hfont.font_engine_init(&fe)
+  defer hfont.font_engine_close(&fe)
+
+  st = build_gui_state(report, active_tab, theme_idx)
+  inp = hgui.InputState.new()
+  c = hcan.canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
+  hcan.canvas_set_font(&c, &fe)
+  th = hgui.theme_by_index(st.theme_idx)
+
+  u = hgui.Ui.new(c, th, inp)
+  # Render two frames so immediate-mode layout state settles cleanly
+  f: I32 = 0
+  while f < 2
+    u.begin_frame(c, th, inp)
+    render_gui_dashboard(u, report, st)
+    u.end_frame()
+    f += 1
+  end
+  save_canvas_image(&u.canvas, out_path)
+end
+
+def render_gui_screenshot(
+  report: graph.RepoReport,
+  out_path: String,
+  width: I32,
+  height: I32,
+  active_tab: I32,
+  dark_mode: Bool
+) -> Bool
+  t_idx: I32 = 2
+  if !dark_mode
+    t_idx = 3
+  end
+  render_gui_screenshot_theme(report, out_path, width, height, active_tab, t_idx)
+end
+
+def run_gui_interactive_theme(
+  report: graph.RepoReport,
+  width: I32,
+  height: I32,
+  initial_tab: I32,
+  theme_idx: I32
+) -> I32
+  w = width
+  h = height
+  if w < 900
+    w = 900
+  end
+  if h < 600
+    h = 600
+  end
+
+  fe = hfont.font_engine_empty()
+  _ = hfont.font_engine_init(&fe)
+  defer hfont.font_engine_close(&fe)
+
+  win = hwin.window_empty()
+  title = "prism — #{report.repo_name}"
+  if !hwin.window_open(&win, title.cstr, w, h, hev.DisplayBackend.auto)
+    puts("prism: no Wayland or X11 display available (use --gui-screenshot <file.png> for headless rendering)")
+    return 1
+  end
+  defer hwin.window_close(&win)
+
+  st = build_gui_state(report, initial_tab, theme_idx)
+  inp = hgui.InputState.new()
+
+  pb0 = hwin.window_pixel_buffer(&win)
+  p0_opt = pb0.pixels
+  if p0_opt == nil
+    return 1
+  end
+  c0 = hcan.canvas_init(p0_opt, pb0.width, pb0.height)
+  hcan.canvas_set_font(&c0, &fe)
+  th0 = hgui.theme_by_index(st.theme_idx)
+  u = hgui.Ui.new(c0, th0, inp)
+  win_ptr = &win
+  u.set_clipboard_hooks(
+    fn(s: String) -> Void do
+      _ = hwin.window_set_clipboard(win_ptr, s)
+    end,
+    fn() -> String do
+      hwin.window_get_clipboard(win_ptr)
+    end
+  )
+
+  frames: I32 = 0
+  while !hwin.window_is_closed(&win)
+    if hwin.window_needs_redraw(&win) or frames < 2
+      th = hgui.theme_by_index(st.theme_idx)
+      inp.sync_from_win(hwin.window_input(&win))
+      pb = hwin.window_pixel_buffer(&win)
+      px_opt = pb.pixels
+      if px_opt != nil
+        c = hcan.canvas_init(px_opt, pb.width, pb.height)
+        hcan.canvas_set_font(&c, &fe)
+        u.begin_frame(c, th, inp)
+        render_gui_dashboard(u, report, st)
+        u.end_frame()
+        hwin.window_set_cursor(&win, u.cursor_hint)
+        _ = hwin.window_present(&win)
+        frames += 1
+      end
+    end
+
+    hwin.window_begin_frame_input(&win)
+    _ = hwin.window_pump_events(&win, 16)
+    cur_in = hwin.window_input(&win)
+    if cur_in.escape_pressed
+      break
+    end
+  end
+  0
+end
+
+def run_gui_interactive(
+  report: graph.RepoReport,
+  width: I32,
+  height: I32,
+  initial_tab: I32,
+  dark_mode: Bool
+) -> I32
+  t_idx: I32 = 2
+  if !dark_mode
+    t_idx = 3
+  end
+  run_gui_interactive_theme(report, width, height, initial_tab, t_idx)
+end

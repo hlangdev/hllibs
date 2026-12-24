@@ -14,10 +14,84 @@ import "widgets_ext" as wx
 type TableColumn = wx.TableColumn
 type TableResult = wx.TableResult
 type ToastKind = wx.ToastKind
+type BarSegment = wx.BarSegment
+type TreemapItem = wx.TreemapItem
+type GraphNode = wx.GraphNode
+type GraphEdge = wx.GraphEdge
+
+@[nogc]
+def theme_midnight() -> Theme
+  th.theme_midnight()
+end
+
+@[nogc]
+def theme_warm_paper() -> Theme
+  th.theme_warm_paper()
+end
 
 @[nogc]
 def theme_high_contrast() -> Theme
   th.theme_high_contrast()
+end
+
+@[nogc]
+def theme_cinema() -> Theme
+  th.theme_cinema()
+end
+
+@[nogc]
+def theme_bauhaus() -> Theme
+  th.theme_bauhaus()
+end
+
+@[nogc]
+def theme_linen() -> Theme
+  th.theme_linen()
+end
+
+@[nogc]
+def theme_telemetry() -> Theme
+  th.theme_telemetry()
+end
+
+@[nogc]
+def theme_bento() -> Theme
+  th.theme_bento()
+end
+
+@[nogc]
+def theme_monochrome() -> Theme
+  th.theme_monochrome()
+end
+
+@[nogc]
+def theme_preset_count() -> I32
+  th.theme_preset_count()
+end
+
+@[nogc]
+def theme_by_index(idx: I32) -> Theme
+  th.theme_by_index(idx)
+end
+
+def theme_preset_name(idx: I32) -> String
+  th.theme_preset_name(idx)
+end
+
+def theme_preset_slug(idx: I32) -> String
+  th.theme_preset_slug(idx)
+end
+
+def theme_index_from_name(name: String) -> I32
+  th.theme_index_from_name(name)
+end
+
+def theme_by_name(name: String) -> Theme
+  th.theme_by_name(name)
+end
+
+def theme_list_help() -> String
+  th.theme_list_help()
 end
 
 @[nogc]
@@ -1177,19 +1251,35 @@ class Ui
     end
   end
 
+  def theme_radius(max_rad: I32) -> I32
+    r = @theme.corner_radius
+    if r < 0
+      r = 0
+    end
+    if r > max_rad
+      r = max_rad
+    end
+    r
+  end
+
   def header_bar(title: String, subtitle: String) -> Void
     r = self.allocate(0, 56)
-    canvas_fill_shadow(&@canvas, r, 12, 8, 3, @theme.shadow)
+    hdr_rad = self.theme_radius(14)
+    if @theme.corner_radius >= 10 and hdr_rad < 12
+      hdr_rad = 12
+    end
+    canvas_fill_shadow(&@canvas, r, hdr_rad, 8, 3, @theme.shadow)
     canvas_fill_rounded_gradient(
-      &@canvas, r, 12,
+      &@canvas, r, hdr_rad,
       @theme.panel_header_bg, @theme.panel_bg,
       false, 1, @theme.panel_border, @theme.panel_highlight
     )
 
     # Gradient H brand emblem pill
     logo = Rect.new(r.x + 12, r.y + 10, 36, 36)
+    logo_rad = self.theme_radius(9)
     canvas_fill_rounded_gradient(
-      &@canvas, logo, 9,
+      &@canvas, logo, logo_rad,
       @theme.accent, @theme.accent_end,
       true, 0, @theme.accent, rgba(255, 255, 255, 70)
     )
@@ -1229,14 +1319,22 @@ class Ui
     r = self.allocate(bw, 28)
     bg = color_with_alpha(tint, 32)
     bdr = color_with_alpha(tint, 110)
-    canvas_fill_rounded_rect(&@canvas, r, 14, bg, 1, bdr)
+    badge_rad: I32 = 14
+    if @theme.corner_radius <= 0
+      badge_rad = 0
+    elsif @theme.corner_radius < 6
+      badge_rad = @theme.corner_radius
+    end
+    canvas_fill_rounded_rect(&@canvas, r, badge_rad, bg, 1, bdr)
     canvas_fill_circle(&@canvas, r.x + 11, r.y + r.h / 2, 3, tint)
     canvas_draw_text_px(&@canvas, r.x + 19, r.y + (r.h - th) / 2 + 1, text, 12, true, @theme.text)
   end
 
   def tabs(labels: Array[String], active_idx: I32) -> I32
     r = self.allocate(0, 40)
-    canvas_fill_rounded_rect(&@canvas, r, 10, @theme.input_bg, 1, @theme.panel_border)
+    outer_rad = self.theme_radius(10)
+    inner_rad = self.theme_radius(7)
+    canvas_fill_rounded_rect(&@canvas, r, outer_rad, @theme.input_bg, 1, @theme.panel_border)
     n = labels.len.to_i32
     if n <= 0
       return active_idx
@@ -1269,14 +1367,14 @@ class Ui
       is_sel = (i == next_active)
       if is_sel
         canvas_fill_rounded_gradient(
-          &@canvas, tr, 7,
+          &@canvas, tr, inner_rad,
           @theme.accent, @theme.accent_end,
           true, 0, @theme.accent, rgba(255, 255, 255, 65)
         )
         # Active indicator bar along bottom edge
         canvas_fill_rect(&@canvas, Rect.new(tr.x + 8, tr.y + tr.h - 2, tr.w - 16, 2), @theme.accent_text)
       elsif hovered
-        canvas_fill_rounded_rect(&@canvas, tr, 7, @theme.surface_hover, 0, @theme.surface_hover)
+        canvas_fill_rounded_rect(&@canvas, tr, inner_rad, @theme.surface_hover, 0, @theme.surface_hover)
       end
 
       lbl = labels[i.to_usize]
@@ -1741,7 +1839,7 @@ class Ui
       border = @theme.accent
     end
 
-    canvas_fill_rounded_gradient(&@canvas, r, self.scaled_i32(8), top_c, bot_c, false, 1, border, @theme.panel_highlight)
+    canvas_fill_rounded_gradient(&@canvas, r, self.scaled_i32(self.theme_radius(8)), top_c, bot_c, false, 1, border, @theme.panel_highlight)
     tx = r.x + (r.w - tw) / 2
     ty = r.y + (r.h - th) / 2 + 1
     canvas_draw_text_px(&@canvas, tx, ty, text, fpx, true, @theme.text)
@@ -1784,7 +1882,7 @@ class Ui
     if hovered or @focused_id == id
       border = @theme.accent
     end
-    canvas_fill_rounded_rect(&@canvas, r, 7, fill, 1, border)
+    canvas_fill_rounded_rect(&@canvas, r, self.theme_radius(7), fill, 1, border)
     canvas_draw_text_px(&@canvas, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2 + 1, text, 12, true, @theme.text)
     clicked
   end
@@ -1825,7 +1923,7 @@ class Ui
       c1 = color_lerp(@theme.accent_end, rgb(255, 255, 255), 0.14.to_f32)
     end
 
-    canvas_fill_rounded_gradient(&@canvas, r, 8, c0, c1, true, 0, c0, rgba(255, 255, 255, 75))
+    canvas_fill_rounded_gradient(&@canvas, r, self.theme_radius(8), c0, c1, true, 0, c0, rgba(255, 255, 255, 75))
     tx = r.x + (r.w - tw) / 2
     ty = r.y + (r.h - th) / 2 + 1
     canvas_draw_text_px(&@canvas, tx, ty, text, 14, true, @theme.accent_text)
@@ -4229,6 +4327,1082 @@ class Ui
       @theme.text_muted
     )
     @last_rect = r
+  end
+
+  def stat_card(title: String, value: String, subtitle: String, accent: Color, w: I32 = 0, h: I32 = 86) -> Void
+    ch = h
+    if ch < 44
+      ch = 44
+    end
+    r = self.allocate(w, ch)
+    rad = @theme.corner_radius
+    if rad > r.h / 2
+      rad = r.h / 2
+    end
+    hovered = self.is_hovered(r)
+    bdr = @theme.panel_border
+    if hovered
+      bdr = color_lerp(@theme.panel_border, accent, 0.55.to_f32)
+    end
+
+    canvas_fill_shadow(&@canvas, r, rad, 10, 4, @theme.shadow)
+    canvas_fill_rounded_gradient(
+      &@canvas, r, rad,
+      @theme.panel_header_bg, @theme.panel_bg,
+      false, 1, bdr, @theme.panel_highlight
+    )
+
+    self.push_clip(Rect.new(r.x + 1, r.y + 1, r.w - 2, r.h - 2))
+
+    # Subtle colored top hairline accent
+    top_bar_w = r.w - rad * 2
+    if top_bar_w > 12
+      canvas_fill_rect(&@canvas, Rect.new(r.x + rad, r.y + 1, top_bar_w, 2), color_with_alpha(accent, 110))
+    end
+
+    # Crisp colored left vertical accent pill bar
+    bar_pad: I32 = 12
+    if r.h < 60
+      bar_pad = 8
+    end
+    bar_h = r.h - bar_pad * 2
+    if bar_h > 4
+      accent_top = color_lerp(accent, rgb(255, 255, 255), 0.22.to_f32)
+      canvas_fill_rounded_gradient(
+        &@canvas,
+        Rect.new(r.x + 10, r.y + bar_pad, 4, bar_h),
+        2,
+        accent_top,
+        accent,
+        false,
+        0,
+        accent,
+        rgba(0, 0, 0, 0)
+      )
+    end
+
+    text_x = r.x + 24
+    text_w = (r.x + r.w - 14) - text_x
+    if text_w > 8
+      self.push_clip(Rect.new(text_x, r.y + 4, text_w, r.h - 8))
+
+      # Muted uppercase title
+      title_up = wx.ui_ascii_upper_string(title)
+      title_y = r.y + 11
+      if r.h < 72
+        title_y = r.y + 7
+      end
+      if title_up.len > 0
+        canvas_draw_text_px(&@canvas, text_x, title_y, title_up, 11, true, @theme.text_muted)
+      end
+
+      # Large bold metric value (auto-fit font bucket to card height and width)
+      val_px: I32 = 24
+      if r.h < 76
+        val_px = 18
+      end
+      if r.h < 58
+        val_px = 14
+      end
+      if val_px == 24 and canvas_measure_text_px(&@canvas, value, 24, true) > text_w
+        val_px = 18
+      end
+      if val_px == 18 and canvas_measure_text_px(&@canvas, value, 18, true) > text_w
+        val_px = 16
+      end
+      if val_px == 16 and canvas_measure_text_px(&@canvas, value, 16, true) > text_w
+        val_px = 14
+      end
+      val_y = r.y + 29
+      if r.h < 76
+        val_y = r.y + 23
+      end
+      if title_up.len == 0
+        val_y = r.y + 14
+      end
+      canvas_draw_text_px(&@canvas, text_x, val_y, value, val_px, true, @theme.text)
+
+      # Subtle subtitle below value
+      if subtitle.len > 0 and r.h >= 66
+        sub_y = r.y + r.h - 23
+        if sub_y < val_y + 22
+          sub_y = val_y + 22
+        end
+        canvas_draw_text_px(&@canvas, text_x, sub_y, subtitle, 12, false, @theme.text_muted)
+      end
+
+      self.pop_clip()
+    end
+
+    self.pop_clip()
+    @last_rect = r
+  end
+
+  def pill_tag(text: String, bg: Color, fg: Color) -> Void
+    fpx = self.scaled_i32(12)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, true)
+    th = canvas_text_height_px(&@canvas, fpx, true)
+    pad_x = self.scaled_i32(10)
+    bw = tw + pad_x * 2
+    bh = self.scaled_i32(24)
+    r = self.allocate(bw, bh)
+    bdr = color_with_alpha(fg, 76)
+    if bg.a == 255
+      bdr = color_lerp(bg, fg, 0.24.to_f32)
+    end
+    canvas_fill_rounded_rect(&@canvas, r, r.h / 2, bg, 1, bdr)
+    if r.w > 6 and r.h > 4
+      self.push_clip(Rect.new(r.x + 4, r.y + 1, r.w - 8, r.h - 2))
+      canvas_draw_text_px(&@canvas, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2 + 1, text, fpx, true, fg)
+      self.pop_clip()
+    end
+    @last_rect = r
+  end
+
+  def stacked_bar(segments: Array[BarSegment], h: I32 = 22) -> I32
+    bh = h
+    if bh < 8
+      bh = 8
+    end
+    r = self.allocate(0, bh)
+    spans = wx.compute_stacked_bar_spans(r, segments)
+    if spans.len == 0
+      rad = r.h / 2
+      if rad > 11
+        rad = 11
+      end
+      canvas_fill_rounded_rect(&@canvas, r, rad, @theme.input_bg, 1, @theme.panel_border)
+      @last_rect = r
+      return -1
+    end
+
+    hovered_idx: I32 = -1
+    if self.is_hovered(r)
+      hovered_idx = wx.hit_test_stacked_bar(spans, @input.mouse_x)
+      if hovered_idx >= 0
+        @cursor_hint = CursorShape.pointer
+      end
+    end
+
+    sep_col = @theme.panel_bg
+    wx.draw_stacked_bar_spans_nogc(&@canvas, r, spans.as_slice.ptr, spans.len, hovered_idx, sep_col, @theme.input_bg)
+    @last_rect = r
+    hovered_idx
+  end
+
+  def donut_chart(
+      segments: Array[BarSegment],
+      diameter: I32 = 190,
+      thickness: I32 = 34,
+      center_title: String = "",
+      center_sub: String = ""
+    ) -> I32
+    diam = diameter
+    if diam < 48
+      diam = 48
+    end
+    lf = self.current_layout()
+    alloc_w = diam
+    if lf.dir == LayoutDir.vertical and self.available_width() > diam
+      alloc_w = 0
+    end
+    r = self.allocate(alloc_w, diam)
+
+    cx_f = r.x.to_f64 + r.w.to_f64 * 0.5
+    cy_f = r.y.to_f64 + r.h.to_f64 * 0.5
+    pop_px: F64 = 4.0
+    r_out = diam.to_f64 * 0.5 - pop_px - 2.0
+    if r_out < 16.0
+      r_out = 16.0
+    end
+    thick_f = thickness.to_f64
+    if thick_f < 6.0
+      thick_f = 6.0
+    end
+    if thick_f > r_out - 10.0
+      thick_f = r_out - 10.0
+    end
+    r_in = r_out - thick_f
+    if r_in < 6.0
+      r_in = 6.0
+    end
+
+    arcs = wx.compute_donut_arcs(segments)
+    hovered_idx: I32 = -1
+    if arcs.len > 0 and self.is_hovered(r)
+      hovered_idx = wx.hit_test_donut_arcs(arcs, cx_f, cy_f, r_in, r_out, pop_px, @input.mouse_x, @input.mouse_y)
+      if hovered_idx >= 0
+        @cursor_hint = CursorShape.pointer
+      end
+    end
+
+    if arcs.len > 0
+      wx.draw_donut_ring_nogc(
+        &@canvas,
+        arcs.as_slice.ptr,
+        arcs.len,
+        cx_f,
+        cy_f,
+        r_in,
+        r_out,
+        pop_px,
+        hovered_idx,
+        @theme.surface,
+        @theme.panel_bg
+      )
+    else
+      dummy = Array[wx.ArcSpan].new()
+      wx.draw_donut_ring_nogc(
+        &@canvas,
+        dummy.as_slice.ptr,
+        0,
+        cx_f,
+        cy_f,
+        r_in,
+        r_out,
+        pop_px,
+        -1,
+        @theme.surface,
+        @theme.panel_bg
+      )
+    end
+
+    # Crisp centered value + subtitle inside the donut hole
+    hole_w = (r_in * 2.0).to_i32 - 12
+    hole_h = (r_in * 2.0).to_i32 - 10
+    if hole_w > 16 and hole_h > 14 and (center_title.len > 0 or center_sub.len > 0)
+      cx_i = (cx_f + 0.5).to_i32
+      cy_i = (cy_f + 0.5).to_i32
+      hole_clip = Rect.new(cx_i - hole_w / 2, cy_i - hole_h / 2, hole_w, hole_h)
+      self.push_clip(hole_clip)
+
+      t_px: I32 = 24
+      if hole_w < 84 or canvas_measure_text_px(&@canvas, center_title, 24, true) > hole_w
+        t_px = 18
+      end
+      if t_px == 18 and (hole_w < 64 or canvas_measure_text_px(&@canvas, center_title, 18, true) > hole_w)
+        t_px = 16
+      end
+      if t_px == 16 and canvas_measure_text_px(&@canvas, center_title, 16, true) > hole_w
+        t_px = 14
+      end
+      if t_px == 14 and canvas_measure_text_px(&@canvas, center_title, 14, true) > hole_w
+        t_px = 12
+      end
+
+      s_px: I32 = 12
+      if canvas_measure_text_px(&@canvas, center_sub, 12, false) > hole_w
+        s_px = 11
+      end
+      if s_px == 11 and canvas_measure_text_px(&@canvas, center_sub, 11, false) > hole_w
+        s_px = 10
+      end
+
+      if center_title.len > 0 and center_sub.len > 0
+        tw = canvas_measure_text_px(&@canvas, center_title, t_px, true)
+        th = canvas_text_height_px(&@canvas, t_px, true)
+        sw = canvas_measure_text_px(&@canvas, center_sub, s_px, false)
+        sh = canvas_text_height_px(&@canvas, s_px, false)
+        block_h = th + 2 + sh
+        y0 = cy_i - block_h / 2
+        canvas_draw_text_px(&@canvas, cx_i - tw / 2, y0, center_title, t_px, true, @theme.text)
+        canvas_draw_text_px(&@canvas, cx_i - sw / 2, y0 + th + 2, center_sub, s_px, false, @theme.text_muted)
+      elsif center_title.len > 0
+        tw = canvas_measure_text_px(&@canvas, center_title, t_px, true)
+        th = canvas_text_height_px(&@canvas, t_px, true)
+        canvas_draw_text_px(&@canvas, cx_i - tw / 2, cy_i - th / 2 + 1, center_title, t_px, true, @theme.text)
+      else
+        sw = canvas_measure_text_px(&@canvas, center_sub, s_px, false)
+        sh = canvas_text_height_px(&@canvas, s_px, false)
+        canvas_draw_text_px(&@canvas, cx_i - sw / 2, cy_i - sh / 2 + 1, center_sub, s_px, false, @theme.text_muted)
+      end
+      self.pop_clip()
+    end
+
+    @last_rect = r
+    hovered_idx
+  end
+
+  def treemap(items: Array[TreemapItem], w: I32, h: I32, selected: I32 = -1) -> I32
+    ch = h
+    if ch < 32
+      ch = 32
+    end
+    outer = self.allocate(w, ch)
+    rad = @theme.corner_radius
+    if rad > outer.h / 2
+      rad = outer.h / 2
+    end
+    canvas_fill_rounded_rect(&@canvas, outer, rad, @theme.input_bg, 1, @theme.panel_border)
+
+    pad: I32 = 4
+    inner = Rect.new(outer.x + pad, outer.y + pad, outer.w - pad * 2, outer.h - pad * 2)
+    if inner.w <= 2 or inner.h <= 2
+      @last_rect = outer
+      return -1
+    end
+
+    tiles = wx.compute_treemap_tiles(inner, items)
+    clicked_idx: I32 = -1
+    self.push_clip(inner)
+
+    ti: Usize = 0
+    while ti < tiles.len
+      tile = tiles[ti]
+      orig = tile.orig_idx
+      item = items[orig.to_usize]
+      raw_r = tile.rect
+      gap_x: I32 = 2
+      gap_y: I32 = 2
+      if raw_r.w < 10
+        gap_x = 1
+      end
+      if raw_r.w < 5
+        gap_x = 0
+      end
+      if raw_r.h < 10
+        gap_y = 1
+      end
+      if raw_r.h < 5
+        gap_y = 0
+      end
+      tr = Rect.new(raw_r.x + gap_x, raw_r.y + gap_y, raw_r.w - gap_x * 2, raw_r.h - gap_y * 2)
+      if tr.w > 0 and tr.h > 0
+        hov = self.is_hovered(tr)
+        if hov
+          @cursor_hint = CursorShape.pointer
+          if @input.mouse_pressed
+            clicked_idx = orig
+          end
+        end
+        is_sel = (orig == selected)
+
+        # Tile fill with subtle top lift and bottom dark scrim for crisp white text contrast
+        top_c = color_lerp(item.col, rgb(10, 14, 24), 0.14.to_f32)
+        bot_c = color_lerp(item.col, rgb(8, 12, 22), 0.56.to_f32)
+        if hov
+          top_c = color_lerp(item.col, rgb(255, 255, 255), 0.16.to_f32)
+          bot_c = color_lerp(item.col, rgb(12, 16, 28), 0.42.to_f32)
+        elsif is_sel
+          top_c = color_lerp(item.col, rgb(255, 255, 255), 0.10.to_f32)
+        end
+
+        bw: I32 = 1
+        bdr = color_lerp(item.col, rgb(255, 255, 255), 0.28.to_f32)
+        if is_sel
+          bw = 2
+          bdr = rgb(255, 255, 255)
+        elsif hov
+          bw = 2
+          bdr = color_lerp(item.col, rgb(255, 255, 255), 0.72.to_f32)
+        end
+        tile_rad: I32 = 6
+        if tr.w < 16 or tr.h < 16
+          tile_rad = 3
+        end
+        canvas_fill_rounded_gradient(&@canvas, tr, tile_rad, top_c, bot_c, false, bw, bdr, rgba(255, 255, 255, 42))
+
+        if is_sel and tr.w > 10 and tr.h > 10
+          ring_r = Rect.new(tr.x + 2, tr.y + 2, tr.w - 4, tr.h - 4)
+          canvas_fill_rounded_rect(&@canvas, ring_r, tile_rad - 1, rgba(0, 0, 0, 0), 1, color_with_alpha(@theme.accent, 210))
+        end
+
+        # Clipped title + sublabel with graceful ellipsis truncation
+        if tr.w >= 34 and tr.h >= 20
+          text_avail_w = tr.w - 14
+          self.push_clip(Rect.new(tr.x + 6, tr.y + 4, tr.w - 12, tr.h - 8))
+          lpx: I32 = 11
+          if tr.w >= 90 and tr.h >= 44
+            lpx = 13
+          end
+          lh = canvas_text_height_px(&@canvas, lpx, true)
+          ly = tr.y + 7
+          lbl_fit = wx.truncate_text_to_width(&@canvas, item.label, lpx, true, text_avail_w)
+          canvas_draw_text_px(&@canvas, tr.x + 8, ly + 1, lbl_fit, lpx, true, rgba(0, 0, 0, 150))
+          canvas_draw_text_px(&@canvas, tr.x + 8, ly, lbl_fit, lpx, true, rgb(255, 255, 255))
+
+          if item.subtitle.len > 0 and tr.w >= 48 and tr.h >= 42
+            sy = ly + lh + 2
+            sub_fit = wx.truncate_text_to_width(&@canvas, item.subtitle, 11, false, text_avail_w)
+            canvas_draw_text_px(&@canvas, tr.x + 8, sy + 1, sub_fit, 11, false, rgba(0, 0, 0, 140))
+            canvas_draw_text_px(&@canvas, tr.x + 8, sy, sub_fit, 11, false, rgba(241, 245, 249, 225))
+          end
+          self.pop_clip()
+        end
+      end
+      ti += 1
+    end
+
+    self.pop_clip()
+    @last_rect = outer
+    clicked_idx
+  end
+
+  def node_graph(
+      nodes: Array[GraphNode],
+      edges: Array[GraphEdge],
+      w: I32,
+      h: I32,
+      selected: I32 = -1
+    ) -> I32
+    ch = h
+    if ch < 60
+      ch = 60
+    end
+    outer = self.allocate(w, ch)
+    rad = @theme.corner_radius
+    if rad > outer.h / 2
+      rad = outer.h / 2
+    end
+    canvas_fill_shadow(&@canvas, outer, rad, 8, 3, @theme.shadow)
+    canvas_fill_rounded_rect(&@canvas, outer, rad, @theme.input_bg, 1, @theme.panel_border)
+
+    inner = Rect.new(outer.x + 1, outer.y + 1, outer.w - 2, outer.h - 2)
+    if inner.w <= 4 or inner.h <= 4
+      @last_rect = outer
+      return -1
+    end
+
+    self.push_clip(inner)
+
+    # Subtle dot-grid backdrop
+    dot_col = color_with_alpha(@theme.panel_border, 125)
+    if !@theme.is_dark
+      dot_col = color_with_alpha(@theme.panel_border, 170)
+    end
+    wx.draw_dot_grid(&@canvas, inner, 20, dot_col)
+
+    n = nodes.len
+    node_rects = Array[Rect].new()
+    max_card_w: I32 = 210
+    if inner.w - 24 < max_card_w
+      max_card_w = inner.w - 24
+    end
+    if max_card_w < 72
+      max_card_w = 72
+    end
+
+    ni: Usize = 0
+    while ni < n
+      nd = nodes[ni]
+      lw = canvas_measure_text_px(&@canvas, nd.label, 12, true)
+      sw: I32 = 0
+      if nd.sublabel.len > 0
+        sw = canvas_measure_text_px(&@canvas, nd.sublabel, 10, false)
+      end
+      tw = lw
+      if sw > tw
+        tw = sw
+      end
+      cw = tw + 34
+      if cw < 96
+        cw = 96
+      end
+      if cw > max_card_w
+        cw = max_card_w
+      end
+      card_h: I32 = 32
+      if nd.sublabel.len > 0
+        card_h = 42
+      end
+
+      xn = nd.x_norm
+      yn = nd.y_norm
+      if !wx.is_finite_f32(xn)
+        xn = 0.5.to_f32
+      elsif xn < 0.0.to_f32
+        xn = 0.0.to_f32
+      elsif xn > 1.0.to_f32
+        xn = 1.0.to_f32
+      end
+      if !wx.is_finite_f32(yn)
+        yn = 0.5.to_f32
+      elsif yn < 0.0.to_f32
+        yn = 0.0.to_f32
+      elsif yn > 1.0.to_f32
+        yn = 1.0.to_f32
+      end
+
+      pad_x = cw / 2 + 12
+      pad_y = card_h / 2 + 12
+      if pad_x * 2 > inner.w
+        pad_x = inner.w / 2
+      end
+      if pad_y * 2 > inner.h
+        pad_y = inner.h / 2
+      end
+      span_x = inner.w - pad_x * 2
+      span_y = inner.h - pad_y * 2
+      cx = inner.x + pad_x + (span_x.to_f32 * xn + 0.5.to_f32).to_i32
+      cy = inner.y + pad_y + (span_y.to_f32 * yn + 0.5.to_f32).to_i32
+      nx0 = cx - cw / 2
+      ny0 = cy - card_h / 2
+      if nx0 < inner.x + 6
+        nx0 = inner.x + 6
+      elsif nx0 + cw > inner.x + inner.w - 6
+        nx0 = inner.x + inner.w - 6 - cw
+      end
+      if ny0 < inner.y + 6
+        ny0 = inner.y + 6
+      elsif ny0 + card_h > inner.y + inner.h - 6
+        ny0 = inner.y + inner.h - 6 - card_h
+      end
+      node_rects.push(Rect.new(nx0, ny0, cw, card_h))
+      ni += 1
+    end
+
+    # Hit-test nodes top-down (last drawn wins if overlapping)
+    hovered_idx: I32 = -1
+    clicked_idx: I32 = -1
+    if n > 0
+      hi: I32 = n.to_i32 - 1
+      while hi >= 0
+        if self.is_hovered(node_rects[hi.to_usize])
+          hovered_idx = hi
+          @cursor_hint = CursorShape.pointer
+          if @input.mouse_pressed
+            clicked_idx = hi
+          end
+          break
+        end
+        hi -= 1
+      end
+    end
+
+    focus_idx = hovered_idx
+    if focus_idx < 0 and selected >= 0 and selected < n.to_i32
+      focus_idx = selected
+    end
+    has_focus = focus_idx >= 0
+
+    connected = Array[Bool].new()
+    ni = 0
+    while ni < n
+      connected.push(ni.to_i32 == focus_idx)
+      ni += 1
+    end
+
+    if has_focus
+      ei: Usize = 0
+      while ei < edges.len
+        e = edges[ei]
+        if e.from_idx >= 0 and e.from_idx < n.to_i32 and e.to_idx >= 0 and e.to_idx < n.to_i32
+          if e.from_idx == focus_idx or e.to_idx == focus_idx
+            connected[e.from_idx.to_usize] = true
+            connected[e.to_idx.to_usize] = true
+          end
+        end
+        ei += 1
+      end
+    end
+
+    # Two-pass directed edge rendering: pass 0 = dimmed/non-incident, pass 1 = highlighted/active
+    pass: I32 = 0
+    while pass < 2
+      ei: Usize = 0
+      while ei < edges.len
+        e = edges[ei]
+        if e.from_idx >= 0 and e.from_idx < n.to_i32 and e.to_idx >= 0 and e.to_idx < n.to_i32
+          is_inc = !has_focus or e.from_idx == focus_idx or e.to_idx == focus_idx
+          want_pass: I32 = 0
+          if is_inc
+            want_pass = 1
+          end
+          if want_pass == pass
+            ecol = e.col
+            thick = 1.7.to_f32
+            if e.weight > 1
+              extra = (e.weight - 1).to_f32 * 0.15.to_f32
+              if extra > 0.9.to_f32
+                extra = 0.9.to_f32
+              end
+              thick = thick + extra
+            end
+            if has_focus
+              if is_inc
+                ecol = color_lerp(e.col, rgb(255, 255, 255), 0.14.to_f32)
+                thick = thick + 0.6.to_f32
+              else
+                ecol = color_with_alpha(e.col, 48)
+                thick = 1.2.to_f32
+              end
+            else
+              ecol = color_with_alpha(e.col, 185)
+            end
+
+            mid_x: I32 = 0
+            mid_y: I32 = 0
+            drew = false
+            if e.from_idx == e.to_idx
+              wx.draw_self_loop_canvas(&@canvas, node_rects[e.from_idx.to_usize], thick, ecol, &mid_x, &mid_y)
+              drew = true
+            else
+              drew = wx.draw_directed_edge_canvas(
+                &@canvas,
+                node_rects[e.from_idx.to_usize],
+                node_rects[e.to_idx.to_usize],
+                0.0.to_f32,
+                thick,
+                ecol,
+                &mid_x,
+                &mid_y
+              )
+            end
+
+            if drew and e.label.len > 0 and is_inc
+              elw = canvas_measure_text_px(&@canvas, e.label, 10, false)
+              elh = canvas_text_height_px(&@canvas, 10, false)
+              show_edge_lbl = true
+              if e.from_idx != e.to_idx
+                fr = node_rects[e.from_idx.to_usize]
+                tr_n = node_rects[e.to_idx.to_usize]
+                dx_g = (tr_n.x + tr_n.w / 2) - (fr.x + fr.w / 2)
+                if dx_g < 0
+                  dx_g = 0 - dx_g
+                end
+                dy_g = (tr_n.y + tr_n.h / 2) - (fr.y + fr.h / 2)
+                if dy_g < 0
+                  dy_g = 0 - dy_g
+                end
+                gap_x = dx_g - (fr.w + tr_n.w) / 2
+                gap_y = dy_g - (fr.h + tr_n.h) / 2
+                clear_gap = gap_x
+                if gap_y > clear_gap
+                  clear_gap = gap_y
+                end
+                if clear_gap < elw + 22
+                  show_edge_lbl = false
+                end
+              end
+              if show_edge_lbl
+                pill_r = Rect.new(mid_x - (elw + 10) / 2, mid_y - (elh + 4) / 2, elw + 10, elh + 4)
+                pill_bg = color_with_alpha(@theme.panel_bg, 228)
+                pill_bdr = color_with_alpha(e.col, 120)
+                canvas_fill_rounded_rect(&@canvas, pill_r, pill_r.h / 2, pill_bg, 1, pill_bdr)
+                canvas_draw_text_px(&@canvas, pill_r.x + 5, pill_r.y + 2, e.label, 10, false, @theme.text_muted)
+              end
+            end
+          end
+        end
+        ei += 1
+      end
+      pass += 1
+    end
+
+    # Render rounded pill node cards on top of edges
+    ni = 0
+    while ni < n
+      idx = ni.to_i32
+      nd = nodes[ni]
+      nr = node_rects[ni]
+      is_sel = (idx == selected)
+      is_hov = (idx == hovered_idx)
+      is_rel = !has_focus or connected[ni]
+
+      card_rad: I32 = 10
+      if card_rad > nr.h / 2
+        card_rad = nr.h / 2
+      end
+
+      if is_sel or is_hov
+        glow_r = Rect.new(nr.x - 2, nr.y - 2, nr.w + 4, nr.h + 4)
+        canvas_fill_rounded_rect(&@canvas, glow_r, card_rad + 2, color_with_alpha(nd.col, 52), 0, nd.col)
+      end
+      canvas_fill_shadow(&@canvas, nr, card_rad, 6, 3, @theme.shadow)
+
+      top_c = @theme.panel_header_bg
+      bot_c = @theme.panel_bg
+      if is_sel
+        top_c = color_lerp(@theme.panel_header_bg, nd.col, 0.24.to_f32)
+        bot_c = color_lerp(@theme.panel_bg, nd.col, 0.14.to_f32)
+      elsif is_hov
+        top_c = color_lerp(@theme.panel_header_bg, nd.col, 0.16.to_f32)
+        bot_c = color_lerp(@theme.panel_bg, nd.col, 0.08.to_f32)
+      elsif !is_rel
+        top_c = color_lerp(@theme.panel_bg, @theme.input_bg, 0.45.to_f32)
+        bot_c = top_c
+      end
+
+      bw: I32 = 1
+      bdr = @theme.panel_border
+      if is_sel
+        bw = 2
+        bdr = nd.col
+      elsif is_hov
+        bw = 2
+        bdr = color_lerp(nd.col, rgb(255, 255, 255), 0.35.to_f32)
+      elsif has_focus and is_rel
+        bdr = color_with_alpha(nd.col, 170)
+      end
+
+      canvas_fill_rounded_gradient(&@canvas, nr, card_rad, top_c, bot_c, false, bw, bdr, @theme.panel_highlight)
+
+      # Glowing colored status dot
+      dot_x = nr.x + 13
+      dot_y = nr.y + nr.h / 2
+      dot_col_n = nd.col
+      if !is_rel
+        dot_col_n = color_with_alpha(nd.col, 100)
+      else
+        canvas_fill_circle(&@canvas, dot_x, dot_y, 7, color_with_alpha(nd.col, 48))
+      end
+      canvas_fill_circle(&@canvas, dot_x, dot_y, 4, dot_col_n)
+
+      # Clipped node title + sublabel
+      tx = nr.x + 24
+      tw_avail = (nr.x + nr.w - 8) - tx
+      if tw_avail > 8
+        self.push_clip(Rect.new(tx, nr.y + 3, tw_avail, nr.h - 6))
+        title_col = @theme.text
+        sub_col = @theme.text_muted
+        if !is_rel
+          title_col = color_lerp(@theme.text_muted, @theme.panel_bg, 0.25.to_f32)
+          sub_col = color_lerp(@theme.text_muted, @theme.panel_bg, 0.40.to_f32)
+        end
+        if nd.sublabel.len > 0
+          lh = canvas_text_height_px(&@canvas, 12, true)
+          sh = canvas_text_height_px(&@canvas, 10, false)
+          bh_t = lh + 1 + sh
+          ty0 = nr.y + (nr.h - bh_t) / 2 + 1
+          lbl_fit = wx.truncate_text_to_width(&@canvas, nd.label, 12, true, tw_avail)
+          sub_fit = wx.truncate_text_to_width(&@canvas, nd.sublabel, 10, false, tw_avail)
+          canvas_draw_text_px(&@canvas, tx, ty0, lbl_fit, 12, true, title_col)
+          canvas_draw_text_px(&@canvas, tx, ty0 + lh + 1, sub_fit, 10, false, sub_col)
+        else
+          lh = canvas_text_height_px(&@canvas, 12, true)
+          lbl_fit = wx.truncate_text_to_width(&@canvas, nd.label, 12, true, tw_avail)
+          canvas_draw_text_px(&@canvas, tx, nr.y + (nr.h - lh) / 2 + 1, lbl_fit, 12, true, title_col)
+        end
+        self.pop_clip()
+      end
+
+      ni += 1
+    end
+
+    self.pop_clip()
+    @last_rect = outer
+    clicked_idx
+  end
+
+  def search_input(id: String, value: String, placeholder: String) -> String
+    _ = id
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+
+    lf = self.current_layout()
+    alloc_w: I32 = 0
+    box_h = self.scaled_i32(36)
+    if lf.dir == LayoutDir.horizontal
+      alloc_w = self.scaled_i32(240)
+      rem = self.available_width()
+      if rem > 0 and rem < alloc_w
+        alloc_w = rem
+      end
+      if lf.bounds.h >= self.scaled_i32(24) and lf.bounds.h < box_h
+        box_h = lf.bounds.h
+      end
+    end
+    box = self.allocate(alloc_w, box_h)
+    rad = box.h / 2
+    if rad > self.scaled_i32(18)
+      rad = self.scaled_i32(18)
+    end
+
+    icon_reserve = self.scaled_i32(34)
+    clear_sz = self.scaled_i32(20)
+    clear_r = Rect.new(box.x + box.w - clear_sz - self.scaled_i32(8), box.y + (box.h - clear_sz) / 2, clear_sz, clear_sz)
+    has_text = value.len > 0
+    clear_hov = has_text and self.is_hovered(clear_r)
+    hovered = self.is_hovered(box)
+    if clear_hov
+      @cursor_hint = CursorShape.pointer
+    elsif hovered
+      @cursor_hint = CursorShape.text
+    end
+
+    st = self.find_or_create_text_state(wid)
+    if !st.initialized
+      st.cursor = value.len
+      st.sel_anchor = value.len
+      st.initialized = true
+    end
+    st.cursor = ui_utf8_snap_boundary(value, st.cursor)
+    st.sel_anchor = ui_utf8_snap_boundary(value, st.sel_anchor)
+
+    out = value
+    cleared = false
+    if clear_hov and @input.mouse_pressed
+      @focused_id = wid
+      out = ""
+      st.cursor = 0
+      st.sel_anchor = 0
+      cleared = true
+    elsif hovered and @input.mouse_pressed
+      @focused_id = wid
+      rel_x = @input.mouse_x - (box.x + icon_reserve)
+      if rel_x <= 0
+        st.cursor = 0
+      else
+        pos: Usize = 0
+        best_pos: Usize = out.len
+        while pos < out.len
+          nxt = ui_utf8_next_char(out, pos)
+          w_cur = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, pos), 13, false)
+          w_nxt = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, nxt), 13, false)
+          mid = (w_cur + w_nxt) / 2
+          if rel_x <= mid
+            best_pos = pos
+            break
+          end
+          pos = nxt
+        end
+        st.cursor = best_pos
+      end
+      if !@input.shift_down
+        st.sel_anchor = st.cursor
+      end
+    end
+
+    focused = (@focused_id == wid)
+    max_bytes: Usize = 256
+    if focused and !cleared
+      sel_lo = st.sel_anchor
+      sel_hi = st.cursor
+      if sel_lo > sel_hi
+        tmp = sel_lo
+        sel_lo = sel_hi
+        sel_hi = tmp
+      end
+      has_sel = sel_lo != sel_hi
+
+      if @input.ctrl_down and @input.ctrl_key != 0
+        ck = ui_ascii_lower(@input.ctrl_key)
+        if ck == 97
+          st.sel_anchor = 0
+          st.cursor = out.len
+        elsif ck == 99
+          if has_sel
+            self.set_clipboard(ui_str_slice_bytes(out, sel_lo, sel_hi))
+          end
+        elsif ck == 120
+          if has_sel
+            self.set_clipboard(ui_str_slice_bytes(out, sel_lo, sel_hi))
+            empty_b = Array[U8].new()
+            out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+            st.cursor = sel_lo
+            st.sel_anchor = sel_lo
+          end
+        elsif ck == 118
+          clip = self.get_clipboard()
+          if clip.len > 0
+            ins = Array[U8].new()
+            ci: Usize = 0
+            while ci < clip.len
+              b = clip[ci]
+              if b >= 32 and b != 127
+                ins.push(b)
+              end
+              ci += 1
+            end
+            before_len = out.len
+            removed = sel_hi - sel_lo
+            out = ui_str_replace_range(out, sel_lo, sel_hi, ins, max_bytes)
+            inserted = (out.len + removed) - before_len
+            st.cursor = sel_lo + inserted
+            st.sel_anchor = st.cursor
+          end
+        end
+      end
+
+      sel_lo = st.sel_anchor
+      sel_hi = st.cursor
+      if sel_lo > sel_hi
+        tmp = sel_lo
+        sel_lo = sel_hi
+        sel_hi = tmp
+      end
+      has_sel = sel_lo != sel_hi
+
+      if @input.key_left
+        if @input.shift_down
+          st.cursor = ui_utf8_prev_char(out, st.cursor)
+        else
+          if has_sel
+            st.cursor = sel_lo
+          else
+            st.cursor = ui_utf8_prev_char(out, st.cursor)
+          end
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_right
+        if @input.shift_down
+          st.cursor = ui_utf8_next_char(out, st.cursor)
+        else
+          if has_sel
+            st.cursor = sel_hi
+          else
+            st.cursor = ui_utf8_next_char(out, st.cursor)
+          end
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_home
+        st.cursor = 0
+        if !@input.shift_down
+          st.sel_anchor = 0
+        end
+      end
+      if @input.key_end
+        st.cursor = out.len
+        if !@input.shift_down
+          st.sel_anchor = out.len
+        end
+      end
+
+      b_left = @input.backspace_count
+      if b_left == 0 and @input.key_backspace
+        b_left = 1
+      end
+      while b_left > 0
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        empty_b = Array[U8].new()
+        if sel_lo != sel_hi
+          out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+          st.cursor = sel_lo
+          st.sel_anchor = sel_lo
+        elsif st.cursor > 0
+          prev_p = ui_utf8_prev_char(out, st.cursor)
+          out = ui_str_replace_range(out, prev_p, st.cursor, empty_b, max_bytes)
+          st.cursor = prev_p
+          st.sel_anchor = prev_p
+        end
+        b_left -= 1
+      end
+
+      if @input.key_delete
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        empty_b = Array[U8].new()
+        if sel_lo != sel_hi
+          out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+          st.cursor = sel_lo
+          st.sel_anchor = sel_lo
+        elsif st.cursor < out.len
+          next_p = ui_utf8_next_char(out, st.cursor)
+          out = ui_str_replace_range(out, st.cursor, next_p, empty_b, max_bytes)
+          st.sel_anchor = st.cursor
+        end
+      end
+
+      if @input.typed_chars.len > 0 and !@input.ctrl_down
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        before_len = out.len
+        removed = sel_hi - sel_lo
+        out = ui_str_replace_range(out, sel_lo, sel_hi, @input.typed_chars, max_bytes)
+        inserted = (out.len + removed) - before_len
+        st.cursor = sel_lo + inserted
+        st.sel_anchor = st.cursor
+      end
+
+      st.cursor = ui_utf8_snap_boundary(out, st.cursor)
+      st.sel_anchor = ui_utf8_snap_boundary(out, st.sel_anchor)
+    end
+
+    border = @theme.panel_border
+    bw: I32 = 1
+    if focused
+      border = @theme.input_focus_border
+      bw = 2
+    elsif hovered
+      border = @theme.text_muted
+    end
+    fill = @theme.input_bg
+    if hovered and !focused
+      fill = color_lerp(@theme.input_bg, @theme.surface, 0.35.to_f32)
+    end
+    canvas_fill_rounded_rect(&@canvas, box, rad, fill, bw, border)
+
+    # Magnifying-glass glyph on left
+    icon_col = @theme.text_muted
+    if focused
+      icon_col = @theme.accent
+    end
+    wx.draw_search_icon(&@canvas, box.x + self.scaled_i32(18), box.y + box.h / 2, icon_col)
+
+    right_reserve = self.scaled_i32(14)
+    if out.len > 0
+      right_reserve = clear_sz + self.scaled_i32(14)
+    end
+    clip_w = box.w - icon_reserve - right_reserve
+    if clip_w > 4
+      self.push_clip(Rect.new(box.x + icon_reserve, box.y + 4, clip_w, box.h - 8))
+      fpx = self.scaled_i32(13)
+      th = canvas_text_height_px(&@canvas, fpx, false)
+      ty = box.y + (box.h - th) / 2 + 1
+
+      if out.len == 0
+        if placeholder.len > 0
+          ph_col = color_with_alpha(@theme.text_muted, 175)
+          canvas_draw_text_px(&@canvas, box.x + icon_reserve, ty, placeholder, fpx, false, ph_col)
+        end
+        if focused
+          canvas_fill_rect(&@canvas, Rect.new(box.x + icon_reserve, box.y + 8, 2, box.h - 16), @theme.accent)
+        end
+      else
+        if focused and st.sel_anchor != st.cursor
+          s_lo = st.sel_anchor
+          s_hi = st.cursor
+          if s_lo > s_hi
+            tmp = s_lo
+            s_lo = s_hi
+            s_hi = tmp
+          end
+          x0 = box.x + icon_reserve + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, s_lo), fpx, false)
+          x1 = box.x + icon_reserve + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, s_hi), fpx, false)
+          if x1 > x0
+            canvas_fill_rect(&@canvas, Rect.new(x0, box.y + 7, x1 - x0, box.h - 14), color_with_alpha(@theme.accent, 85))
+          end
+        end
+        canvas_draw_text_px(&@canvas, box.x + icon_reserve, ty, out, fpx, false, @theme.text)
+        if focused
+          caret_x = box.x + icon_reserve + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, st.cursor), fpx, false) + 1
+          canvas_fill_rect(&@canvas, Rect.new(caret_x, box.y + 8, 2, box.h - 16), @theme.accent)
+        end
+      end
+      self.pop_clip()
+    end
+
+    if out.len > 0
+      cbg = color_with_alpha(@theme.surface, 180)
+      cfg = @theme.text_muted
+      if clear_hov
+        cbg = @theme.surface_hover
+        cfg = @theme.text
+      end
+      canvas_fill_circle(&@canvas, clear_r.x + clear_r.w / 2, clear_r.y + clear_r.h / 2, clear_r.w / 2, cbg)
+      wx.draw_clear_icon(&@canvas, clear_r.x + clear_r.w / 2, clear_r.y + clear_r.h / 2, cfg)
+    end
+
+    @last_rect = box
+    out
   end
 end
 

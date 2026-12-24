@@ -1,0 +1,1170 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Repository walker, HV sandbox client, dependency graph builder, and
+# language-to-language flow matrix computation.
+
+import fs
+import env
+import path
+import str
+import map
+import langs
+import guard
+import analyze
+import thread
+import hv_host
+
+extern "C" def hl_cpu_count() -> U32 = "hl_cpu_count"
+
+const max_worker_threads: I32 = 64
+
+def clamp_jobs(raw: I32) -> I32
+  if raw < 1
+    return 1
+  elsif raw > max_worker_threads
+    return max_worker_threads
+  end
+  raw
+end
+
+def default_cpu_jobs() -> I32
+  clamp_jobs(hl_cpu_count().to_i32)
+end
+
+def resolve_job_count(requested: I32, item_count: Usize, hv_mode: Bool) -> I32
+  jobs = requested
+  if jobs <= 0
+    jobs = default_cpu_jobs()
+  else
+    jobs = clamp_jobs(jobs)
+  end
+  if item_count < 16
+    return 1
+  end
+  per_worker: Usize = 8
+  if hv_mode
+    # Each HV worker is an isolated OS sandbox process; batch more files per worker
+    # so fork/sandbox setup stays amortized on medium repos while scaling up to 64 cores.
+    per_worker = 24
+  end
+  max_useful = ((item_count + per_worker - 1) / per_worker).to_i32
+  if max_useful < 1
+    max_useful = 1
+  end
+  if jobs > max_useful
+    jobs = max_useful
+  end
+  jobs
+end
+
+class CandidateFile
+  full_path: String
+  rel_path: String
+  base_name: String
+  dir_group: String
+  size_bytes: I64
+
+  def initialize(full_path: String, rel_path: String, base_name: String, dir_group: String, size_bytes: I64)
+    @full_path = full_path
+    @rel_path = rel_path
+    @base_name = base_name
+    @dir_group = dir_group
+    @size_bytes = size_bytes
+  end
+end
+
+class WorkResult
+  # status: 0 = ignored/unrecognized/err, 1 = analyzed source, 2 = binary magic skip, 3 = license reject
+  status: I32
+  lang_id: I32
+  size_bytes: I64
+  total_lines: I64
+  code_lines: I64
+  comment_lines: I64
+  blank_lines: I64
+  license_label: String
+  license_status: String
+  reject_reason: String
+  edges: Array[analyze.RawEdge]
+  has_build: Bool
+  build_sys: String
+  build_targets: Array[String]
+
+  def initialize()
+    @status = 0
+    @lang_id = -1
+    @size_bytes = 0
+    @total_lines = 0
+    @code_lines = 0
+    @comment_lines = 0
+    @blank_lines = 0
+    @license_label = ""
+    @license_status = ""
+    @reject_reason = ""
+    @edges = Array[analyze.RawEdge].new()
+    @has_build = false
+    @build_sys = ""
+    @build_targets = Array[String].new()
+  end
+end
+
+class ScanBatchCtx
+  candidates: Array[CandidateFile]
+  results: Array[WorkResult]
+  catalog: Array[langs.LangDef]
+  license_policy: String
+  use_hv: Bool
+  idx_mtx: thread.Mutex
+  next_idx: Usize
+
+  def initialize(
+    candidates: Array[CandidateFile],
+    results: Array[WorkResult],
+    catalog: Array[langs.LangDef],
+    license_policy: String,
+    use_hv: Bool
+  )
+    @candidates = candidates
+    @results = results
+    @catalog = catalog
+    @license_policy = license_policy
+    @use_hv = use_hv
+    @idx_mtx = thread.Mutex.new()
+    @next_idx = 0
+  end
+end
+
+class FileNode
+  id: I32
+  rel_path: String
+  base_name: String
+  dir_group: String
+  lang_id: I32
+  bytes: I64
+  total_lines: I64
+  code_lines: I64
+  comment_lines: I64
+  blank_lines: I64
+  license_label: String
+  license_status: String
+  raw_edges: Array[analyze.RawEdge]
+
+  def initialize(
+    id: I32,
+    rel_path: String,
+    base_name: String,
+    dir_group: String,
+    lang_id: I32,
+    bytes: I64,
+    total_lines: I64,
+    code_lines: I64,
+    comment_lines: I64,
+    blank_lines: I64,
+    license_label: String,
+    license_status: String,
+    raw_edges: Array[analyze.RawEdge]
+  )
+    @id = id
+    @rel_path = rel_path
+    @base_name = base_name
+    @dir_group = dir_group
+    @lang_id = lang_id
+    @bytes = bytes
+    @total_lines = total_lines
+    @code_lines = code_lines
+    @comment_lines = comment_lines
+    @blank_lines = blank_lines
+    @license_label = license_label
+    @license_status = license_status
+    @raw_edges = raw_edges
+  end
+end
+
+class LangStat
+  lang_id: I32
+  files: I64
+  bytes: I64
+  total_lines: I64
+  code_lines: I64
+  comment_lines: I64
+  blank_lines: I64
+
+  def initialize(lang_id: I32)
+    @lang_id = lang_id
+    @files = 0
+    @bytes = 0
+    @total_lines = 0
+    @code_lines = 0
+    @comment_lines = 0
+    @blank_lines = 0
+  end
+end
+
+class GraphEdge
+  from_file_id: I32
+  to_file_id: I32
+  from_lang: I32
+  to_lang: I32
+  kind: String
+  label: String
+
+  def initialize(from_file_id: I32, to_file_id: I32, from_lang: I32, to_lang: I32, kind: String, label: String)
+    @from_file_id = from_file_id
+    @to_file_id = to_file_id
+    @from_lang = from_lang
+    @to_lang = to_lang
+    @kind = kind
+    @label = label
+  end
+end
+
+class LangFlow
+  from_lang: I32
+  to_lang: I32
+  count: I64
+  kind: String
+
+  def initialize(from_lang: I32, to_lang: I32, count: I64, kind: String)
+    @from_lang = from_lang
+    @to_lang = to_lang
+    @count = count
+    @kind = kind
+  end
+end
+
+class BuildNode
+  system_name: String
+  manifest_path: String
+  targets: Array[String]
+
+  def initialize(system_name: String, manifest_path: String, targets: Array[String])
+    @system_name = system_name
+    @manifest_path = manifest_path
+    @targets = targets
+  end
+end
+
+class RejectedItem
+  rel_path: String
+  category: String
+  # category: "binary" | "license" | "size" | "unreadable"
+  reason: String
+
+  def initialize(rel_path: String, category: String, reason: String)
+    @rel_path = rel_path
+    @category = category
+    @reason = reason
+  end
+end
+
+class RepoReport
+  repo_name: String
+  root_path: String
+  license_policy: String
+  repo_license: String
+  repo_license_status: String
+  repo_rejected: Bool
+  repo_reject_reason: String
+  hv_active: Bool
+  total_files: I64
+  total_bytes: I64
+  total_lines: I64
+  total_code: I64
+  total_comment: I64
+  total_blank: I64
+  skipped_binaries: I64
+  rejected_licenses: I64
+  catalog: Array[langs.LangDef]
+  lang_stats: Array[LangStat]
+  files: Array[FileNode]
+  edges: Array[GraphEdge]
+  lang_flows: Array[LangFlow]
+  builds: Array[BuildNode]
+  rejected: Array[RejectedItem]
+
+  def initialize(repo_name: String, root_path: String, license_policy: String)
+    @repo_name = repo_name
+    @root_path = root_path
+    @license_policy = license_policy
+    @repo_license = "Unlabeled"
+    @repo_license_status = "unknown"
+    @repo_rejected = false
+    @repo_reject_reason = ""
+    @hv_active = false
+    @total_files = 0
+    @total_bytes = 0
+    @total_lines = 0
+    @total_code = 0
+    @total_comment = 0
+    @total_blank = 0
+    @skipped_binaries = 0
+    @rejected_licenses = 0
+    @catalog = langs.build_languages()
+    @lang_stats = Array[LangStat].new()
+    @files = Array[FileNode].new()
+    @edges = Array[GraphEdge].new()
+    @lang_flows = Array[LangFlow].new()
+    @builds = Array[BuildNode].new()
+    @rejected = Array[RejectedItem].new()
+  end
+end
+
+def first_dir_group(rel_path: String) -> String
+  slash = str.index_of(rel_path, "/")
+  if slash != nil
+    return rel_path.slice(0, slash).to_string
+  end
+  "(root)"
+end
+
+def parse_worker_result(resp: String) -> analyze.FileMetrics
+  edges = Array[analyze.RawEdge].new()
+  total: I64 = 0
+  code: I64 = 0
+  comment: I64 = 0
+  blank: I64 = 0
+
+  lines = str.split(resp, 10)
+  if lines.len > 0
+    hdr = str.split(lines[0], 124)
+    if hdr.len >= 4
+      v0 = str.parse_i64(hdr[0])
+      if v0 != nil
+        total = v0
+      end
+      v1 = str.parse_i64(hdr[1])
+      if v1 != nil
+        code = v1
+      end
+      v2 = str.parse_i64(hdr[2])
+      if v2 != nil
+        comment = v2
+      end
+      v3 = str.parse_i64(hdr[3])
+      if v3 != nil
+        blank = v3
+      end
+    end
+  end
+  i: Usize = 1
+  while i < lines.len
+    ln = str.trim(lines[i])
+    if ln.len > 0
+      bar = str.index_of(ln, "|")
+      if bar != nil and bar > 0 and bar + 1 < ln.len
+        edges.push(analyze.RawEdge.new(ln.slice(0, bar).to_string, ln.slice(bar + 1, ln.len).to_string))
+      end
+    end
+    i += 1
+  end
+  analyze.FileMetrics.new(total, code, comment, blank, edges)
+end
+
+def analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I32, comment_kind: I32) -> analyze.FileMetrics?
+  # Send in chunks of up to 56 KiB to stay safely inside HV's 64 KiB IPC frame cap.
+  chunk_cap: Usize = 56000
+  total: I64 = 0
+  code: I64 = 0
+  comment: I64 = 0
+  blank: I64 = 0
+  all_edges = Array[analyze.RawEdge].new()
+
+  offset: Usize = 0
+  if content.len == 0
+    return analyze.FileMetrics.new(0, 0, 0, 0, all_edges)
+  end
+
+  while offset < content.len
+    end_pos = offset + chunk_cap
+    if end_pos > content.len
+      end_pos = content.len
+    else
+      # Try to break cleanly on a newline to avoid splitting lines across chunks.
+      k = end_pos
+      while k > offset + 1024
+        if content[k - 1] == 10
+          end_pos = k
+          break
+        end
+        k -= 1
+      end
+    end
+    chunk = content.slice(offset, end_pos).to_string
+    payload = "#{lang_id}|#{comment_kind}\n" + chunk
+    pb = payload.slice(0, payload.len)
+    sr = worker.*.send(1, pb)
+    match sr
+    when .err(_)
+      return nil
+    when .ok(_)
+      _ = 0
+    end
+    rr = worker.*.recv()
+    match rr
+    when .err(_)
+      return nil
+    when .ok(frame)
+      if frame.msg_type != 2
+        return nil
+      end
+      fm = parse_worker_result(frame.data.as_slice.to_string)
+      total += fm.total_lines
+      code += fm.code_lines
+      comment += fm.comment_lines
+      blank += fm.blank_lines
+      ei: Usize = 0
+      while ei < fm.edges.len
+        analyze.push_edge(all_edges, fm.edges[ei].kind, fm.edges[ei].target)
+        ei += 1
+      end
+    end
+    offset = end_pos
+  end
+
+  analyze.FileMetrics.new(total, code, comment, blank, all_edges)
+end
+
+def lang_name_to_id(catalog: Array[langs.LangDef], target: String) -> I32
+  low = str.to_lower(target)
+  if low == "h (hlc)"
+    return 0
+  end
+  if low == "hv (hvc)"
+    return 1
+  end
+  if low == "blood"
+    return 2
+  end
+  if low == "fire"
+    return 3
+  end
+  if low == "alien"
+    return 4
+  end
+  if low == "metal" or low == "metal gpu"
+    return 5
+  end
+  if low == "c / c++" or low == "c abi" or low == "cgo (c abi)"
+    return 6
+  end
+  if low == "rust"
+    return 8
+  end
+  if low == "go"
+    return 9
+  end
+  if low == "zig"
+    return 10
+  end
+  if low == "c#"
+    return 20
+  end
+  if low == "javascript / typescript"
+    return 33
+  end
+  if low == "python"
+    return 41
+  end
+  if low == "lean 4" or low == "lean 4 verification"
+    return 59
+  end
+  if low == "hv dual-plane ipc"
+    return 1
+  end
+  -1
+end
+
+def add_lang_flow(flows: Array[LangFlow], from_lang: I32, to_lang: I32, kind: String) -> Void
+  i: Usize = 0
+  while i < flows.len
+    if flows[i].from_lang == from_lang and flows[i].to_lang == to_lang and flows[i].kind == kind
+      flows[i].count += 1
+      return
+    end
+    i += 1
+  end
+  flows.push(LangFlow.new(from_lang, to_lang, 1, kind))
+end
+
+def add_stat(stats: Array[LangStat], lang_id: I32, bytes: I64, fm: analyze.FileMetrics) -> Void
+  i: Usize = 0
+  while i < stats.len
+    if stats[i].lang_id == lang_id
+      stats[i].files += 1
+      stats[i].bytes += bytes
+      stats[i].total_lines += fm.total_lines
+      stats[i].code_lines += fm.code_lines
+      stats[i].comment_lines += fm.comment_lines
+      stats[i].blank_lines += fm.blank_lines
+      return
+    end
+    i += 1
+  end
+  ns = LangStat.new(lang_id)
+  ns.files = 1
+  ns.bytes = bytes
+  ns.total_lines = fm.total_lines
+  ns.code_lines = fm.code_lines
+  ns.comment_lines = fm.comment_lines
+  ns.blank_lines = fm.blank_lines
+  stats.push(ns)
+end
+
+def sort_lang_stats(stats: Array[LangStat]) -> Void
+  # Simple descending insertion sort by code_lines (<= 82 languages).
+  i: Usize = 1
+  while i < stats.len
+    cur = stats[i]
+    j = i
+    while j > 0 and stats[j - 1].code_lines < cur.code_lines
+      stats[j] = stats[j - 1]
+      j -= 1
+    end
+    stats[j] = cur
+    i += 1
+  end
+end
+
+def is_known_file_ext(low_name: String) -> Bool
+  if str.ends_with(low_name, ".h") or str.ends_with(low_name, ".hpp") or str.ends_with(low_name, ".hh") or str.ends_with(low_name, ".hxx")
+    return true
+  end
+  if str.ends_with(low_name, ".c") or str.ends_with(low_name, ".cc") or str.ends_with(low_name, ".cpp") or str.ends_with(low_name, ".cxx")
+    return true
+  end
+  if str.ends_with(low_name, ".rs") or str.ends_with(low_name, ".go") or str.ends_with(low_name, ".py") or str.ends_with(low_name, ".rb") or str.ends_with(low_name, ".sh")
+    return true
+  end
+  if str.ends_with(low_name, ".js") or str.ends_with(low_name, ".ts") or str.ends_with(low_name, ".tsx") or str.ends_with(low_name, ".jsx") or str.ends_with(low_name, ".mjs") or str.ends_with(low_name, ".cjs")
+    return true
+  end
+  if str.ends_with(low_name, ".java") or str.ends_with(low_name, ".kt") or str.ends_with(low_name, ".kts") or str.ends_with(low_name, ".cs") or str.ends_with(low_name, ".swift") or str.ends_with(low_name, ".dart")
+    return true
+  end
+  if str.ends_with(low_name, ".php") or str.ends_with(low_name, ".lua") or str.ends_with(low_name, ".nim") or str.ends_with(low_name, ".zig") or str.ends_with(low_name, ".hln") or str.ends_with(low_name, ".hlv")
+    return true
+  end
+  if str.ends_with(low_name, ".toml") or str.ends_with(low_name, ".json") or str.ends_with(low_name, ".yaml") or str.ends_with(low_name, ".yml") or str.ends_with(low_name, ".xml") or str.ends_with(low_name, ".sql")
+    return true
+  end
+  if str.ends_with(low_name, ".css") or str.ends_with(low_name, ".html") or str.ends_with(low_name, ".md") or str.ends_with(low_name, ".txt") or str.ends_with(low_name, ".cfg") or str.ends_with(low_name, ".ini") or str.ends_with(low_name, ".conf")
+    return true
+  end
+  if str.ends_with(low_name, ".metal") or str.ends_with(low_name, ".wgsl") or str.ends_with(low_name, ".glsl") or str.ends_with(low_name, ".hlsl") or str.ends_with(low_name, ".spv") or str.ends_with(low_name, ".proto") or str.ends_with(low_name, ".fbs")
+    return true
+  end
+  if str.ends_with(low_name, ".cmake") or str.ends_with(low_name, ".mk") or str.ends_with(low_name, ".in") or str.ends_with(low_name, ".def") or str.ends_with(low_name, ".inc") or str.ends_with(low_name, ".s") or str.ends_with(low_name, ".asm")
+    return true
+  end
+  if str.ends_with(low_name, ".o") or str.ends_with(low_name, ".a") or str.ends_with(low_name, ".so") or str.ends_with(low_name, ".dylib") or str.ends_with(low_name, ".dll") or str.ends_with(low_name, ".lib")
+    return true
+  end
+  false
+end
+
+def resolve_import_to_file(target: String, files: Array[FileNode], stem_map: map.StrIntMap, rel_map: map.StrIntMap) -> I32
+  # Normalize quotes/paths and try exact/stem matches.
+  norm = str.replace_all(target, "\\", "/")
+  while str.starts_with(norm, "./")
+    norm = norm.slice(2, norm.len).to_string
+  end
+  while str.starts_with(norm, "../")
+    norm = norm.slice(3, norm.len).to_string
+  end
+  # Direct rel_path match
+  r1 = rel_map.get(norm)
+  if r1 != nil
+    return r1.to_i32
+  end
+  # Try base name / stem match
+  base = path.basename(norm)
+  low_base = str.to_lower(base)
+  r2 = stem_map.get(low_base)
+  if r2 != nil
+    return r2.to_i32
+  end
+  st = path.stem(base)
+  if st.len > 0
+    r3 = stem_map.get(str.to_lower(st))
+    if r3 != nil
+      return r3.to_i32
+    end
+  end
+  # Namespace/dotted module names (e.g. pkg.mod or crate::mod).
+  # Never split file extensions (e.g. stdint.h -> "h") or slashed paths.
+  if str.contains(norm, "::")
+    ns_norm = str.replace_all(norm, "::", "/")
+    ns_base = str.to_lower(path.basename(ns_norm))
+    if ns_base.len > 0
+      r4 = stem_map.get(ns_base)
+      if r4 != nil
+        return r4.to_i32
+      end
+    end
+  elsif !str.contains(norm, "/") and str.contains(norm, ".") and !is_known_file_ext(low_base)
+    dot_norm = str.replace_all(norm, ".", "/")
+    dot_base = str.to_lower(path.basename(dot_norm))
+    if dot_base.len > 0
+      r4 = stem_map.get(dot_base)
+      if r4 != nil
+        return r4.to_i32
+      end
+    end
+  end
+  # Prefix match for common extensions
+  i: Usize = 0
+  low_norm = str.to_lower(norm)
+  if low_norm.len >= 3
+    while i < files.len
+      lp = str.to_lower(files[i].rel_path)
+      if str.ends_with(lp, "/" + low_norm) or lp == low_norm
+        return files[i].id
+      end
+      i += 1
+    end
+  end
+  -1
+end
+
+def extract_build_targets(b_sys: String, content: String) -> Array[String]
+  targets = Array[String].new()
+  m_lines = str.split(content, 10)
+  mi: Usize = 0
+  while mi < m_lines.len and targets.len < 8
+    mt = str.trim(m_lines[mi])
+    if b_sys == "Make" and str.contains(mt, ":") and !str.starts_with(mt, "#") and !str.starts_with(mt, ".") and !str.starts_with(mt, "\t") and !str.contains(mt, ":=") and !str.contains(mt, "=")
+      cp = str.index_of(mt, ":")
+      if cp != nil
+        tgt = str.trim(mt.slice(0, cp).to_string)
+        if tgt.len > 0 and tgt.len < 40 and !str.contains(tgt, " ")
+          targets.push(tgt)
+        end
+      end
+    elsif (b_sys == "CMake" and (str.starts_with(mt, "add_executable(") or str.starts_with(mt, "add_library(")))
+      lp = str.index_of(mt, "(")
+      if lp != nil
+        after_lp = str.trim(mt.slice(lp + 1, mt.len).to_string)
+        tok = analyze.take_ident_token(after_lp)
+        if tok != ""
+          targets.push(tok)
+        end
+      end
+    elsif (b_sys == "Cargo" or b_sys == "H (hlpkg)" or b_sys == "Blood Pkg") and str.starts_with(mt, "name") and str.contains(mt, "=")
+      q = analyze.first_quoted(mt)
+      if q != ""
+        targets.push(q)
+      end
+    elsif b_sys == "Go Modules" and str.starts_with(mt, "module ")
+      targets.push(str.trim(mt.slice(7, mt.len).to_string))
+    elsif b_sys == "npm / Node" and str.contains(mt, "\"name\"") and str.contains(mt, ":")
+      cp_j = str.index_of(mt, ":")
+      if cp_j != nil
+        q2 = analyze.first_quoted(mt.slice(cp_j + 1, mt.len).to_string)
+        if q2 != ""
+          targets.push(q2)
+        end
+      end
+    end
+    mi += 1
+  end
+  targets
+end
+
+def analyze_candidate(
+  cand: CandidateFile,
+  catalog: Array[langs.LangDef],
+  license_policy: String,
+  worker: Ptr[hv_host.HostWorker],
+  use_hv: Bool
+) -> WorkResult
+  res = WorkResult.new()
+  res.size_bytes = cand.size_bytes
+
+  rb = fs.read_bytes(cand.full_path)
+  raw_bytes = Array[U8].new()
+  match rb
+  when .ok(barr)
+    raw_bytes = barr
+  when .err(_)
+    return res
+  end
+  magic_reason = guard.sniff_binary_magic(raw_bytes.as_slice)
+  if magic_reason != ""
+    res.status = 2
+    res.reject_reason = magic_reason
+    return res
+  end
+
+  content = raw_bytes.as_slice.to_string
+  lang_id = langs.detect_lang_id(cand.base_name)
+  if lang_id < 0
+    lang_id = langs.detect_lang_by_shebang(content)
+  end
+
+  b_sys = langs.is_build_manifest(cand.base_name)
+  if b_sys != ""
+    res.has_build = true
+    res.build_sys = b_sys
+    res.build_targets = extract_build_targets(b_sys, content)
+  end
+
+  if lang_id < 0
+    return res
+  end
+
+  flic = guard.classify_license_text(content, license_policy, false)
+  if flic.is_rejected
+    res.status = 3
+    res.reject_reason = flic.label + " — " + flic.reason
+    return res
+  end
+
+  ldef = catalog[lang_id.to_usize]
+  fm = analyze.FileMetrics.new(0, 0, 0, 0, Array[analyze.RawEdge].new())
+  if use_hv
+    hv_opt = analyze_via_hv(worker, content, lang_id, ldef.comment_kind)
+    if hv_opt != nil
+      fm = hv_opt
+    else
+      fm = analyze.analyze_source(content, lang_id, ldef.comment_kind)
+    end
+  else
+    fm = analyze.analyze_source(content, lang_id, ldef.comment_kind)
+  end
+
+  res.status = 1
+  res.lang_id = lang_id
+  res.total_lines = fm.total_lines
+  res.code_lines = fm.code_lines
+  res.comment_lines = fm.comment_lines
+  res.blank_lines = fm.blank_lines
+  res.license_label = flic.label
+  res.license_status = flic.status
+  res.edges = fm.edges
+  res
+end
+
+def run_worker_loop(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> Void
+  while true
+    ctx.idx_mtx.lock()
+    idx = ctx.next_idx
+    if idx < ctx.candidates.len
+      ctx.next_idx = idx + 1
+    end
+    ctx.idx_mtx.unlock()
+    if idx >= ctx.candidates.len
+      return
+    end
+    ctx.results[idx] = analyze_candidate(ctx.candidates[idx], ctx.catalog, ctx.license_policy, worker, use_hv)
+  end
+end
+
+def spawn_batch_worker(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> thread.Thread
+  thread.spawn(fn() -> Void do
+    run_worker_loop(ctx, worker, use_hv)
+  end)
+end
+
+def collect_entry(
+  cur_abs: String,
+  cur_rel: String,
+  ent: fs.DirEntry,
+  depth: I32,
+  max_collect: Usize,
+  ignore_pats: Array[String],
+  report: RepoReport,
+  candidates: Array[CandidateFile]
+) -> Void
+  name = ent.name
+  if name == "." or name == ".."
+    return
+  end
+  full = path.join(cur_abs, name)
+  rel = name
+  if cur_rel != ""
+    rel = cur_rel + "/" + name
+  end
+
+  # Skip symlinks to stay strictly inside target directory.
+  if fs.is_symlink(full)
+    return
+  end
+
+  if ent.kind == fs.DirEntryKind.dir or fs.is_dir(full)
+    if !guard.should_skip_dir(name) and !guard.is_gitignored(rel, name, ignore_pats)
+      collect_dir_recursive(full, rel, depth + 1, max_collect, ignore_pats, report, candidates)
+    end
+    return
+  end
+
+  if guard.is_gitignored(rel, name, ignore_pats)
+    return
+  end
+
+  # License file detection at root or subdirectories
+  if guard.is_license_filename(name)
+    lic_opt = fs.read_file(full)
+    if lic_opt != nil
+      lres = guard.classify_license_text(lic_opt, report.license_policy, true)
+      if depth == 0
+        report.repo_license = lres.label
+        report.repo_license_status = lres.status
+        if lres.is_rejected
+          report.repo_rejected = true
+          report.repo_reject_reason = lres.reason
+          report.rejected_licenses += 1
+          report.rejected.push(RejectedItem.new(rel, "license", lres.reason))
+        end
+      elsif lres.is_rejected
+        report.rejected_licenses += 1
+        report.rejected.push(RejectedItem.new(rel, "license", lres.reason))
+      end
+    end
+    return
+  end
+
+  # Fast binary extension rejection
+  if guard.is_binary_ext(name)
+    report.skipped_binaries += 1
+    if report.rejected.len < 64
+      report.rejected.push(RejectedItem.new(rel, "binary", "Compiled or binary file extension"))
+    end
+    return
+  end
+
+  # Size cap (2 MiB per source file)
+  sz_opt = fs.file_size(full)
+  if sz_opt == nil
+    return
+  end
+  sz: I64 = sz_opt
+  if sz > 2097152
+    if report.rejected.len < 64
+      report.rejected.push(RejectedItem.new(rel, "size", "Skipped large file (>2 MiB)"))
+    end
+    return
+  end
+
+  # Only queue recognized source files, build manifests, or extensionless files (shebang check).
+  lang_id = langs.detect_lang_id(name)
+  b_sys = langs.is_build_manifest(name)
+  if lang_id < 0 and b_sys == "" and path.extension(name) != ""
+    return
+  end
+
+  candidates.push(CandidateFile.new(full, rel, name, first_dir_group(rel), sz))
+end
+
+def collect_dir_recursive(
+  cur_abs: String,
+  cur_rel: String,
+  depth: I32,
+  max_collect: Usize,
+  ignore_pats: Array[String],
+  report: RepoReport,
+  candidates: Array[CandidateFile]
+) -> Void
+  if depth > 14 or candidates.len >= max_collect
+    return
+  end
+  listing = fs.list_dir(cur_abs)
+  entries = Array[fs.DirEntry].new()
+  match listing
+  when .ok(arr)
+    entries = arr
+  when .err(_)
+    return
+  end
+
+  i: Usize = 0
+  while i < entries.len
+    if candidates.len >= max_collect
+      return
+    end
+    collect_entry(cur_abs, cur_rel, entries[i], depth, max_collect, ignore_pats, report, candidates)
+    i += 1
+  end
+end
+
+def build_dependency_graph(report: RepoReport) -> Void
+  rel_map = map.StrIntMap.new()
+  stem_map = map.StrIntMap.new()
+  i: Usize = 0
+  while i < report.files.len
+    f = report.files[i]
+    rel_map.set(f.rel_path, f.id.to_i64)
+    low_base = str.to_lower(f.base_name)
+    if !stem_map.has(low_base)
+      stem_map.set(low_base, f.id.to_i64)
+    end
+    st = str.to_lower(path.stem(f.base_name))
+    if st.len > 0 and !stem_map.has(st)
+      stem_map.set(st, f.id.to_i64)
+    end
+    i += 1
+  end
+
+  fi: Usize = 0
+  while fi < report.files.len
+    f = report.files[fi]
+    ei: Usize = 0
+    while ei < f.raw_edges.len
+      re = f.raw_edges[ei]
+      # Check if edge references a known language/toolchain first (e.g. build/ffi/shader/ipc)
+      ext_lang = lang_name_to_id(report.catalog, re.target)
+      to_id = resolve_import_to_file(re.target, report.files, stem_map, rel_map)
+      if to_id >= 0 and to_id != f.id
+        tf = report.files[to_id.to_usize]
+        if report.edges.len < 600
+          report.edges.push(GraphEdge.new(f.id, to_id, f.lang_id, tf.lang_id, re.kind, re.target))
+        end
+        add_lang_flow(report.lang_flows, f.lang_id, tf.lang_id, re.kind)
+      elsif ext_lang >= 0 and ext_lang != f.lang_id
+        add_lang_flow(report.lang_flows, f.lang_id, ext_lang, re.kind)
+      elsif re.kind == "ffi" and f.lang_id != 6
+        add_lang_flow(report.lang_flows, f.lang_id, 6, "ffi")
+      elsif re.kind == "shader" and f.lang_id != 5 and str.contains(str.to_lower(re.target), "metal")
+        add_lang_flow(report.lang_flows, f.lang_id, 5, "shader")
+      end
+      ei += 1
+    end
+    fi += 1
+  end
+
+  # Also synthesize build-manifest -> source-language flows from detected build systems
+  bi: Usize = 0
+  while bi < report.builds.len
+    bn = report.builds[bi]
+    b_lang: I32 = 76
+    if bn.system_name == "CMake"
+      b_lang = 75
+    elsif bn.system_name == "Cargo"
+      b_lang = 8
+    elsif bn.system_name == "Meson"
+      b_lang = 77
+    elsif bn.system_name == "Zig Build"
+      b_lang = 10
+    elsif bn.system_name == "Docker"
+      b_lang = 78
+    elsif bn.system_name == "Nix Flake"
+      b_lang = 73
+    elsif bn.system_name == "npm / Node"
+      b_lang = 81
+    elsif bn.system_name == "Blood Pkg"
+      b_lang = 2
+    elsif bn.system_name == "H (hlpkg)"
+      b_lang = 80
+    elsif bn.system_name == "Go Modules"
+      b_lang = 9
+    elsif bn.system_name == "Python Build"
+      b_lang = 80
+    end
+    si: Usize = 0
+    while si < report.lang_stats.len and si < 6
+      sl = report.lang_stats[si].lang_id
+      if sl != b_lang and sl < 73
+        if (b_lang == 76 or b_lang == 75 or b_lang == 77 or b_lang == 78 or b_lang == 73)
+          exists = false
+          kf: Usize = 0
+          while kf < report.lang_flows.len
+            if report.lang_flows[kf].from_lang == b_lang and report.lang_flows[kf].to_lang == sl and report.lang_flows[kf].kind == "build"
+              exists = true
+            end
+            kf += 1
+          end
+          if !exists
+            add_lang_flow(report.lang_flows, b_lang, sl, "build")
+          end
+        end
+      end
+      si += 1
+    end
+    bi += 1
+  end
+
+  # Sort lang_flows: runtime/code links (ffi, ipc, shader, include, import, exec) before build edges.
+  i_s: Usize = 1
+  while i_s < report.lang_flows.len
+    cur_f = report.lang_flows[i_s]
+    cur_rank: I32 = 1
+    if cur_f.kind == "build"
+      cur_rank = 2
+    end
+    j_s = i_s
+    while j_s > 0
+      prev_f = report.lang_flows[j_s - 1]
+      prev_rank: I32 = 1
+      if prev_f.kind == "build"
+        prev_rank = 2
+      end
+      if prev_rank < cur_rank or (prev_rank == cur_rank and prev_f.count >= cur_f.count)
+        break
+      end
+      report.lang_flows[j_s] = prev_f
+      j_s -= 1
+    end
+    report.lang_flows[j_s] = cur_f
+    i_s += 1
+  end
+end
+
+def scan_repository_ex(root_path: String, license_policy: String, use_hv_requested: Bool, worker_path: String, max_files: Usize, requested_jobs: I32) -> RepoReport
+  name = path.basename(root_path)
+  if name == "" or name == "."
+    pwd = env.get("PWD")
+    if pwd != nil and pwd != ""
+      name = path.basename(pwd)
+    end
+  end
+  if name == "" or name == "."
+    name = "repository"
+  end
+  report = RepoReport.new(name, root_path, license_policy)
+
+  # Load root .gitignore if present
+  ignore_pats = Array[String].new()
+  gi_opt = fs.read_file(path.join(root_path, ".gitignore"))
+  if gi_opt != nil
+    ignore_pats = guard.parse_gitignore_lines(gi_opt)
+  end
+
+  # Phase 1: walk deterministically to collect candidate paths, licenses, and fast binary skips.
+  candidates = Array[CandidateFile].new()
+  max_collect = max_files + max_files / 2 + 64
+  if max_collect > 65536
+    max_collect = 65536
+  end
+  collect_dir_recursive(root_path, "", 0, max_collect, ignore_pats, report, candidates)
+
+  # Pre-allocate result slots (never resized during parallel Phase 2).
+  results = Array[WorkResult].new()
+  ri_init: Usize = 0
+  while ri_init < candidates.len
+    results.push(WorkResult.new())
+    ri_init += 1
+  end
+
+  want_hv = use_hv_requested and worker_path != "" and fs.exists(worker_path)
+  jobs = resolve_job_count(requested_jobs, candidates.len, want_hv)
+
+  # Pre-spawn HV dual-plane sandbox workers sequentially on the main thread before spawning
+  # worker threads so fork() never runs concurrently with other active threads.
+  workers = StaticArray[hv_host.HostWorker, 64].zero()
+  worker_ok = StaticArray[Bool, 64].zero()
+  spawned_hv: I32 = 0
+  if want_hv
+    wi: I32 = 0
+    while wi < jobs
+      sr = hv_host.spawn(worker_path, "")
+      match sr
+      when .ok(w)
+        workers[wi.to_usize] = w
+        worker_ok[wi.to_usize] = true
+        spawned_hv += 1
+      when .err(_)
+        worker_ok[wi.to_usize] = false
+        break
+      end
+      wi += 1
+    end
+    if spawned_hv > 0
+      report.hv_active = true
+    end
+  end
+
+  # Phase 2: analyze candidates in parallel across up to 64 worker threads.
+  if jobs <= 1 or candidates.len == 0
+    ci: Usize = 0
+    while ci < candidates.len
+      results[ci] = analyze_candidate(candidates[ci], report.catalog, report.license_policy, &workers[0], worker_ok[0])
+      ci += 1
+    end
+  else
+    active_jobs = jobs
+    if want_hv and spawned_hv > 0 and spawned_hv < active_jobs
+      active_jobs = spawned_hv
+    end
+    ctx = ScanBatchCtx.new(candidates, results, report.catalog, report.license_policy, want_hv and spawned_hv > 0)
+    threads = Array[thread.Thread].new()
+    ti: I32 = 0
+    while ti < active_jobs
+      threads.push(spawn_batch_worker(ctx, &workers[ti.to_usize], worker_ok[ti.to_usize]))
+      ti += 1
+    end
+    ji: Usize = 0
+    while ji < threads.len
+      _ = threads[ji].join()
+      ji += 1
+    end
+    ctx.idx_mtx.destroy()
+  end
+
+  # Shut down pre-spawned HV workers cleanly on the main thread.
+  wc: I32 = 0
+  while wc < 64
+    if worker_ok[wc.to_usize]
+      end_s = "END"
+      _ = workers[wc.to_usize].send(99, end_s.slice(0, end_s.len))
+      _ = workers[wc.to_usize].recv()
+      _ = workers[wc.to_usize].close()
+      worker_ok[wc.to_usize] = false
+    end
+    wc += 1
+  end
+
+  # Phase 3: merge deterministically in candidate order.
+  mi: Usize = 0
+  while mi < candidates.len
+    cand = candidates[mi]
+    res = results[mi]
+    if res.has_build
+      report.builds.push(BuildNode.new(res.build_sys, cand.rel_path, res.build_targets))
+    end
+    if res.status == 2
+      report.skipped_binaries += 1
+      if report.rejected.len < 64
+        report.rejected.push(RejectedItem.new(cand.rel_path, "binary", res.reject_reason))
+      end
+    elsif res.status == 3
+      report.rejected_licenses += 1
+      if report.rejected.len < 64
+        report.rejected.push(RejectedItem.new(cand.rel_path, "license", res.reject_reason))
+      end
+    elsif res.status == 1 and report.files.len < max_files
+      fid = report.files.len.to_i32
+      fnode = FileNode.new(
+        fid,
+        cand.rel_path,
+        cand.base_name,
+        cand.dir_group,
+        res.lang_id,
+        res.size_bytes,
+        res.total_lines,
+        res.code_lines,
+        res.comment_lines,
+        res.blank_lines,
+        res.license_label,
+        res.license_status,
+        res.edges
+      )
+      report.files.push(fnode)
+      report.total_files += 1
+      report.total_bytes += res.size_bytes
+      report.total_lines += res.total_lines
+      report.total_code += res.code_lines
+      report.total_comment += res.comment_lines
+      report.total_blank += res.blank_lines
+      fm_sum = analyze.FileMetrics.new(res.total_lines, res.code_lines, res.comment_lines, res.blank_lines, res.edges)
+      add_stat(report.lang_stats, res.lang_id, res.size_bytes, fm_sum)
+    end
+    mi += 1
+  end
+
+  sort_lang_stats(report.lang_stats)
+  build_dependency_graph(report)
+  report
+end
+
+def scan_repository(root_path: String, license_policy: String, use_hv_requested: Bool, worker_path: String, max_files: Usize) -> RepoReport
+  scan_repository_ex(root_path, license_policy, use_hv_requested, worker_path, max_files, 0)
+end

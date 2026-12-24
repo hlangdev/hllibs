@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_prism package root: multi-language repository architecture analyzer,
+# license/binary guardrails, and HTML/SVG/JSON/TUI/GUI renderers.
+
+import langs
+import guard
+import analyze
+import graph
+import render_svg
+import render_html
+import render_json
+import render_tui
+import render_gui
+
+type LangDef = langs.LangDef
+type LicenseResult = guard.LicenseResult
+type RawEdge = analyze.RawEdge
+type FileMetrics = analyze.FileMetrics
+type FileNode = graph.FileNode
+type LangStat = graph.LangStat
+type GraphEdge = graph.GraphEdge
+type LangFlow = graph.LangFlow
+type BuildNode = graph.BuildNode
+type RejectedItem = graph.RejectedItem
+type RepoReport = graph.RepoReport
+
+def build_languages() -> Array[LangDef]
+  langs.build_languages()
+end
+
+def detect_lang_id(file_path: String) -> I32
+  langs.detect_lang_id(file_path)
+end
+
+def classify_license_text(text: String, policy: String, is_license_file: Bool) -> LicenseResult
+  guard.classify_license_text(text, policy, is_license_file)
+end
+
+def analyze_source(content: String, lang_id: I32, comment_kind: I32) -> FileMetrics
+  analyze.analyze_source(content, lang_id, comment_kind)
+end
+
+def scan_repository(root_path: String, license_policy: String, use_hv_requested: Bool, worker_path: String, max_files: Usize) -> RepoReport
+  graph.scan_repository(root_path, license_policy, use_hv_requested, worker_path, max_files)
+end
+
+def scan_repository_ex(root_path: String, license_policy: String, use_hv_requested: Bool, worker_path: String, max_files: Usize, requested_jobs: I32) -> RepoReport
+  graph.scan_repository_ex(root_path, license_policy, use_hv_requested, worker_path, max_files, requested_jobs)
+end
+
+def to_svg(report: RepoReport) -> String
+  render_svg.render_svg(report)
+end
+
+def to_html(report: RepoReport) -> String
+  render_html.render_html(report)
+end
+
+def to_json(report: RepoReport) -> String
+  render_json.render_json(report)
+end
+
+def to_terminal_summary(report: RepoReport, use_color: Bool) -> String
+  render_json.render_terminal_summary(report, use_color)
+end
+
+def to_tui_snapshot(report: RepoReport, width: I32, height: I32, active_tab: I32, ansi_color: Bool) -> String
+  render_tui.render_tui_snapshot(report, width, height, active_tab, ansi_color)
+end
+
+def run_tui(report: RepoReport, initial_tab: I32) -> I32
+  render_tui.run_tui_interactive(report, initial_tab)
+end
+
+def render_gui_png(report: RepoReport, out_path: String, width: I32, height: I32, active_tab: I32, dark_mode: Bool) -> Bool
+  render_gui.render_gui_screenshot(report, out_path, width, height, active_tab, dark_mode)
+end
+
+def render_gui_png_theme(report: RepoReport, out_path: String, width: I32, height: I32, active_tab: I32, theme_idx: I32) -> Bool
+  render_gui.render_gui_screenshot_theme(report, out_path, width, height, active_tab, theme_idx)
+end
+
+def run_gui(report: RepoReport, width: I32, height: I32, initial_tab: I32, dark_mode: Bool) -> I32
+  render_gui.run_gui_interactive(report, width, height, initial_tab, dark_mode)
+end
+
+def run_gui_theme(report: RepoReport, width: I32, height: I32, initial_tab: I32, theme_idx: I32) -> I32
+  render_gui.run_gui_interactive_theme(report, width, height, initial_tab, theme_idx)
+end
