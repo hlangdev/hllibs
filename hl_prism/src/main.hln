@@ -24,7 +24,7 @@ def print_usage() -> Void
   puts("  --gui                    Launch interactive native hlgui desktop dashboard")
   puts("  --gui-screenshot <file>  Render headless hlgui dashboard to PNG or PPM")
   puts("  --gui-tab <0..4>         Initial GUI tab (0=Overview, 1=Treemap, 2=Graph, 3=Files, 4=Guard)")
-  puts("  --theme <name>           GUI theme: dark|light|midnight|warm-paper|high-contrast|cinema|bauhaus|linen|telemetry|bento|monochrome")
+  puts("  --theme <name|file>      GUI theme preset or .toml/.json theme file (#{render_gui.theme_help_list()})")
   puts("  --width <px>             GUI window/screenshot width (default: 1440)")
   puts("  --height <px>            GUI window/screenshot height (default: 900)")
   puts("  --tui                    Launch interactive 24-bit hl_tui terminal dashboard")
@@ -160,21 +160,15 @@ def main() -> I32
     tui_shot = ts_opt
   end
 
-  theme_idx: I32 = 2
+  theme_spec = "midnight"
   th_opt = p.opts.get("theme")
   if th_opt != nil
-    if th_opt == "dark"
-      theme_idx = 2
-    elsif th_opt == "light"
-      theme_idx = 3
-    else
-      parsed_ti = render_gui.parse_theme_arg(th_opt)
-      if parsed_ti < 0
-        process.eputs("error: invalid --theme '#{th_opt}' (expected #{render_gui.theme_help_list()})")
-        return 1
-      end
-      theme_idx = parsed_ti
+    err_msg = render_gui.validate_theme_spec(th_opt)
+    if err_msg.len > 0
+      process.eputs("error: #{err_msg}")
+      return 1
     end
+    theme_spec = th_opt
   end
 
   gui_tab: I32 = 0
@@ -303,7 +297,7 @@ def main() -> I32
   end
 
   if gui_shot != ""
-    if render_gui.render_gui_screenshot_theme(report, gui_shot, gui_w, gui_h, gui_tab, theme_idx)
+    if render_gui.render_gui_screenshot_spec(report, gui_shot, gui_w, gui_h, gui_tab, theme_spec)
       puts("  Wrote GUI frame:  #{gui_shot} (#{gui_w}x#{gui_h})")
     else
       process.eputs("error: failed to render GUI screenshot #{gui_shot}")
@@ -329,7 +323,7 @@ def main() -> I32
   end
 
   if want_gui
-    rc = render_gui.run_gui_interactive_theme(report, gui_w, gui_h, gui_tab, theme_idx)
+    rc = render_gui.run_gui_interactive_spec(report, gui_w, gui_h, gui_tab, theme_spec)
     if rc != 0
       return rc
     end

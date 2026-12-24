@@ -103,6 +103,7 @@ end
 priv class GuiState
   active_tab: I32
   theme_idx: I32
+  themes: Array[hgui.ThemePack]
   search_query: String
   selected_treemap: I32
   selected_node: I32
@@ -121,9 +122,10 @@ priv class GuiState
       t = 0
     end
     @active_tab = t
-    ti = theme_idx % hgui.theme_preset_count()
+    @themes = hgui.theme_discover_catalog("prism")
+    ti = theme_idx % @themes.len.to_i32
     if ti < 0
-      ti = ti + hgui.theme_preset_count()
+      ti = ti + @themes.len.to_i32
     end
     @theme_idx = ti
     @search_query = ""
@@ -450,7 +452,8 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
     if lic_lbl.len > 18
       lic_lbl = lic_lbl.slice(0, 18).to_string
     end
-    th_lbl = "Theme: #{hgui.theme_preset_name(st.theme_idx)}"
+    cur_pack = st.themes[st.theme_idx.to_usize % st.themes.len]
+    th_lbl = "Theme: #{cur_pack.name}"
     w1 = hcan.canvas_measure_text_px(&bar.canvas, hv_lbl, 12, true) + 26
     w2 = hcan.canvas_measure_text_px(&bar.canvas, lic_lbl, 12, true) + 26
     w3 = hcan.canvas_measure_text_px(&bar.canvas, th_lbl, 12, true) + 24
@@ -461,7 +464,7 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
     bar.badge(hv_lbl, hv_col)
     bar.badge(lic_lbl, hcol.color_from_hex(0x38BDF8))
     if bar.compact_button(th_lbl)
-      st.theme_idx = (st.theme_idx + 1) % hgui.theme_preset_count()
+      st.theme_idx = (st.theme_idx + 1) % st.themes.len.to_i32
     end
   end
 
@@ -834,16 +837,62 @@ def parse_theme_arg(name: String) -> I32
 end
 
 def theme_help_list() -> String
-  hgui.theme_list_help()
+  "#{hgui.theme_list_help()}|<file.toml>|<file.json>"
 end
 
-def render_gui_screenshot_theme(
+def validate_theme_spec(spec: String) -> String
+  if spec == "dark" or spec == "light"
+    return ""
+  end
+  match hgui.theme_resolve_spec(spec, "prism")
+  when .ok(_)
+    return ""
+  when .err(e)
+    return e
+  end
+end
+
+priv def apply_theme_spec(st: GuiState, spec: String) -> Void
+  if spec.len == 0
+    return
+  end
+  if spec == "dark"
+    st.theme_idx = 2
+    return
+  elsif spec == "light"
+    st.theme_idx = 3
+    return
+  end
+  bi = hgui.theme_index_from_name(spec)
+  if bi >= 0 and bi.to_usize < st.themes.len
+    st.theme_idx = bi
+    return
+  end
+  match hgui.theme_resolve_spec(spec, "prism")
+  when .ok(pack)
+    # Check if already present in discovered catalog
+    i: Usize = 0
+    while i < st.themes.len
+      if st.themes[i].slug == pack.slug and st.themes[i].name == pack.name
+        st.theme_idx = i.to_i32
+        return
+      end
+      i += 1
+    end
+    st.themes.push(pack)
+    st.theme_idx = (st.themes.len - 1).to_i32
+  when .err(_)
+    # keep default
+  end
+end
+
+def render_gui_screenshot_spec(
   report: graph.RepoReport,
   out_path: String,
   width: I32,
   height: I32,
   active_tab: I32,
-  theme_idx: I32
+  theme_spec: String
 ) -> Bool
   w = width
   h = height
@@ -863,22 +912,33 @@ def render_gui_screenshot_theme(
   _ = hfont.font_engine_init(&fe)
   defer hfont.font_engine_close(&fe)
 
-  st = build_gui_state(report, active_tab, theme_idx)
+  st = build_gui_state(report, active_tab, 2)
+  apply_theme_spec(st, theme_spec)
   inp = hgui.InputState.new()
   c = hcan.canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
   hcan.canvas_set_font(&c, &fe)
-  th = hgui.theme_by_index(st.theme_idx)
+  pack = st.themes[st.theme_idx.to_usize % st.themes.len]
 
-  u = hgui.Ui.new(c, th, inp)
-  # Render two frames so immediate-mode layout state settles cleanly
+  u = hgui.Ui.new(c, pack.theme, inp)
   f: I32 = 0
   while f < 2
-    u.begin_frame(c, th, inp)
+    u.begin_frame_pack(c, pack, inp)
     render_gui_dashboard(u, report, st)
     u.end_frame()
     f += 1
   end
   save_canvas_image(&u.canvas, out_path)
+end
+
+def render_gui_screenshot_theme(
+  report: graph.RepoReport,
+  out_path: String,
+  width: I32,
+  height: I32,
+  active_tab: I32,
+  theme_idx: I32
+) -> Bool
+  render_gui_screenshot_spec(report, out_path, width, height, active_tab, hgui.theme_preset_slug(theme_idx))
 end
 
 def render_gui_screenshot(
@@ -889,19 +949,19 @@ def render_gui_screenshot(
   active_tab: I32,
   dark_mode: Bool
 ) -> Bool
-  t_idx: I32 = 2
+  spec = "midnight"
   if !dark_mode
-    t_idx = 3
+    spec = "warm-paper"
   end
-  render_gui_screenshot_theme(report, out_path, width, height, active_tab, t_idx)
+  render_gui_screenshot_spec(report, out_path, width, height, active_tab, spec)
 end
 
-def run_gui_interactive_theme(
+def run_gui_interactive_spec(
   report: graph.RepoReport,
   width: I32,
   height: I32,
   initial_tab: I32,
-  theme_idx: I32
+  theme_spec: String
 ) -> I32
   w = width
   h = height
@@ -924,7 +984,8 @@ def run_gui_interactive_theme(
   end
   defer hwin.window_close(&win)
 
-  st = build_gui_state(report, initial_tab, theme_idx)
+  st = build_gui_state(report, initial_tab, 2)
+  apply_theme_spec(st, theme_spec)
   inp = hgui.InputState.new()
 
   pb0 = hwin.window_pixel_buffer(&win)
@@ -934,8 +995,8 @@ def run_gui_interactive_theme(
   end
   c0 = hcan.canvas_init(p0_opt, pb0.width, pb0.height)
   hcan.canvas_set_font(&c0, &fe)
-  th0 = hgui.theme_by_index(st.theme_idx)
-  u = hgui.Ui.new(c0, th0, inp)
+  pack0 = st.themes[st.theme_idx.to_usize % st.themes.len]
+  u = hgui.Ui.new(c0, pack0.theme, inp)
   win_ptr = &win
   u.set_clipboard_hooks(
     fn(s: String) -> Void do
@@ -949,14 +1010,14 @@ def run_gui_interactive_theme(
   frames: I32 = 0
   while !hwin.window_is_closed(&win)
     if hwin.window_needs_redraw(&win) or frames < 2
-      th = hgui.theme_by_index(st.theme_idx)
+      pack = st.themes[st.theme_idx.to_usize % st.themes.len]
       inp.sync_from_win(hwin.window_input(&win))
       pb = hwin.window_pixel_buffer(&win)
       px_opt = pb.pixels
       if px_opt != nil
         c = hcan.canvas_init(px_opt, pb.width, pb.height)
         hcan.canvas_set_font(&c, &fe)
-        u.begin_frame(c, th, inp)
+        u.begin_frame_pack(c, pack, inp)
         render_gui_dashboard(u, report, st)
         u.end_frame()
         hwin.window_set_cursor(&win, u.cursor_hint)
@@ -975,6 +1036,16 @@ def run_gui_interactive_theme(
   0
 end
 
+def run_gui_interactive_theme(
+  report: graph.RepoReport,
+  width: I32,
+  height: I32,
+  initial_tab: I32,
+  theme_idx: I32
+) -> I32
+  run_gui_interactive_spec(report, width, height, initial_tab, hgui.theme_preset_slug(theme_idx))
+end
+
 def run_gui_interactive(
   report: graph.RepoReport,
   width: I32,
@@ -982,9 +1053,9 @@ def run_gui_interactive(
   initial_tab: I32,
   dark_mode: Bool
 ) -> I32
-  t_idx: I32 = 2
+  spec = "midnight"
   if !dark_mode
-    t_idx = 3
+    spec = "warm-paper"
   end
-  run_gui_interactive_theme(report, width, height, initial_tab, t_idx)
+  run_gui_interactive_spec(report, width, height, initial_tab, spec)
 end

@@ -3,11 +3,15 @@
 #
 # hlgui package root.
 
+import "std/result" as res
 import "hlgraphics/color" as color
 import "theme" as th
+import "theme_io" as tio
 import "widgets_ext" as wx
 import "ui" as ui
 
+type ThemeStyle = th.ThemeStyle
+type ThemePack = th.ThemePack
 type InputState = ui.InputState
 type Ui = ui.Ui
 type UiCtx = ui.Ui
@@ -102,6 +106,87 @@ end
 
 def theme_list_help() -> String
   th.theme_list_help()
+end
+
+@[nogc]
+def theme_font_sans() -> I32
+  th.theme_font_sans()
+end
+
+@[nogc]
+def theme_font_serif() -> I32
+  th.theme_font_serif()
+end
+
+@[nogc]
+def theme_font_mono() -> I32
+  th.theme_font_mono()
+end
+
+@[nogc]
+def theme_style_default() -> ThemeStyle
+  th.theme_style_default()
+end
+
+@[nogc]
+def theme_style_by_index(idx: I32) -> ThemeStyle
+  th.theme_style_by_index(idx)
+end
+
+def theme_pack_by_index(idx: I32) -> ThemePack
+  th.theme_pack_by_index(idx)
+end
+
+def theme_pack_by_name(name: String) -> ThemePack
+  th.theme_pack_by_name(name)
+end
+
+def theme_font_name(kind: I32) -> String
+  th.theme_font_name(kind)
+end
+
+def theme_font_from_name(name: String) -> I32
+  th.theme_font_from_name(name)
+end
+
+def theme_parse_hex_color(raw: String) -> color.Color?
+  tio.theme_parse_hex_color(raw)
+end
+
+def theme_format_hex_color(c: color.Color) -> String
+  tio.theme_format_hex_color(c)
+end
+
+def theme_parse_toml(text: String) -> res.Result[ThemePack, String]
+  tio.theme_parse_toml(text)
+end
+
+def theme_parse_json(text: String) -> res.Result[ThemePack, String]
+  tio.theme_parse_json(text)
+end
+
+def theme_load_file(file_path: String) -> res.Result[ThemePack, String]
+  tio.theme_load_file(file_path)
+end
+
+def theme_to_toml(pack: ThemePack) -> String
+  tio.theme_to_toml(pack)
+end
+
+def theme_to_json(pack: ThemePack) -> String
+  tio.theme_to_json(pack)
+end
+
+def theme_user_dirs(app_name: String) -> Array[String]
+  tio.theme_user_dirs(app_name)
+end
+
+def theme_discover_catalog(app_name: String) -> Array[ThemePack]
+  tio.theme_discover_catalog(app_name)
+end
+
+def theme_resolve_spec(spec: String, app_name: String) -> res.Result[ThemePack, String]
+  tio.theme_resolve_spec(spec, app_name)
 end
 
 @[nogc]

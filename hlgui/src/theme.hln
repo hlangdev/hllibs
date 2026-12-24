@@ -422,6 +422,115 @@ def theme_list_help() -> String
   "dark|light|midnight|warm-paper|high-contrast|cinema|bauhaus|linen|telemetry|bento|monochrome"
 end
 
+# Structural theme tokens beyond colors and corner radius.
+# font constants: 0 = sans, 1 = serif, 2 = mono
+struct ThemeStyle
+  border_width: I32
+  panel_padding: I32
+  item_gap: I32
+  shadow_blur: I32
+  heading_font: I32
+  body_font: I32
+  show_accent_bar: Bool
+end
+
+struct ThemePack
+  name: String
+  slug: String
+  theme: color.Theme
+  style: ThemeStyle
+end
+
+@[nogc]
+def theme_font_sans() -> I32
+  0
+end
+
+@[nogc]
+def theme_font_serif() -> I32
+  1
+end
+
+@[nogc]
+def theme_font_mono() -> I32
+  2
+end
+
+@[nogc]
+def theme_style_default() -> ThemeStyle
+  ThemeStyle.new(1, 16, 8, 10, 0, 0, true)
+end
+
+@[nogc]
+def theme_style_by_index(idx: I32) -> ThemeStyle
+  n = theme_preset_count()
+  m = idx % n
+  if m < 0
+    m = m + n
+  end
+  if m == 4
+    # High Contrast: crisp 2px border, zero shadow
+    return ThemeStyle.new(2, 16, 8, 0, 0, 0, true)
+  elsif m == 5
+    # Cinema: deep luminous shadow, balanced spacing
+    return ThemeStyle.new(1, 16, 8, 14, 0, 0, true)
+  elsif m == 6
+    # Bauhaus: stark 2px ink borders, flat poster (0 shadow), mono headings, no accent strip
+    return ThemeStyle.new(2, 16, 8, 0, 2, 0, false)
+  elsif m == 7
+    # Linen: editorial serif headings, airy padding and gaps
+    return ThemeStyle.new(1, 18, 10, 8, 1, 0, true)
+  elsif m == 8
+    # Telemetry: compact flight-deck density, full monospace typography
+    return ThemeStyle.new(1, 12, 6, 4, 2, 2, true)
+  elsif m == 9
+    # Bento: airy bento cards, lush shadow depth
+    return ThemeStyle.new(1, 18, 10, 14, 0, 0, true)
+  elsif m == 10
+    # Monochrome: restrained precision mono headings, minimal shadow, no accent strip
+    return ThemeStyle.new(1, 16, 8, 4, 2, 0, false)
+  end
+  theme_style_default()
+end
+
+def theme_pack_by_index(idx: I32) -> ThemePack
+  ThemePack.new(
+    theme_preset_name(idx),
+    theme_preset_slug(idx),
+    theme_by_index(idx),
+    theme_style_by_index(idx)
+  )
+end
+
+def theme_pack_by_name(name: String) -> ThemePack
+  idx = theme_index_from_name(name)
+  if idx < 0
+    return theme_pack_by_index(0)
+  end
+  theme_pack_by_index(idx)
+end
+
+def theme_font_name(kind: I32) -> String
+  if kind == 1
+    return "serif"
+  elsif kind == 2
+    return "mono"
+  end
+  "sans"
+end
+
+def theme_font_from_name(name: String) -> I32
+  s = str.to_lower(str.trim(name))
+  if s == "serif"
+    return 1
+  elsif s == "mono" or s == "monospace"
+    return 2
+  elsif s == "sans" or s == "sans-serif" or s == "sans_serif"
+    return 0
+  end
+  -1
+end
+
 @[nogc]
 def theme_with_accent(t: color.Theme, accent: color.Color) -> color.Theme
   accent_end = color.color_lerp(accent, color.rgb(255, 255, 255), 0.20.to_f32)

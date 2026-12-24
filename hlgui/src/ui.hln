@@ -4,13 +4,17 @@
 # High-level immediate-mode GUI toolkit in H.
 # Built on hlgraphics (2D SDF/gradient/FreeType canvas) and hlwin (Wayland, X11/XWayland, Win32).
 
+import "std/result" as res
 import "hlgraphics/color"
 import "hlgraphics/font"
 import "hlgraphics/canvas"
 import "hlwin/events"
 import "theme" as th
+import "theme_io" as tio
 import "widgets_ext" as wx
 
+type ThemeStyle = th.ThemeStyle
+type ThemePack = th.ThemePack
 type TableColumn = wx.TableColumn
 type TableResult = wx.TableResult
 type ToastKind = wx.ToastKind
@@ -92,6 +96,87 @@ end
 
 def theme_list_help() -> String
   th.theme_list_help()
+end
+
+@[nogc]
+def theme_font_sans() -> I32
+  th.theme_font_sans()
+end
+
+@[nogc]
+def theme_font_serif() -> I32
+  th.theme_font_serif()
+end
+
+@[nogc]
+def theme_font_mono() -> I32
+  th.theme_font_mono()
+end
+
+@[nogc]
+def theme_style_default() -> ThemeStyle
+  th.theme_style_default()
+end
+
+@[nogc]
+def theme_style_by_index(idx: I32) -> ThemeStyle
+  th.theme_style_by_index(idx)
+end
+
+def theme_pack_by_index(idx: I32) -> ThemePack
+  th.theme_pack_by_index(idx)
+end
+
+def theme_pack_by_name(name: String) -> ThemePack
+  th.theme_pack_by_name(name)
+end
+
+def theme_font_name(kind: I32) -> String
+  th.theme_font_name(kind)
+end
+
+def theme_font_from_name(name: String) -> I32
+  th.theme_font_from_name(name)
+end
+
+def theme_parse_hex_color(raw: String) -> Color?
+  tio.theme_parse_hex_color(raw)
+end
+
+def theme_format_hex_color(c: Color) -> String
+  tio.theme_format_hex_color(c)
+end
+
+def theme_parse_toml(text: String) -> res.Result[ThemePack, String]
+  tio.theme_parse_toml(text)
+end
+
+def theme_parse_json(text: String) -> res.Result[ThemePack, String]
+  tio.theme_parse_json(text)
+end
+
+def theme_load_file(file_path: String) -> res.Result[ThemePack, String]
+  tio.theme_load_file(file_path)
+end
+
+def theme_to_toml(pack: ThemePack) -> String
+  tio.theme_to_toml(pack)
+end
+
+def theme_to_json(pack: ThemePack) -> String
+  tio.theme_to_json(pack)
+end
+
+def theme_user_dirs(app_name: String) -> Array[String]
+  tio.theme_user_dirs(app_name)
+end
+
+def theme_discover_catalog(app_name: String) -> Array[ThemePack]
+  tio.theme_discover_catalog(app_name)
+end
+
+def theme_resolve_spec(spec: String, app_name: String) -> res.Result[ThemePack, String]
+  tio.theme_resolve_spec(spec, app_name)
 end
 
 @[nogc]
@@ -574,10 +659,12 @@ class Ui
   menu_group_items: Array[String]
   menu_group_hov: I32
   menu_bar_rect: Rect
+  style: ThemeStyle
 
   def initialize(canvas: Canvas, theme: Theme, input: InputState)
     @canvas = canvas
     @theme = theme
+    @style = th.theme_style_default()
     @input = input
     @layouts = Array[LayoutFrame].new()
     @clip_stack = Array[Rect].new()
@@ -874,6 +961,20 @@ class Ui
       i += 1
     end
     0
+  end
+
+  def set_style(st: ThemeStyle) -> Void
+    @style = st
+  end
+
+  def begin_frame_styled(canvas: Canvas, theme: Theme, style: ThemeStyle, input: InputState) -> Void
+    @style = style
+    self.begin_frame(canvas, theme, input)
+  end
+
+  def begin_frame_pack(canvas: Canvas, pack: ThemePack, input: InputState) -> Void
+    @style = pack.style
+    self.begin_frame(canvas, pack.theme, input)
   end
 
   def begin_frame(canvas: Canvas, theme: Theme, input: InputState) -> Void
@@ -1268,11 +1369,21 @@ class Ui
     if @theme.corner_radius >= 10 and hdr_rad < 12
       hdr_rad = 12
     end
-    canvas_fill_shadow(&@canvas, r, hdr_rad, 8, 3, @theme.shadow)
+    bw = @style.border_width
+    if bw < 0
+      bw = 0
+    end
+    if @style.shadow_blur > 0
+      sb = @style.shadow_blur
+      if sb > 10
+        sb = 10
+      end
+      canvas_fill_shadow(&@canvas, r, hdr_rad, sb, 3, @theme.shadow)
+    end
     canvas_fill_rounded_gradient(
       &@canvas, r, hdr_rad,
       @theme.panel_header_bg, @theme.panel_bg,
-      false, 1, @theme.panel_border, @theme.panel_highlight
+      false, bw, @theme.panel_border, @theme.panel_highlight
     )
 
     # Gradient H brand emblem pill
@@ -1283,13 +1394,13 @@ class Ui
       @theme.accent, @theme.accent_end,
       true, 0, @theme.accent, rgba(255, 255, 255, 70)
     )
-    lw = canvas_measure_text_px(&@canvas, "H", 20, true)
+    lw = canvas_measure_styled_text_px(&@canvas, "H", 20, true, @style.heading_font)
     lh = canvas_text_height_px(&@canvas, 20, true)
-    canvas_draw_text_px(&@canvas, logo.x + (logo.w - lw) / 2, logo.y + (logo.h - lh) / 2 + 1, "H", 20, true, @theme.accent_text)
+    canvas_draw_styled_text_px(&@canvas, logo.x + (logo.w - lw) / 2, logo.y + (logo.h - lh) / 2 + 1, "H", 20, true, @style.heading_font, @theme.accent_text)
 
     # Title + subtitle
-    canvas_draw_text_px(&@canvas, r.x + 58, r.y + 9, title, 18, true, @theme.text)
-    canvas_draw_text_px(&@canvas, r.x + 58, r.y + 32, subtitle, 12, false, @theme.text_muted)
+    canvas_draw_styled_text_px(&@canvas, r.x + 58, r.y + 9, title, 18, true, @style.heading_font, @theme.text)
+    canvas_draw_styled_text_px(&@canvas, r.x + 58, r.y + 32, subtitle, 12, false, @style.body_font, @theme.text_muted)
 
     # Right-side action/badge slot
     slot_x = r.x + 270
@@ -1334,7 +1445,11 @@ class Ui
     r = self.allocate(0, 40)
     outer_rad = self.theme_radius(10)
     inner_rad = self.theme_radius(7)
-    canvas_fill_rounded_rect(&@canvas, r, outer_rad, @theme.input_bg, 1, @theme.panel_border)
+    tbw = @style.border_width
+    if tbw < 0
+      tbw = 0
+    end
+    canvas_fill_rounded_rect(&@canvas, r, outer_rad, @theme.input_bg, tbw, @theme.panel_border)
     n = labels.len.to_i32
     if n <= 0
       return active_idx
@@ -1378,7 +1493,7 @@ class Ui
       end
 
       lbl = labels[i.to_usize]
-      tw = canvas_measure_text_px(&@canvas, lbl, 14, is_sel)
+      tw = canvas_measure_styled_text_px(&@canvas, lbl, 14, is_sel, @style.body_font)
       th = canvas_text_height_px(&@canvas, 14, is_sel)
       tcol = @theme.text_muted
       if is_sel
@@ -1386,7 +1501,7 @@ class Ui
       elsif hovered
         tcol = @theme.text
       end
-      canvas_draw_text_px(&@canvas, tr.x + (tr.w - tw) / 2, tr.y + (tr.h - th) / 2 + 1, lbl, 14, is_sel, tcol)
+      canvas_draw_styled_text_px(&@canvas, tr.x + (tr.w - tw) / 2, tr.y + (tr.h - th) / 2 + 1, lbl, 14, is_sel, @style.body_font, tcol)
       i += 1
     end
     next_active
@@ -1706,23 +1821,40 @@ class Ui
 
   def panel_w(title: String, width: I32, height: I32) -> Void
     outer = self.allocate(width, height)
-    canvas_fill_shadow(&@canvas, outer, @theme.corner_radius, 10, 4, @theme.shadow)
+    bw = @style.border_width
+    if bw < 0
+      bw = 0
+    end
+    if @style.shadow_blur > 0
+      canvas_fill_shadow(&@canvas, outer, @theme.corner_radius, @style.shadow_blur, 4, @theme.shadow)
+    end
     canvas_fill_rounded_gradient(
       &@canvas, outer, @theme.corner_radius,
       @theme.panel_header_bg, @theme.panel_bg,
-      false, 1, @theme.panel_border, @theme.panel_highlight
+      false, bw, @theme.panel_border, @theme.panel_highlight
     )
 
-    pad: I32 = 16
+    pad = @style.panel_padding
+    if pad < 8
+      pad = 8
+    end
+    gap = @style.item_gap
+    if gap < 2
+      gap = 2
+    end
     top_y = outer.y + pad
     if title.len > 0
-      # Accent bar + crisp bold section heading
-      canvas_fill_rounded_gradient(
-        &@canvas, Rect.new(outer.x + pad, top_y + 2, 4, 16), 2,
-        @theme.accent, @theme.accent_end,
-        false, 0, @theme.accent, rgba(0, 0, 0, 0)
-      )
-      canvas_draw_text_px(&@canvas, outer.x + pad + 12, top_y, title, 15, true, @theme.text)
+      title_x = outer.x + pad
+      if @style.show_accent_bar
+        # Accent bar + crisp bold section heading
+        canvas_fill_rounded_gradient(
+          &@canvas, Rect.new(outer.x + pad, top_y + 2, 4, 16), 2,
+          @theme.accent, @theme.accent_end,
+          false, 0, @theme.accent, rgba(0, 0, 0, 0)
+        )
+        title_x = outer.x + pad + 12
+      end
+      canvas_draw_styled_text_px(&@canvas, title_x, top_y, title, 15, true, @style.heading_font, @theme.text)
       top_y = top_y + 26
       canvas_fill_rect(&@canvas, Rect.new(outer.x + pad, top_y, outer.w - pad * 2, 1), @theme.panel_border)
       top_y = top_y + 12
@@ -1734,7 +1866,7 @@ class Ui
     end
     inner = Rect.new(outer.x + pad, top_y, outer.w - pad * 2, inner_h)
     self.push_clip(inner)
-    @layouts.push(LayoutFrame.new(inner, 8, LayoutDir.vertical))
+    @layouts.push(LayoutFrame.new(inner, gap, LayoutDir.vertical))
     yield self
     _ = @layouts.pop()
     self.pop_clip()
@@ -1753,21 +1885,21 @@ class Ui
 
   def heading(text: String) -> Void
     fpx = self.scaled_i32(24)
-    tw = canvas_measure_text_px(&@canvas, text, fpx, true)
+    tw = canvas_measure_styled_text_px(&@canvas, text, fpx, true, @style.heading_font)
     r = self.allocate(tw, self.scaled_i32(30))
-    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, fpx, true, @theme.text)
+    canvas_draw_styled_text_px(&@canvas, r.x, r.y + 1, text, fpx, true, @style.heading_font, @theme.text)
   end
 
   def subheading(text: String) -> Void
     fpx = self.scaled_i32(17)
-    tw = canvas_measure_text_px(&@canvas, text, fpx, true)
+    tw = canvas_measure_styled_text_px(&@canvas, text, fpx, true, @style.heading_font)
     r = self.allocate(tw, self.scaled_i32(24))
-    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, fpx, true, @theme.text)
+    canvas_draw_styled_text_px(&@canvas, r.x, r.y + 1, text, fpx, true, @style.heading_font, @theme.text)
   end
 
   def label(text: String) -> Void
     fpx = self.scaled_i32(14)
-    tw = canvas_measure_text_px(&@canvas, text, fpx, false)
+    tw = canvas_measure_styled_text_px(&@canvas, text, fpx, false, @style.body_font)
     th = canvas_text_height_px(&@canvas, fpx, false)
     lf = self.current_layout()
     lh: I32 = self.scaled_i32(20)
@@ -1775,25 +1907,25 @@ class Ui
       lh = lf.bounds.h
     end
     r = self.allocate(tw, lh)
-    canvas_draw_text_px(&@canvas, r.x, r.y + (r.h - th) / 2 + 1, text, fpx, false, @theme.text)
+    canvas_draw_styled_text_px(&@canvas, r.x, r.y + (r.h - th) / 2 + 1, text, fpx, false, @style.body_font, @theme.text)
   end
 
   def muted_label(text: String) -> Void
     fpx = self.scaled_i32(12)
-    tw = canvas_measure_text_px(&@canvas, text, fpx, false)
+    tw = canvas_measure_styled_text_px(&@canvas, text, fpx, false, @style.body_font)
     r = self.allocate(tw, self.scaled_i32(17))
-    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, fpx, false, @theme.text_muted)
+    canvas_draw_styled_text_px(&@canvas, r.x, r.y + 1, text, fpx, false, @style.body_font, @theme.text_muted)
   end
 
   def kv_row(key: String, value: String, val_col: Color) -> Void
     r = self.allocate(0, 22)
-    canvas_draw_text_px(&@canvas, r.x, r.y + 2, key, 13, false, @theme.text_muted)
-    vw = canvas_measure_text_px(&@canvas, value, 13, true)
+    canvas_draw_styled_text_px(&@canvas, r.x, r.y + 2, key, 13, false, @style.body_font, @theme.text_muted)
+    vw = canvas_measure_styled_text_px(&@canvas, value, 13, true, @style.body_font)
     vx = r.x + r.w - vw
     if vx < r.x + 110
       vx = r.x + 110
     end
-    canvas_draw_text_px(&@canvas, vx, r.y + 2, value, 13, true, val_col)
+    canvas_draw_styled_text_px(&@canvas, vx, r.y + 2, value, 13, true, @style.body_font, val_col)
   end
 
   def button(text: String) -> Bool
@@ -4345,11 +4477,17 @@ class Ui
       bdr = color_lerp(@theme.panel_border, accent, 0.55.to_f32)
     end
 
-    canvas_fill_shadow(&@canvas, r, rad, 10, 4, @theme.shadow)
+    bw = @style.border_width
+    if bw < 0
+      bw = 0
+    end
+    if @style.shadow_blur > 0
+      canvas_fill_shadow(&@canvas, r, rad, @style.shadow_blur, 4, @theme.shadow)
+    end
     canvas_fill_rounded_gradient(
       &@canvas, r, rad,
       @theme.panel_header_bg, @theme.panel_bg,
-      false, 1, bdr, @theme.panel_highlight
+      false, bw, bdr, @theme.panel_highlight
     )
 
     self.push_clip(Rect.new(r.x + 1, r.y + 1, r.w - 2, r.h - 2))

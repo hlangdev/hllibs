@@ -1,0 +1,734 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# External TOML and JSON theme loader, serializer, and XDG/APPDATA theme
+# directory discovery for hlgui. Supports partial overrides over any built-in
+# preset (`base = "cinema"`, etc.) for colors and structural ThemeStyle tokens.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/result" as res
+import "std/str" as str
+import "std/toml" as toml
+import "hlgraphics/color" as color
+import "theme" as th
+
+priv def hex_digit_val(b: U8) -> I32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_i32
+  elsif b >= 'a' and b <= 'f'
+    return (b - 'a').to_i32 + 10
+  elsif b >= 'A' and b <= 'F'
+    return (b - 'A').to_i32 + 10
+  end
+  -1
+end
+
+# Parse "#RRGGBB" or "#RRGGBBAA" (with or without leading '#') into Color.
+def theme_parse_hex_color(raw: String) -> color.Color?
+  s = str.trim(raw)
+  off: Usize = 0
+  if s.len > 0 and s[0] == 35
+    off = 1
+  end
+  rem = s.len - off
+  if rem != 6 and rem != 8
+    return nil
+  end
+  vals = StaticArray[I32, 8].zero()
+  i: Usize = 0
+  while i < rem
+    d = hex_digit_val(s[off + i])
+    if d < 0
+      return nil
+    end
+    vals[i] = d
+    i += 1
+  end
+  r = (vals[0] * 16 + vals[1]).to_u8
+  g = (vals[2] * 16 + vals[3]).to_u8
+  b = (vals[4] * 16 + vals[5]).to_u8
+  a: U8 = 255
+  if rem == 8
+    a = (vals[6] * 16 + vals[7]).to_u8
+  end
+  color.rgba(r, g, b, a)
+end
+
+priv def push_hex_byte(buf: Array[U8], v: U8) -> Void
+  hex = "0123456789ABCDEF"
+  buf.push(hex[(v >> 4).to_usize])
+  buf.push(hex[(v & 0x0F).to_usize])
+end
+
+def theme_format_hex_color(c: color.Color) -> String
+  buf = Array[U8].new()
+  buf.push(35)
+  push_hex_byte(buf, c.r)
+  push_hex_byte(buf, c.g)
+  push_hex_byte(buf, c.b)
+  if c.a != 255
+    push_hex_byte(buf, c.a)
+  end
+  buf.as_slice.to_string
+end
+
+priv def clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+priv def apply_color_field(t: color.Theme, key: String, c: color.Color) -> color.Theme
+  out = t
+  if key == "bg"
+    out.bg = c
+  elsif key == "bg_bottom"
+    out.bg_bottom = c
+  elsif key == "panel_bg"
+    out.panel_bg = c
+  elsif key == "panel_header_bg"
+    out.panel_header_bg = c
+  elsif key == "panel_border"
+    out.panel_border = c
+  elsif key == "panel_highlight"
+    out.panel_highlight = c
+  elsif key == "text"
+    out.text = c
+  elsif key == "text_muted"
+    out.text_muted = c
+  elsif key == "accent"
+    out = th.theme_with_accent(out, c)
+  elsif key == "accent_end"
+    out.accent_end = c
+  elsif key == "accent_hover"
+    out.accent_hover = c
+  elsif key == "accent_active"
+    out.accent_active = c
+  elsif key == "accent_text"
+    out.accent_text = c
+  elsif key == "surface"
+    out.surface = c
+  elsif key == "surface_hover"
+    out.surface_hover = c
+  elsif key == "surface_active"
+    out.surface_active = c
+  elsif key == "input_bg"
+    out.input_bg = c
+  elsif key == "input_focus_border"
+    out.input_focus_border = c
+  elsif key == "success"
+    out.success = c
+  elsif key == "warning"
+    out.warning = c
+  elsif key == "danger"
+    out.danger = c
+  elsif key == "shadow"
+    out.shadow = c
+  end
+  out
+end
+
+priv def apply_density_preset(st: th.ThemeStyle, density: String) -> th.ThemeStyle
+  out = st
+  d = str.to_lower(str.trim(density))
+  if d == "compact" or d == "dense"
+    out.panel_padding = 12
+    out.item_gap = 6
+  elsif d == "airy" or d == "spacious" or d == "relaxed"
+    out.panel_padding = 18
+    out.item_gap = 10
+  elsif d == "normal" or d == "default" or d == "balanced"
+    out.panel_padding = 16
+    out.item_gap = 8
+  end
+  out
+end
+
+priv def sanitize_slug(name: String) -> String
+  low = str.to_lower(str.trim(name))
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < low.len
+    b = low[i]
+    if (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')
+      buf.push(b)
+    elsif b == '-' or b == '_' or b == ' '
+      if buf.len > 0 and buf[buf.len - 1] != '-'
+        buf.push('-')
+      end
+    end
+    i += 1
+  end
+  if buf.len == 0
+    return "custom"
+  end
+  buf.as_slice.to_string
+end
+
+priv def apply_toml_color_table(t: color.Theme, tbl: toml.TomlValue) -> color.Theme
+  keys = [
+    "accent",
+    "bg", "bg_bottom", "panel_bg", "panel_header_bg", "panel_border", "panel_highlight",
+    "text", "text_muted",
+    "accent_end", "accent_hover", "accent_active", "accent_text",
+    "surface", "surface_hover", "surface_active",
+    "input_bg", "input_focus_border",
+    "success", "warning", "danger", "shadow"
+  ]
+  out = t
+  i: Usize = 0
+  while i < keys.len
+    k = keys[i]
+    sv = toml.get_str(tbl, k)
+    if sv != nil
+      col = theme_parse_hex_color(sv)
+      if col != nil
+        out = apply_color_field(out, k, col)
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+priv def apply_toml_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, tbl: toml.TomlValue) -> th.ThemePack
+  t = t_in
+  st = st_in
+
+  dens = toml.get_str(tbl, "density")
+  if dens != nil
+    st = apply_density_preset(st, dens)
+  end
+
+  cr = toml.get_i64(tbl, "corner_radius")
+  if cr != nil
+    t.corner_radius = clamp_i32(cr.to_i32, 0, 24)
+  end
+
+  dk = toml.get_bool(tbl, "is_dark")
+  if dk != nil
+    t.is_dark = dk
+  end
+
+  bw = toml.get_i64(tbl, "border_width")
+  if bw != nil
+    st.border_width = clamp_i32(bw.to_i32, 0, 4)
+  end
+
+  pp = toml.get_i64(tbl, "panel_padding")
+  if pp != nil
+    st.panel_padding = clamp_i32(pp.to_i32, 6, 32)
+  end
+
+  ig = toml.get_i64(tbl, "item_gap")
+  if ig != nil
+    st.item_gap = clamp_i32(ig.to_i32, 2, 24)
+  end
+
+  sb = toml.get_i64(tbl, "shadow_blur")
+  if sb != nil
+    st.shadow_blur = clamp_i32(sb.to_i32, 0, 24)
+  end
+
+  # Single "font" sets both heading and body unless overridden individually
+  f_all = toml.get_str(tbl, "font")
+  if f_all != nil
+    fk = th.theme_font_from_name(f_all)
+    if fk >= 0
+      st.heading_font = fk
+      st.body_font = fk
+    end
+  end
+
+  hf = toml.get_str(tbl, "heading_font")
+  if hf != nil
+    fk = th.theme_font_from_name(hf)
+    if fk >= 0
+      st.heading_font = fk
+    end
+  end
+
+  bf = toml.get_str(tbl, "body_font")
+  if bf != nil
+    fk = th.theme_font_from_name(bf)
+    if fk >= 0
+      st.body_font = fk
+    end
+  end
+
+  ab = toml.get_bool(tbl, "show_accent_bar")
+  if ab != nil
+    st.show_accent_bar = ab
+  end
+
+  th.ThemePack.new("", "", t, st)
+end
+
+def theme_parse_toml(text: String) -> res.Result[th.ThemePack, String]
+  parsed = toml.parse(text)
+  match parsed
+  when .err(e)
+    return res.Result[th.ThemePack, String].err("invalid theme TOML: #{e}")
+  when .ok(root)
+    base_idx: I32 = 0
+    base_opt = toml.get_str(root, "base")
+    if base_opt != nil
+      bi = th.theme_index_from_name(base_opt)
+      if bi >= 0
+        base_idx = bi
+      end
+    end
+
+    pack = th.theme_pack_by_index(base_idx)
+    name_opt = toml.get_str(root, "name")
+    if name_opt != nil and str.trim(name_opt).len > 0
+      pack.name = str.trim(name_opt)
+      pack.slug = sanitize_slug(pack.name)
+    end
+    slug_opt = toml.get_str(root, "slug")
+    if slug_opt != nil and str.trim(slug_opt).len > 0
+      pack.slug = sanitize_slug(slug_opt)
+    end
+
+    # Support flat top-level overrides as well as [colors] and [style] tables
+    t = apply_toml_color_table(pack.theme, root)
+    ctbl = toml.get(root, "colors")
+    if ctbl != nil
+      t = apply_toml_color_table(t, ctbl)
+    end
+
+    p1 = apply_toml_style_fields(t, pack.style, root)
+    t = p1.theme
+    st = p1.style
+    stbl = toml.get(root, "style")
+    if stbl != nil
+      p2 = apply_toml_style_fields(t, st, stbl)
+      t = p2.theme
+      st = p2.style
+    end
+
+    pack.theme = t
+    pack.style = st
+    return res.Result[th.ThemePack, String].ok(pack)
+  end
+end
+
+priv def apply_json_color_obj(t: color.Theme, obj: json.JsonValue) -> color.Theme
+  keys = [
+    "accent",
+    "bg", "bg_bottom", "panel_bg", "panel_header_bg", "panel_border", "panel_highlight",
+    "text", "text_muted",
+    "accent_end", "accent_hover", "accent_active", "accent_text",
+    "surface", "surface_hover", "surface_active",
+    "input_bg", "input_focus_border",
+    "success", "warning", "danger", "shadow"
+  ]
+  out = t
+  i: Usize = 0
+  while i < keys.len
+    k = keys[i]
+    sv = json.obj_get_str(obj, k)
+    if sv != nil
+      col = theme_parse_hex_color(sv)
+      if col != nil
+        out = apply_color_field(out, k, col)
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+priv def apply_json_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, obj: json.JsonValue) -> th.ThemePack
+  t = t_in
+  st = st_in
+
+  dens = json.obj_get_str(obj, "density")
+  if dens != nil
+    st = apply_density_preset(st, dens)
+  end
+
+  cr = json.obj_get_i64(obj, "corner_radius")
+  if cr != nil
+    t.corner_radius = clamp_i32(cr.to_i32, 0, 24)
+  end
+
+  dk = json.obj_get_bool(obj, "is_dark")
+  if dk != nil
+    t.is_dark = dk
+  end
+
+  bw = json.obj_get_i64(obj, "border_width")
+  if bw != nil
+    st.border_width = clamp_i32(bw.to_i32, 0, 4)
+  end
+
+  pp = json.obj_get_i64(obj, "panel_padding")
+  if pp != nil
+    st.panel_padding = clamp_i32(pp.to_i32, 6, 32)
+  end
+
+  ig = json.obj_get_i64(obj, "item_gap")
+  if ig != nil
+    st.item_gap = clamp_i32(ig.to_i32, 2, 24)
+  end
+
+  sb = json.obj_get_i64(obj, "shadow_blur")
+  if sb != nil
+    st.shadow_blur = clamp_i32(sb.to_i32, 0, 24)
+  end
+
+  f_all = json.obj_get_str(obj, "font")
+  if f_all != nil
+    fk = th.theme_font_from_name(f_all)
+    if fk >= 0
+      st.heading_font = fk
+      st.body_font = fk
+    end
+  end
+
+  hf = json.obj_get_str(obj, "heading_font")
+  if hf != nil
+    fk = th.theme_font_from_name(hf)
+    if fk >= 0
+      st.heading_font = fk
+    end
+  end
+
+  bf = json.obj_get_str(obj, "body_font")
+  if bf != nil
+    fk = th.theme_font_from_name(bf)
+    if fk >= 0
+      st.body_font = fk
+    end
+  end
+
+  ab = json.obj_get_bool(obj, "show_accent_bar")
+  if ab != nil
+    st.show_accent_bar = ab
+  end
+
+  th.ThemePack.new("", "", t, st)
+end
+
+def theme_parse_json(text: String) -> res.Result[th.ThemePack, String]
+  parsed = json.parse(text)
+  match parsed
+  when .err(e)
+    return res.Result[th.ThemePack, String].err("invalid theme JSON: #{e}")
+  when .ok(root)
+    base_idx: I32 = 0
+    base_opt = json.obj_get_str(root, "base")
+    if base_opt != nil
+      bi = th.theme_index_from_name(base_opt)
+      if bi >= 0
+        base_idx = bi
+      end
+    end
+
+    pack = th.theme_pack_by_index(base_idx)
+    name_opt = json.obj_get_str(root, "name")
+    if name_opt != nil and str.trim(name_opt).len > 0
+      pack.name = str.trim(name_opt)
+      pack.slug = sanitize_slug(pack.name)
+    end
+    slug_opt = json.obj_get_str(root, "slug")
+    if slug_opt != nil and str.trim(slug_opt).len > 0
+      pack.slug = sanitize_slug(slug_opt)
+    end
+
+    t = apply_json_color_obj(pack.theme, root)
+    cobj = json.obj_get(root, "colors")
+    if cobj != nil
+      t = apply_json_color_obj(t, cobj)
+    end
+
+    p1 = apply_json_style_fields(t, pack.style, root)
+    t = p1.theme
+    st = p1.style
+    sobj = json.obj_get(root, "style")
+    if sobj != nil
+      p2 = apply_json_style_fields(t, st, sobj)
+      t = p2.theme
+      st = p2.style
+    end
+
+    pack.theme = t
+    pack.style = st
+    return res.Result[th.ThemePack, String].ok(pack)
+  end
+end
+
+def theme_load_file(file_path: String) -> res.Result[th.ThemePack, String]
+  txt = fs.read_file(file_path)
+  if txt == nil
+    return res.Result[th.ThemePack, String].err("could not read theme file: #{file_path}")
+  end
+  trimmed = str.trim(txt)
+  is_json = str.ends_with(str.to_lower(file_path), ".json") or (trimmed.len > 0 and trimmed[0] == '{')
+  parsed = res.Result[th.ThemePack, String].err("unparsed")
+  if is_json
+    parsed = theme_parse_json(txt)
+  else
+    parsed = theme_parse_toml(txt)
+  end
+  match parsed
+  when .err(e)
+    return res.Result[th.ThemePack, String].err(e)
+  when .ok(pack)
+    out = pack
+    # If theme file omitted a name, derive one cleanly from the filename stem
+    stem = path.basename(file_path)
+    if str.ends_with(str.to_lower(stem), ".toml")
+      stem = stem.slice(0, stem.len - 5).to_string
+    elsif str.ends_with(str.to_lower(stem), ".json")
+      stem = stem.slice(0, stem.len - 5).to_string
+    end
+    if out.name.len == 0 or out.slug == th.theme_preset_slug(0)
+      if stem.len > 0 and !str.contains(txt, "name")
+        out.name = stem
+        out.slug = sanitize_slug(stem)
+      end
+    end
+    return res.Result[th.ThemePack, String].ok(out)
+  end
+end
+
+def theme_to_toml(pack: th.ThemePack) -> String
+  t = pack.theme
+  st = pack.style
+  dk_s = "false"
+  if t.is_dark
+    dk_s = "true"
+  end
+  ab_s = "false"
+  if st.show_accent_bar
+    ab_s = "true"
+  end
+  out = "name = \"#{pack.name}\"\n"
+  out = out + "slug = \"#{pack.slug}\"\n\n"
+  out = out + "[colors]\n"
+  out = out + "bg = \"#{theme_format_hex_color(t.bg)}\"\n"
+  out = out + "bg_bottom = \"#{theme_format_hex_color(t.bg_bottom)}\"\n"
+  out = out + "panel_bg = \"#{theme_format_hex_color(t.panel_bg)}\"\n"
+  out = out + "panel_header_bg = \"#{theme_format_hex_color(t.panel_header_bg)}\"\n"
+  out = out + "panel_border = \"#{theme_format_hex_color(t.panel_border)}\"\n"
+  out = out + "panel_highlight = \"#{theme_format_hex_color(t.panel_highlight)}\"\n"
+  out = out + "text = \"#{theme_format_hex_color(t.text)}\"\n"
+  out = out + "text_muted = \"#{theme_format_hex_color(t.text_muted)}\"\n"
+  out = out + "accent = \"#{theme_format_hex_color(t.accent)}\"\n"
+  out = out + "accent_end = \"#{theme_format_hex_color(t.accent_end)}\"\n"
+  out = out + "accent_hover = \"#{theme_format_hex_color(t.accent_hover)}\"\n"
+  out = out + "accent_active = \"#{theme_format_hex_color(t.accent_active)}\"\n"
+  out = out + "accent_text = \"#{theme_format_hex_color(t.accent_text)}\"\n"
+  out = out + "surface = \"#{theme_format_hex_color(t.surface)}\"\n"
+  out = out + "surface_hover = \"#{theme_format_hex_color(t.surface_hover)}\"\n"
+  out = out + "surface_active = \"#{theme_format_hex_color(t.surface_active)}\"\n"
+  out = out + "input_bg = \"#{theme_format_hex_color(t.input_bg)}\"\n"
+  out = out + "input_focus_border = \"#{theme_format_hex_color(t.input_focus_border)}\"\n"
+  out = out + "success = \"#{theme_format_hex_color(t.success)}\"\n"
+  out = out + "warning = \"#{theme_format_hex_color(t.warning)}\"\n"
+  out = out + "danger = \"#{theme_format_hex_color(t.danger)}\"\n"
+  out = out + "shadow = \"#{theme_format_hex_color(t.shadow)}\"\n\n"
+  out = out + "[style]\n"
+  out = out + "is_dark = #{dk_s}\n"
+  out = out + "corner_radius = #{t.corner_radius}\n"
+  out = out + "border_width = #{st.border_width}\n"
+  out = out + "panel_padding = #{st.panel_padding}\n"
+  out = out + "item_gap = #{st.item_gap}\n"
+  out = out + "shadow_blur = #{st.shadow_blur}\n"
+  out = out + "heading_font = \"#{th.theme_font_name(st.heading_font)}\"\n"
+  out = out + "body_font = \"#{th.theme_font_name(st.body_font)}\"\n"
+  out = out + "show_accent_bar = #{ab_s}\n"
+  out
+end
+
+def theme_to_json(pack: th.ThemePack) -> String
+  t = pack.theme
+  st = pack.style
+  dk_s = "false"
+  if t.is_dark
+    dk_s = "true"
+  end
+  ab_s = "false"
+  if st.show_accent_bar
+    ab_s = "true"
+  end
+  out = "{\n"
+  out = out + "  \"name\": \"#{pack.name}\",\n"
+  out = out + "  \"slug\": \"#{pack.slug}\",\n"
+  out = out + "  \"colors\": {\n"
+  out = out + "    \"bg\": \"#{theme_format_hex_color(t.bg)}\",\n"
+  out = out + "    \"bg_bottom\": \"#{theme_format_hex_color(t.bg_bottom)}\",\n"
+  out = out + "    \"panel_bg\": \"#{theme_format_hex_color(t.panel_bg)}\",\n"
+  out = out + "    \"panel_header_bg\": \"#{theme_format_hex_color(t.panel_header_bg)}\",\n"
+  out = out + "    \"panel_border\": \"#{theme_format_hex_color(t.panel_border)}\",\n"
+  out = out + "    \"panel_highlight\": \"#{theme_format_hex_color(t.panel_highlight)}\",\n"
+  out = out + "    \"text\": \"#{theme_format_hex_color(t.text)}\",\n"
+  out = out + "    \"text_muted\": \"#{theme_format_hex_color(t.text_muted)}\",\n"
+  out = out + "    \"accent\": \"#{theme_format_hex_color(t.accent)}\",\n"
+  out = out + "    \"accent_end\": \"#{theme_format_hex_color(t.accent_end)}\",\n"
+  out = out + "    \"accent_hover\": \"#{theme_format_hex_color(t.accent_hover)}\",\n"
+  out = out + "    \"accent_active\": \"#{theme_format_hex_color(t.accent_active)}\",\n"
+  out = out + "    \"accent_text\": \"#{theme_format_hex_color(t.accent_text)}\",\n"
+  out = out + "    \"surface\": \"#{theme_format_hex_color(t.surface)}\",\n"
+  out = out + "    \"surface_hover\": \"#{theme_format_hex_color(t.surface_hover)}\",\n"
+  out = out + "    \"surface_active\": \"#{theme_format_hex_color(t.surface_active)}\",\n"
+  out = out + "    \"input_bg\": \"#{theme_format_hex_color(t.input_bg)}\",\n"
+  out = out + "    \"input_focus_border\": \"#{theme_format_hex_color(t.input_focus_border)}\",\n"
+  out = out + "    \"success\": \"#{theme_format_hex_color(t.success)}\",\n"
+  out = out + "    \"warning\": \"#{theme_format_hex_color(t.warning)}\",\n"
+  out = out + "    \"danger\": \"#{theme_format_hex_color(t.danger)}\",\n"
+  out = out + "    \"shadow\": \"#{theme_format_hex_color(t.shadow)}\"\n"
+  out = out + "  },\n"
+  out = out + "  \"style\": {\n"
+  out = out + "    \"is_dark\": #{dk_s},\n"
+  out = out + "    \"corner_radius\": #{t.corner_radius},\n"
+  out = out + "    \"border_width\": #{st.border_width},\n"
+  out = out + "    \"panel_padding\": #{st.panel_padding},\n"
+  out = out + "    \"item_gap\": #{st.item_gap},\n"
+  out = out + "    \"shadow_blur\": #{st.shadow_blur},\n"
+  out = out + "    \"heading_font\": \"#{th.theme_font_name(st.heading_font)}\",\n"
+  out = out + "    \"body_font\": \"#{th.theme_font_name(st.body_font)}\",\n"
+  out = out + "    \"show_accent_bar\": #{ab_s}\n"
+  out = out + "  }\n"
+  out = out + "}\n"
+  out
+end
+
+priv def push_unique_dir(dirs: Array[String], d: String) -> Void
+  if d.len == 0
+    return
+  end
+  i: Usize = 0
+  while i < dirs.len
+    if dirs[i] == d
+      return
+    end
+    i += 1
+  end
+  dirs.push(d)
+end
+
+def theme_user_dirs(app_name: String) -> Array[String]
+  dirs = Array[String].new()
+  cfg_root = ""
+  xdg = env.get("XDG_CONFIG_HOME")
+  if xdg != nil and xdg.len > 0
+    cfg_root = xdg
+  else
+    home = env.get("HOME")
+    if home != nil and home.len > 0
+      cfg_root = path.join(home, ".config")
+    else
+      appdata = env.get("APPDATA")
+      if appdata != nil and appdata.len > 0
+        cfg_root = appdata
+      end
+    end
+  end
+  if cfg_root.len > 0
+    if app_name.len > 0
+      push_unique_dir(dirs, path.join(path.join(cfg_root, app_name), "themes"))
+    end
+    push_unique_dir(dirs, path.join(path.join(cfg_root, "hlgui"), "themes"))
+  end
+  dirs
+end
+
+priv def append_dir_themes(catalog: Array[th.ThemePack], dir_path: String) -> Void
+  if !fs.is_dir(dir_path)
+    return
+  end
+  match fs.list_dir(dir_path)
+  when .err(_)
+    return
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      nm = entries[i].name
+      low = str.to_lower(nm)
+      if str.ends_with(low, ".toml") or str.ends_with(low, ".json")
+        full = path.join(dir_path, nm)
+        if fs.is_file(full)
+          match theme_load_file(full)
+          when .ok(pack)
+            catalog.push(pack)
+          when .err(_)
+            # Skip malformed user theme files gracefully
+          end
+        end
+      end
+      i += 1
+    end
+  end
+end
+
+def theme_discover_catalog(app_name: String) -> Array[th.ThemePack]
+  catalog = Array[th.ThemePack].new()
+  i: I32 = 0
+  n = th.theme_preset_count()
+  while i < n
+    catalog.push(th.theme_pack_by_index(i))
+    i += 1
+  end
+  dirs = theme_user_dirs(app_name)
+  di: Usize = 0
+  while di < dirs.len
+    append_dir_themes(catalog, dirs[di])
+    di += 1
+  end
+  catalog
+end
+
+def theme_resolve_spec(spec: String, app_name: String) -> res.Result[th.ThemePack, String]
+  s = str.trim(spec)
+  if s.len == 0
+    return res.Result[th.ThemePack, String].ok(th.theme_pack_by_index(0))
+  end
+
+  # 1. Built-in preset name or alias
+  bi = th.theme_index_from_name(s)
+  if bi >= 0
+    return res.Result[th.ThemePack, String].ok(th.theme_pack_by_index(bi))
+  end
+
+  # 2. Direct .toml or .json file path
+  if fs.is_file(s)
+    return theme_load_file(s)
+  end
+
+  # 3. Named user theme inside ~/.config/<app>/themes/ or ~/.config/hlgui/themes/
+  low = str.to_lower(s)
+  dirs = theme_user_dirs(app_name)
+  di: Usize = 0
+  while di < dirs.len
+    c_toml = path.join(dirs[di], "#{s}.toml")
+    if fs.is_file(c_toml)
+      return theme_load_file(c_toml)
+    end
+    c_json = path.join(dirs[di], "#{s}.json")
+    if fs.is_file(c_json)
+      return theme_load_file(c_json)
+    end
+    di += 1
+  end
+
+  # Also check discovered catalog by slug or display name
+  cat = theme_discover_catalog(app_name)
+  ci: Usize = 0
+  while ci < cat.len
+    if str.to_lower(cat[ci].slug) == low or str.to_lower(cat[ci].name) == low
+      return res.Result[th.ThemePack, String].ok(cat[ci])
+    end
+    ci += 1
+  end
+
+  res.Result[th.ThemePack, String].err("unknown theme '#{spec}' (expected #{th.theme_list_help()} or a .toml/.json theme file)")
+end

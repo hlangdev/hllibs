@@ -22,10 +22,11 @@ const ft_rtld_lazy: I32 = 1
 const ft_load_render_light: I32 = 0x10004
 const ft_ascii_start: U32 = 32
 const ft_ascii_count: Usize = 95
-# 64 buckets: 0..15 sans regular, 16..31 sans bold, 32..47 mono regular, 48..63 mono bold
+# 96 buckets: 0..15 sans regular, 16..31 sans bold, 32..47 mono regular, 48..63 mono bold,
+# 64..79 serif regular, 80..95 serif bold
 # 16 size steps: 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 36, 42, 48 px
-const ft_size_buckets: Usize = 64
-const ft_total_slots: Usize = 6080
+const ft_size_buckets: Usize = 96
+const ft_total_slots: Usize = 9120
 const ft_unicode_cap: Usize = 2048
 const ft_alpha_pool_cap: Usize = 8388608
 
@@ -63,6 +64,8 @@ struct FontEngine
   face_bold: Ptr[U8]?
   face_mono: Ptr[U8]?
   face_mono_bold: Ptr[U8]?
+  face_serif: Ptr[U8]?
+  face_serif_bold: Ptr[U8]?
   face_fallback: Ptr[U8]?
   fn_init: Ptr[U8]?
   fn_done: Ptr[U8]?
@@ -75,7 +78,7 @@ struct FontEngine
   alpha_used: Usize
   glyphs: Ptr[CachedGlyph]?
   ext_glyphs: Ptr[UnicodeGlyphEntry]?
-  ascenders: StaticArray[I32, 64]
+  ascenders: StaticArray[I32, 96]
   font_label: StaticArray[U8, 64]
   font_label_len: Usize
   mono_label: StaticArray[U8, 64]
@@ -168,7 +171,7 @@ def ft_bucket_px(bucket: Usize) -> I32
 end
 
 @[nogc]
-def ft_choose_bucket_ex(px_size: I32, bold: Bool, mono: Bool) -> Usize
+def ft_choose_bucket_family(px_size: I32, bold: Bool, family: I32) -> Usize
   base: Usize = 4
   if px_size <= 10
     base = 0
@@ -206,22 +209,41 @@ def ft_choose_bucket_ex(px_size: I32, bold: Bool, mono: Bool) -> Usize
   if bold
     base = base + 16
   end
-  if mono
+  if family == 2
     base = base + 32
+  elsif family == 1
+    base = base + 64
   end
   base
 end
 
 @[nogc]
+def ft_choose_bucket_ex(px_size: I32, bold: Bool, mono: Bool) -> Usize
+  fam: I32 = 0
+  if mono
+    fam = 2
+  end
+  ft_choose_bucket_family(px_size, bold, fam)
+end
+
+@[nogc]
 def ft_choose_bucket(px_size: I32, bold: Bool) -> Usize
-  ft_choose_bucket_ex(px_size, bold, false)
+  ft_choose_bucket_family(px_size, bold, 0)
 end
 
 @[nogc]
 def ft_face_for_bucket(fe: Ptr[FontEngine], bucket: Usize) -> Ptr[U8]?
-  is_mono = bucket >= 32
+  is_serif = bucket >= 64
+  is_mono = bucket >= 32 and bucket < 64
   is_bold = (bucket & 16) != 0
-  if is_mono
+  if is_serif
+    if is_bold and fe.face_serif_bold != nil
+      return fe.face_serif_bold
+    end
+    if fe.face_serif != nil
+      return fe.face_serif
+    end
+  elsif is_mono
     if is_bold and fe.face_mono_bold != nil
       return fe.face_mono_bold
     end
@@ -574,6 +596,29 @@ def font_engine_init(fe: Ptr[FontEngine]) -> Bool
   fe.face_mono = mreg
   fe.face_mono_bold = mbold
 
+  # Discover editorial serif regular + bold face (Noto Serif / Liberation Serif / DejaVu Serif)
+  sreg: Ptr[U8]? = nil
+  sbold: Ptr[U8]? = nil
+  if ft_try_open_face(fe, "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSerif-Regular.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSerif-Bold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSerif.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/dejavu/DejaVuSerif.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/local/share/fonts/dejavu/DejaVuSerif-Bold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/freefont/FreeSerif.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf", &sbold)
+  elsif ft_try_open_face(fe, "/System/Library/Fonts/Supplemental/Georgia.ttf", &sreg)
+    _ = ft_try_open_face(fe, "/System/Library/Fonts/Supplemental/Georgia Bold.ttf", &sbold)
+  end
+  fe.face_serif = sreg
+  fe.face_serif_bold = sbold
+
   # Optional broad-Unicode fallback face (DejaVu Sans covers arrows, box drawing, math, symbols)
   if !used_dejavu
     fb: Ptr[U8]? = nil
@@ -643,6 +688,18 @@ def font_engine_close(fe: Ptr[FontEngine]) -> Void
   df_opt = fe.fn_done_face
   if df_opt != nil
     done_face = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](df_opt)
+    fsb_opt = fe.face_serif_bold
+    if fsb_opt != nil
+      fsb: Ptr[U8] = fsb_opt
+      _ = done_face(fsb)
+      fe.face_serif_bold = nil
+    end
+    fs_opt = fe.face_serif
+    if fs_opt != nil
+      fsr: Ptr[U8] = fs_opt
+      _ = done_face(fsr)
+      fe.face_serif = nil
+    end
     fmb_opt = fe.face_mono_bold
     if fmb_opt != nil
       fmb: Ptr[U8] = fmb_opt
@@ -856,13 +913,13 @@ def ft_ensure_glyph(fe: Ptr[FontEngine], bucket: Usize, ch: U8) -> Ptr[CachedGly
 end
 
 @[nogc]
-def font_measure_raw_ex(
+def font_measure_raw_family(
     fe: Ptr[FontEngine]?,
     ptr: Ptr[U8],
     len: Usize,
     px_size: I32,
     bold: Bool,
-    mono: Bool,
+    family: I32,
     tracking_px: I32
   ) -> I32
   if len == 0
@@ -871,7 +928,7 @@ def font_measure_raw_ex(
   if fe != nil
     fep: Ptr[FontEngine] = fe
     if fep.has_truetype
-      bucket = ft_choose_bucket_ex(px_size, bold, mono)
+      bucket = ft_choose_bucket_family(px_size, bold, family)
       total: I32 = 0
       glyphs_seen: I32 = 0
       i: Usize = 0
@@ -927,6 +984,23 @@ def font_measure_raw_ex(
 end
 
 @[nogc]
+def font_measure_raw_ex(
+    fe: Ptr[FontEngine]?,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    mono: Bool,
+    tracking_px: I32
+  ) -> I32
+  fam: I32 = 0
+  if mono
+    fam = 2
+  end
+  font_measure_raw_family(fe, ptr, len, px_size, bold, fam, tracking_px)
+end
+
+@[nogc]
 def font_measure_raw(fe: Ptr[FontEngine]?, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool) -> I32
   font_measure_raw_ex(fe, ptr, len, px_size, bold, false, 0)
 end
@@ -967,7 +1041,7 @@ def font_line_height_px(fe: Ptr[FontEngine]?, px_size: I32, bold: Bool) -> I32
 end
 
 @[nogc]
-def font_draw_raw_ex(
+def font_draw_raw_family(
     fe: Ptr[FontEngine]?,
     pixels: Ptr[U32],
     stride: I32,
@@ -981,7 +1055,7 @@ def font_draw_raw_ex(
     len: Usize,
     px_size: I32,
     bold: Bool,
-    mono: Bool,
+    family: I32,
     tracking_px: I32,
     col: Color
   ) -> I32
@@ -996,7 +1070,7 @@ def font_draw_raw_ex(
     ap_opt = fep.alpha_pool
     if fep.has_truetype and ap_opt != nil
       ap: Ptr[U8] = ap_opt
-      bucket = ft_choose_bucket_ex(px_size, bold, mono)
+      bucket = ft_choose_bucket_family(px_size, bold, family)
       baseline = y + fep.ascenders[bucket]
       pen_x = x
       glyphs_seen: I32 = 0
@@ -1114,6 +1188,32 @@ def font_draw_raw_ex(
     return 0
   end
   drawn_fb
+end
+
+@[nogc]
+def font_draw_raw_ex(
+    fe: Ptr[FontEngine]?,
+    pixels: Ptr[U32],
+    stride: I32,
+    clip_x: I32,
+    clip_y: I32,
+    clip_w: I32,
+    clip_h: I32,
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    mono: Bool,
+    tracking_px: I32,
+    col: Color
+  ) -> I32
+  fam: I32 = 0
+  if mono
+    fam = 2
+  end
+  font_draw_raw_family(fe, pixels, stride, clip_x, clip_y, clip_w, clip_h, x, y, ptr, len, px_size, bold, fam, tracking_px, col)
 end
 
 @[nogc]

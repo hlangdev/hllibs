@@ -998,6 +998,53 @@ def canvas_measure_mono_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Boo
   font_measure_raw_ex(c.font, text.cstr, text.len, px_size, bold, true, 0)
 end
 
+@[nogc]
+def canvas_draw_styled_raw_px(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    font_family: I32,
+    col: Color
+  ) -> Void
+  clip = canvas_clip(c)
+  _ = font_draw_raw_family(c.font, c.pixels, c.stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, font_family, 0, col)
+end
+
+def canvas_draw_styled_text_px(
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    text: String,
+    px_size: I32,
+    bold: Bool,
+    font_family: I32,
+    col: Color
+  ) -> Void
+  canvas_draw_styled_raw_px(c, x, y, text.cstr, text.len, px_size, bold, font_family, col)
+end
+
+def canvas_measure_styled_text_px(
+    c: Ptr[Canvas],
+    text: String,
+    px_size: I32,
+    bold: Bool,
+    font_family: I32
+  ) -> I32
+  font_measure_raw_family(c.font, text.cstr, text.len, px_size, bold, font_family, 0)
+end
+
+def canvas_draw_serif_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
+  canvas_draw_styled_text_px(c, x, y, text, px_size, bold, 1, col)
+end
+
+def canvas_measure_serif_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
+  canvas_measure_styled_text_px(c, text, px_size, bold, 1)
+end
+
 def canvas_draw_tracked_px(
     c: Ptr[Canvas],
     x: I32,

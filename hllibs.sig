@@ -3111,8 +3111,11 @@ fn hl_prism.main.find_default_worker() -> String
 fn hl_prism.main.main() -> I32
 fn hl_prism.render_gui.parse_theme_arg(name: String) -> I32
 fn hl_prism.render_gui.theme_help_list() -> String
+fn hl_prism.render_gui.validate_theme_spec(spec: String) -> String
+fn hl_prism.render_gui.render_gui_screenshot_spec(report: graph.RepoReport, out_path: String, width: I32, height: I32, active_tab: I32, theme_spec: String) -> Bool
 fn hl_prism.render_gui.render_gui_screenshot_theme(report: graph.RepoReport, out_path: String, width: I32, height: I32, active_tab: I32, theme_idx: I32) -> Bool
 fn hl_prism.render_gui.render_gui_screenshot(report: graph.RepoReport, out_path: String, width: I32, height: I32, active_tab: I32, dark_mode: Bool) -> Bool
+fn hl_prism.render_gui.run_gui_interactive_spec(report: graph.RepoReport, width: I32, height: I32, initial_tab: I32, theme_spec: String) -> I32
 fn hl_prism.render_gui.run_gui_interactive_theme(report: graph.RepoReport, width: I32, height: I32, initial_tab: I32, theme_idx: I32) -> I32
 fn hl_prism.render_gui.run_gui_interactive(report: graph.RepoReport, width: I32, height: I32, initial_tab: I32, dark_mode: Bool) -> I32
 fn hl_prism.render_html.safe_json_for_script(json_str: String) -> String
@@ -6428,6 +6431,11 @@ fn hlgraphics.canvas.canvas_draw_text_px(c: Ptr[Canvas], x: I32, y: I32, text: S
 fn hlgraphics.canvas.canvas_measure_text_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
 fn hlgraphics.canvas.canvas_draw_mono_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
 fn hlgraphics.canvas.canvas_measure_mono_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
+fn hlgraphics.canvas.canvas_draw_styled_raw_px(c: Ptr[Canvas], x: I32, y: I32, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, font_family: I32, col: Color) -> Void @[nogc]
+fn hlgraphics.canvas.canvas_draw_styled_text_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, font_family: I32, col: Color) -> Void
+fn hlgraphics.canvas.canvas_measure_styled_text_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool, font_family: I32) -> I32
+fn hlgraphics.canvas.canvas_draw_serif_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, col: Color) -> Void
+fn hlgraphics.canvas.canvas_measure_serif_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool) -> I32
 fn hlgraphics.canvas.canvas_draw_tracked_px(c: Ptr[Canvas], x: I32, y: I32, text: String, px_size: I32, bold: Bool, mono: Bool, tracking_px: I32, col: Color) -> Void
 fn hlgraphics.canvas.canvas_measure_tracked_px(c: Ptr[Canvas], text: String, px_size: I32, bold: Bool, mono: Bool, tracking_px: I32) -> I32
 fn hlgraphics.canvas.canvas_text_height_px(c: Ptr[Canvas], px_size: I32, bold: Bool) -> I32
@@ -6473,6 +6481,7 @@ fn hlgraphics.font.ft_read_i64(base: Ptr[U8], off: Usize) -> I64 @[nogc]
 fn hlgraphics.font.ft_copy_label(fe: Ptr[FontEngine], src: Ptr[U8]) -> Void @[nogc]
 fn hlgraphics.font.ft_copy_mono_label(fe: Ptr[FontEngine], src: Ptr[U8]) -> Void @[nogc]
 fn hlgraphics.font.ft_bucket_px(bucket: Usize) -> I32 @[nogc]
+fn hlgraphics.font.ft_choose_bucket_family(px_size: I32, bold: Bool, family: I32) -> Usize @[nogc]
 fn hlgraphics.font.ft_choose_bucket_ex(px_size: I32, bold: Bool, mono: Bool) -> Usize @[nogc]
 fn hlgraphics.font.ft_choose_bucket(px_size: I32, bold: Bool) -> Usize @[nogc]
 fn hlgraphics.font.ft_face_for_bucket(fe: Ptr[FontEngine], bucket: Usize) -> Ptr[U8]? @[nogc]
@@ -6486,11 +6495,13 @@ fn hlgraphics.font.font_engine_close(fe: Ptr[FontEngine]) -> Void @[nogc]
 fn hlgraphics.font.ft_rasterize_into(fe: Ptr[FontEngine], bucket: Usize, cp: U32, slot_ptr: Ptr[CachedGlyph]) -> Ptr[CachedGlyph]? @[nogc]
 fn hlgraphics.font.ft_ensure_codepoint(fe: Ptr[FontEngine], bucket: Usize, cp: U32) -> Ptr[CachedGlyph]? @[nogc]
 fn hlgraphics.font.ft_ensure_glyph(fe: Ptr[FontEngine], bucket: Usize, ch: U8) -> Ptr[CachedGlyph]? @[nogc]
+fn hlgraphics.font.font_measure_raw_family(fe: Ptr[FontEngine]?, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, family: I32, tracking_px: I32) -> I32 @[nogc]
 fn hlgraphics.font.font_measure_raw_ex(fe: Ptr[FontEngine]?, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, mono: Bool, tracking_px: I32) -> I32 @[nogc]
 fn hlgraphics.font.font_measure_raw(fe: Ptr[FontEngine]?, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool) -> I32 @[nogc]
 fn hlgraphics.font.font_measure_mono_bytes(fe: Ptr[FontEngine], ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool) -> I32 @[nogc]
 fn hlgraphics.font.font_measure_tracked_bytes(fe: Ptr[FontEngine], ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, mono: Bool, tracking_px: I32) -> I32 @[nogc]
 fn hlgraphics.font.font_line_height_px(fe: Ptr[FontEngine]?, px_size: I32, bold: Bool) -> I32 @[nogc]
+fn hlgraphics.font.font_draw_raw_family(fe: Ptr[FontEngine]?, pixels: Ptr[U32], stride: I32, clip_x: I32, clip_y: I32, clip_w: I32, clip_h: I32, x: I32, y: I32, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, family: I32, tracking_px: I32, col: Color) -> I32 @[nogc]
 fn hlgraphics.font.font_draw_raw_ex(fe: Ptr[FontEngine]?, pixels: Ptr[U32], stride: I32, clip_x: I32, clip_y: I32, clip_w: I32, clip_h: I32, x: I32, y: I32, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, mono: Bool, tracking_px: I32, col: Color) -> I32 @[nogc]
 fn hlgraphics.font.font_draw_raw(fe: Ptr[FontEngine]?, pixels: Ptr[U32], stride: I32, clip_x: I32, clip_y: I32, clip_w: I32, clip_h: I32, x: I32, y: I32, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, col: Color) -> Void @[nogc]
 fn hlgraphics.font.font_draw_mono_raw(fe: Ptr[FontEngine], pixels: Ptr[U32], stride: I32, clip_x: I32, clip_y: I32, clip_w: I32, clip_h: I32, x: I32, y: I32, ptr: Ptr[U8], len: Usize, px_size: I32, bold: Bool, col: Color) -> I32 @[nogc]
@@ -6699,6 +6710,8 @@ fn hlgraphics.vk_swapchain.vk_win_begin_frame(ctx: Ptr[VkSwapchainRenderer], bg_
 fn hlgraphics.vk_swapchain.vk_win_draw_instanced(ctx: Ptr[VkSwapchainRenderer], pipe: U64, sbuf: Ptr[VkStreamBuffer], vert_count: U32, inst_count: U32, pc_ptr: Ptr[U8]?, pc_bytes: U32) -> Void @[nogc]
 fn hlgraphics.vk_swapchain.vk_win_end_frame(ctx: Ptr[VkSwapchainRenderer]) -> Bool @[nogc]
 fn hlgraphics.vk_swapchain.vk_win_destroy(ctx: Ptr[VkSwapchainRenderer]) -> Void @[nogc]
+type hlgui.lib.ThemeStyle = th.ThemeStyle
+type hlgui.lib.ThemePack = th.ThemePack
 type hlgui.lib.InputState = ui.InputState
 type hlgui.lib.Ui = ui.Ui
 type hlgui.lib.UiCtx = ui.Ui
@@ -6727,6 +6740,25 @@ fn hlgui.lib.theme_preset_slug(idx: I32) -> String
 fn hlgui.lib.theme_index_from_name(name: String) -> I32
 fn hlgui.lib.theme_by_name(name: String) -> color.Theme
 fn hlgui.lib.theme_list_help() -> String
+fn hlgui.lib.theme_font_sans() -> I32 @[nogc]
+fn hlgui.lib.theme_font_serif() -> I32 @[nogc]
+fn hlgui.lib.theme_font_mono() -> I32 @[nogc]
+fn hlgui.lib.theme_style_default() -> ThemeStyle @[nogc]
+fn hlgui.lib.theme_style_by_index(idx: I32) -> ThemeStyle @[nogc]
+fn hlgui.lib.theme_pack_by_index(idx: I32) -> ThemePack
+fn hlgui.lib.theme_pack_by_name(name: String) -> ThemePack
+fn hlgui.lib.theme_font_name(kind: I32) -> String
+fn hlgui.lib.theme_font_from_name(name: String) -> I32
+fn hlgui.lib.theme_parse_hex_color(raw: String) -> color.Color?
+fn hlgui.lib.theme_format_hex_color(c: color.Color) -> String
+fn hlgui.lib.theme_parse_toml(text: String) -> res.Result[ThemePack, String]
+fn hlgui.lib.theme_parse_json(text: String) -> res.Result[ThemePack, String]
+fn hlgui.lib.theme_load_file(file_path: String) -> res.Result[ThemePack, String]
+fn hlgui.lib.theme_to_toml(pack: ThemePack) -> String
+fn hlgui.lib.theme_to_json(pack: ThemePack) -> String
+fn hlgui.lib.theme_user_dirs(app_name: String) -> Array[String]
+fn hlgui.lib.theme_discover_catalog(app_name: String) -> Array[ThemePack]
+fn hlgui.lib.theme_resolve_spec(spec: String, app_name: String) -> res.Result[ThemePack, String]
 fn hlgui.lib.theme_with_accent(t: color.Theme, accent: color.Color) -> color.Theme @[nogc]
 fn hlgui.lib.color_to_hex_string(c: color.Color) -> String
 fn hlgui.theme.theme_dark() -> color.Theme @[nogc]
@@ -6747,7 +6779,30 @@ fn hlgui.theme.theme_preset_slug(idx: I32) -> String
 fn hlgui.theme.theme_index_from_name(name: String) -> I32
 fn hlgui.theme.theme_by_name(name: String) -> color.Theme
 fn hlgui.theme.theme_list_help() -> String
+struct hlgui.theme.ThemeStyle
+struct hlgui.theme.ThemePack
+fn hlgui.theme.theme_font_sans() -> I32 @[nogc]
+fn hlgui.theme.theme_font_serif() -> I32 @[nogc]
+fn hlgui.theme.theme_font_mono() -> I32 @[nogc]
+fn hlgui.theme.theme_style_default() -> ThemeStyle @[nogc]
+fn hlgui.theme.theme_style_by_index(idx: I32) -> ThemeStyle @[nogc]
+fn hlgui.theme.theme_pack_by_index(idx: I32) -> ThemePack
+fn hlgui.theme.theme_pack_by_name(name: String) -> ThemePack
+fn hlgui.theme.theme_font_name(kind: I32) -> String
+fn hlgui.theme.theme_font_from_name(name: String) -> I32
 fn hlgui.theme.theme_with_accent(t: color.Theme, accent: color.Color) -> color.Theme @[nogc]
+fn hlgui.theme_io.theme_parse_hex_color(raw: String) -> color.Color?
+fn hlgui.theme_io.theme_format_hex_color(c: color.Color) -> String
+fn hlgui.theme_io.theme_parse_toml(text: String) -> res.Result[th.ThemePack, String]
+fn hlgui.theme_io.theme_parse_json(text: String) -> res.Result[th.ThemePack, String]
+fn hlgui.theme_io.theme_load_file(file_path: String) -> res.Result[th.ThemePack, String]
+fn hlgui.theme_io.theme_to_toml(pack: th.ThemePack) -> String
+fn hlgui.theme_io.theme_to_json(pack: th.ThemePack) -> String
+fn hlgui.theme_io.theme_user_dirs(app_name: String) -> Array[String]
+fn hlgui.theme_io.theme_discover_catalog(app_name: String) -> Array[th.ThemePack]
+fn hlgui.theme_io.theme_resolve_spec(spec: String, app_name: String) -> res.Result[th.ThemePack, String]
+type hlgui.ui.ThemeStyle = th.ThemeStyle
+type hlgui.ui.ThemePack = th.ThemePack
 type hlgui.ui.TableColumn = wx.TableColumn
 type hlgui.ui.TableResult = wx.TableResult
 type hlgui.ui.ToastKind = wx.ToastKind
@@ -6771,6 +6826,25 @@ fn hlgui.ui.theme_preset_slug(idx: I32) -> String
 fn hlgui.ui.theme_index_from_name(name: String) -> I32
 fn hlgui.ui.theme_by_name(name: String) -> Theme
 fn hlgui.ui.theme_list_help() -> String
+fn hlgui.ui.theme_font_sans() -> I32 @[nogc]
+fn hlgui.ui.theme_font_serif() -> I32 @[nogc]
+fn hlgui.ui.theme_font_mono() -> I32 @[nogc]
+fn hlgui.ui.theme_style_default() -> ThemeStyle @[nogc]
+fn hlgui.ui.theme_style_by_index(idx: I32) -> ThemeStyle @[nogc]
+fn hlgui.ui.theme_pack_by_index(idx: I32) -> ThemePack
+fn hlgui.ui.theme_pack_by_name(name: String) -> ThemePack
+fn hlgui.ui.theme_font_name(kind: I32) -> String
+fn hlgui.ui.theme_font_from_name(name: String) -> I32
+fn hlgui.ui.theme_parse_hex_color(raw: String) -> Color?
+fn hlgui.ui.theme_format_hex_color(c: Color) -> String
+fn hlgui.ui.theme_parse_toml(text: String) -> res.Result[ThemePack, String]
+fn hlgui.ui.theme_parse_json(text: String) -> res.Result[ThemePack, String]
+fn hlgui.ui.theme_load_file(file_path: String) -> res.Result[ThemePack, String]
+fn hlgui.ui.theme_to_toml(pack: ThemePack) -> String
+fn hlgui.ui.theme_to_json(pack: ThemePack) -> String
+fn hlgui.ui.theme_user_dirs(app_name: String) -> Array[String]
+fn hlgui.ui.theme_discover_catalog(app_name: String) -> Array[ThemePack]
+fn hlgui.ui.theme_resolve_spec(spec: String, app_name: String) -> res.Result[ThemePack, String]
 fn hlgui.ui.theme_with_accent(t: Theme, accent: Color) -> Theme @[nogc]
 fn hlgui.ui.color_to_hex_string(c: Color) -> String
 enum hlgui.ui.LayoutDir
@@ -6818,6 +6892,9 @@ method hlgui.ui.Ui.find_or_create_text_state(id: U32) -> TextEditState
 method hlgui.ui.Ui.focused_text_cursor() -> Usize
 method hlgui.ui.Ui.focused_text_sel_start() -> Usize
 method hlgui.ui.Ui.focused_text_sel_end() -> Usize
+method hlgui.ui.Ui.set_style(st: ThemeStyle) -> Void
+method hlgui.ui.Ui.begin_frame_styled(canvas: Canvas, theme: Theme, style: ThemeStyle, input: InputState) -> Void
+method hlgui.ui.Ui.begin_frame_pack(canvas: Canvas, pack: ThemePack, input: InputState) -> Void
 method hlgui.ui.Ui.begin_frame(canvas: Canvas, theme: Theme, input: InputState) -> Void
 method hlgui.ui.Ui.render_deferred_popups() -> Void
 method hlgui.ui.Ui.end_frame() -> Void

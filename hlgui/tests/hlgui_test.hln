@@ -3,6 +3,7 @@
 #
 # Deterministic headless unit and pixel-readback tests for hlgui + hlgraphics + hlwin.
 
+import "std/fs" as fs
 import "std/test" as t
 import "hlgraphics/color"
 import "hlgraphics/font"
@@ -2643,4 +2644,123 @@ def test_extended_theme_presets_and_pixel_parity() -> Void
     copy_fb(prev_px, px, total)
     idx += 1
   end
+end
+
+def test_theme_style_tokens_and_external_toml_json_io() -> Void
+  # Verify structural ThemeStyle tokens per preset
+  st_bauhaus = theme_style_by_index(6)
+  t.assert_eq(st_bauhaus.border_width, 2, "bauhaus uses 2px borders")
+  t.assert_eq(st_bauhaus.shadow_blur, 0, "bauhaus uses flat 0 shadow")
+  t.assert_eq(st_bauhaus.heading_font, theme_font_mono(), "bauhaus uses mono headings")
+  t.assert(!st_bauhaus.show_accent_bar, "bauhaus omits accent bar")
+
+  st_linen = theme_style_by_index(7)
+  t.assert_eq(st_linen.heading_font, theme_font_serif(), "linen uses serif headings")
+  t.assert_eq(st_linen.panel_padding, 18, "linen uses airy padding")
+
+  st_tele = theme_style_by_index(8)
+  t.assert_eq(st_tele.panel_padding, 12, "telemetry uses compact padding")
+  t.assert_eq(st_tele.item_gap, 6, "telemetry uses compact gap")
+  t.assert_eq(st_tele.heading_font, theme_font_mono(), "telemetry heading font is mono")
+  t.assert_eq(st_tele.body_font, theme_font_mono(), "telemetry body font is mono")
+
+  # Verify TOML partial override over base preset
+  toml_src = "name = \"Amber Lab\"\nbase = \"telemetry\"\n[colors]\naccent = \"#F59E0B\"\npanel_border = \"#453512\"\n[style]\ncorner_radius = 2\nborder_width = 2\ndensity = \"airy\"\nheading_font = \"serif\"\nshow_accent_bar = false\n"
+  match theme_parse_toml(toml_src)
+  when .err(e)
+    t.assert(false, "theme_parse_toml failed: #{e}")
+  when .ok(pack)
+    t.assert_eq(pack.name, "Amber Lab", "TOML name parsed")
+    t.assert_eq(pack.slug, "amber-lab", "TOML slug derived")
+    t.assert_eq(pack.theme.accent.r.to_i32, 0xF5, "TOML accent R")
+    t.assert_eq(pack.theme.accent.g.to_i32, 0x9E, "TOML accent G")
+    t.assert_eq(pack.theme.corner_radius, 2, "TOML corner_radius")
+    t.assert_eq(pack.style.border_width, 2, "TOML border_width")
+    t.assert_eq(pack.style.panel_padding, 18, "TOML airy density padding")
+    t.assert_eq(pack.style.heading_font, theme_font_serif(), "TOML serif heading font")
+    t.assert(!pack.style.show_accent_bar, "TOML show_accent_bar=false")
+
+    # Round-trip through TOML and JSON serializers
+    rt_toml = theme_to_toml(pack)
+    match theme_parse_toml(rt_toml)
+    when .err(e2)
+      t.assert(false, "TOML round-trip failed: #{e2}")
+    when .ok(p2)
+      t.assert_eq(p2.name, pack.name, "TOML round-trip name")
+      t.assert_eq(p2.theme.accent.r.to_i32, pack.theme.accent.r.to_i32, "TOML round-trip accent")
+      t.assert_eq(p2.style.border_width, pack.style.border_width, "TOML round-trip border_width")
+      t.assert_eq(p2.style.heading_font, pack.style.heading_font, "TOML round-trip heading_font")
+    end
+
+    rt_json = theme_to_json(pack)
+    match theme_parse_json(rt_json)
+    when .err(e3)
+      t.assert(false, "JSON round-trip failed: #{e3}")
+    when .ok(p3)
+      t.assert_eq(p3.name, pack.name, "JSON round-trip name")
+      t.assert_eq(p3.theme.panel_border.g.to_i32, 0x35, "JSON round-trip border")
+      t.assert_eq(p3.style.panel_padding, 18, "JSON round-trip padding")
+      t.assert_eq(p3.style.heading_font, theme_font_serif(), "JSON round-trip heading_font")
+    end
+
+    # File loading + theme_resolve_spec by file path
+    tmp_path = "/tmp/hlgui_test_custom_theme.toml"
+    t.assert(fs.write_file(tmp_path, rt_toml), "write temp TOML theme file")
+    match theme_resolve_spec(tmp_path, "hlgui_test")
+    when .err(e4)
+      t.assert(false, "theme_resolve_spec file failed: #{e4}")
+    when .ok(p4)
+      t.assert_eq(p4.name, "Amber Lab", "file theme loaded via theme_resolve_spec")
+    end
+    _ = fs.remove(tmp_path)
+  end
+
+  # Verify ThemeStyle font & border differences visibly change rendered pixels
+  w: I32 = 380
+  h: I32 = 180
+  total = (w * h).to_usize
+  fb_a = t_calloc(total, 4)
+  fb_b = t_calloc(total, 4)
+  t.assert(fb_a != nil and fb_b != nil, "alloc style diff fbs")
+  defer t_free(fb_a)
+  defer t_free(fb_b)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  pa = bitcast[Ptr[U32]](fb_a)
+  pb = bitcast[Ptr[U32]](fb_b)
+  ca = canvas_init(pa, w, h)
+  cb = canvas_init(pb, w, h)
+  canvas_set_font(&ca, &fe)
+  canvas_set_font(&cb, &fe)
+  inp = InputState.new()
+
+  pack_sans = theme_pack_by_index(7)
+  pack_sans.style.heading_font = theme_font_sans()
+  pack_sans.style.border_width = 1
+
+  pack_serif = theme_pack_by_index(7)
+  pack_serif.style.heading_font = theme_font_serif()
+  pack_serif.style.border_width = 2
+
+  ua = Ui.new(ca, pack_sans.theme, inp)
+  ua.begin_frame_pack(ca, pack_sans, inp)
+  ua.panel("Editorial Heading", 140) do |p|
+    p.heading("Architecture Atlas")
+    p.label("Body copy sample")
+  end
+  ua.end_frame()
+
+  ub = Ui.new(cb, pack_serif.theme, inp)
+  ub.begin_frame_pack(cb, pack_serif, inp)
+  ub.panel("Editorial Heading", 140) do |p|
+    p.heading("Architecture Atlas")
+    p.label("Body copy sample")
+  end
+  ub.end_frame()
+
+  diff_style = count_diff_pixels(pa, pb, w, 0, 0, w, h)
+  t.assert(diff_style > 500, "structural ThemeStyle (serif heading + 2px border) visibly alters rendered pixels")
 end

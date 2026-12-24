@@ -113,6 +113,7 @@ class DemoState
   active_tab: I32
   count: I32
   theme_idx: I32
+  themes: Array[ThemePack]
   show_metrics: Bool
   accent_mix: F32
   speed: F32
@@ -154,6 +155,7 @@ class DemoState
     @active_tab = 0
     @count = 7
     @theme_idx = 0
+    @themes = theme_discover_catalog("hlgui")
     @show_metrics = true
     @accent_mix = 35.0.to_f32
     @speed = 72.0.to_f32
@@ -277,7 +279,8 @@ def render_demo(
   end
 
   u.header_bar("hlgui", "hlwin + hlgraphics + hlshaders (Vulkan GPU)") do |bar|
-    theme_lbl = "Theme: #{theme_preset_name(st.theme_idx)}"
+    cur_pack = st.themes[st.theme_idx.to_usize % st.themes.len]
+    theme_lbl = "Theme: #{cur_pack.name}"
     b1_w = canvas_measure_text_px(&bar.canvas, st.backend_label, 12, true) + 26
     b2_w = canvas_measure_text_px(&bar.canvas, vendor_str, 12, true) + 26
     b3_w = canvas_measure_text_px(&bar.canvas, theme_lbl, 12, true) + 22
@@ -288,7 +291,7 @@ def render_demo(
     bar.badge(st.backend_label, u.theme.accent)
     bar.badge(vendor_str, vendor_col)
     if bar.compact_button(theme_lbl)
-      st.theme_idx = (st.theme_idx + 1) % theme_preset_count()
+      st.theme_idx = (st.theme_idx + 1) % st.themes.len.to_i32
     end
   end
 
@@ -631,7 +634,8 @@ def render_demo(
           end
         end
         p.separator()
-        p.muted_label("Theme Preset (#{theme_preset_name(st.theme_idx)}):")
+        cur_p_name = st.themes[st.theme_idx.to_usize % st.themes.len].name
+        p.muted_label("Theme Preset (#{cur_p_name}):")
         p.hstack(30, 6) do |tr1|
           if tr1.compact_button("Cinema")
             st.theme_idx = 5
@@ -881,9 +885,18 @@ def main() -> I32
       requested = parse_backend_name(args[ai + 1])
       ai += 1
     elsif a == "--theme" and ai + 1 < args.len
-      ti = theme_index_from_name(args[ai + 1])
+      spec = args[ai + 1]
+      ti = theme_index_from_name(spec)
       if ti >= 0
         st.theme_idx = ti
+      else
+        match theme_resolve_spec(spec, "hlgui")
+        when .ok(custom_pack)
+          st.themes.push(custom_pack)
+          st.theme_idx = (st.themes.len - 1).to_i32
+        when .err(e)
+          puts("hlgui-demo: #{e}")
+        end
       end
       ai += 1
     end
@@ -912,14 +925,14 @@ def main() -> I32
 
     c = canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
     canvas_set_font(&c, &fe)
-    th_h = theme_by_index(st.theme_idx)
-    u = Ui.new(c, th_h, inp)
+    pack_h = st.themes[st.theme_idx.to_usize % st.themes.len]
+    u = Ui.new(c, pack_h.theme, inp)
 
     if bench_frames > 0
       t0 = now_us()
       bf: I32 = 0
       while bf < bench_frames
-        u.begin_frame(c, th_h, inp)
+        u.begin_frame_pack(c, pack_h, inp)
         _ = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
         u.end_frame()
         bf += 1
@@ -934,7 +947,7 @@ def main() -> I32
       return 0
     end
 
-    u.begin_frame(c, th_h, inp)
+    u.begin_frame_pack(c, pack_h, inp)
     _ = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
     u.end_frame()
     if !canvas_save_ppm(&u.canvas, headless_out)
@@ -965,7 +978,7 @@ def main() -> I32
   end
   c0 = canvas_init(p0_opt, pb0.width, pb0.height)
   canvas_set_font(&c0, &fe)
-  u = Ui.new(c0, theme_by_index(st.theme_idx), inp)
+  u = Ui.new(c0, st.themes[st.theme_idx.to_usize % st.themes.len].theme, inp)
   win_ptr = &win
   u.set_clipboard_hooks(
     fn(s: String) -> Void do
@@ -992,7 +1005,7 @@ def main() -> I32
       end
       st.dt_sec = dt_f
 
-      th = theme_by_index(st.theme_idx)
+      cur_pack = st.themes[st.theme_idx.to_usize % st.themes.len]
       st.scale_pct = window_scale_percent(&win)
       st.frames_rendered = frames + 1
 
@@ -1011,7 +1024,7 @@ def main() -> I32
       if px_opt != nil
         c = canvas_init(px_opt, pb.width, pb.height)
         canvas_set_font(&c, &fe)
-        u.begin_frame(c, th, inp)
+        u.begin_frame_pack(c, cur_pack, inp)
         animating = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
         u.end_frame()
         window_set_cursor(&win, u.cursor_hint)
