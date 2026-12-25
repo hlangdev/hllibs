@@ -202,3 +202,28 @@ def test_ed25519_tamper_and_random_keypair() -> Void
     t.fail("ed25519_keypair failed: #{e}")
   end
 end
+
+def test_ed25519_rejects_small_order_pubkeys() -> Void
+  # All 8 canonical points in the Ed25519 cofactor-8 torsion subgroup
+  small_order_hex = [
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+  ]
+
+  # Forged signature with R = identity, S = 0 (satisfies [0]B == O + [k]O for all msgs)
+  forged_sig = StaticArray[U8, 64].zero()
+  forged_sig[0] = 0x01
+  msg = "forged small-order message"
+  i: Usize = 0
+  while i < small_order_hex.len
+    pk = hex_to_arr(small_order_hex[i])
+    t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), forged_sig.as_slice), "reject small-order pubkey ##{i}")
+    i += 1
+  end
+end

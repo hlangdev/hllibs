@@ -91,6 +91,9 @@ const vkc_access_transfer_write: U32 = 0x1000
 const vkc_query_type_timestamp: U32 = 2
 const vkc_query_result_64_wait: U32 = 3
 const vkc_max_timestamps: U32 = 64
+# Slots 0..63 belong to synchronous ComputeEncoder passes; slots 64..127 form a
+# per-slot-reset ring for asynchronous encoders so sync and async never race.
+priv const vkc_total_timestamps: U32 = 128
 
 const vkc_whole_size: U64 = 0xFFFFFFFFFFFFFFFF
 const vkc_max_bindings: U32 = 32
@@ -262,9 +265,12 @@ struct VkComputeCtx
   cmd_pool: U64
   cmd_buf: Ptr[U8]?
   fence: U64
+  transfer_cmd_buf: Ptr[U8]?
+  transfer_fence: U64
   query_pool: U64
   pipeline_cache: U64
   ts_cursor: U32
+  async_ts_cursor: U32
   queue_family: U32
   props: VkComputeProps
   mem_props: StaticArray[U8, 520]
@@ -497,6 +503,11 @@ def vkc_destroy(ctx: Ptr[VkComputeCtx]) -> Void
       ctx.query_pool = 0
     end
     df_opt = ctx.fn_destroy_fence
+    if ctx.transfer_fence != 0 and df_opt != nil
+      df = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](df_opt)
+      df(dev, ctx.transfer_fence, nil)
+      ctx.transfer_fence = 0
+    end
     if ctx.fence != 0 and df_opt != nil
       df = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](df_opt)
       df(dev, ctx.fence, nil)
@@ -508,6 +519,7 @@ def vkc_destroy(ctx: Ptr[VkComputeCtx]) -> Void
       dcp(dev, ctx.cmd_pool, nil)
       ctx.cmd_pool = 0
       ctx.cmd_buf = nil
+      ctx.transfer_cmd_buf = nil
     end
     if ctx.owns_device
       dd_opt = ctx.fn_destroy_device
@@ -1078,6 +1090,21 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
   f16_storage = StaticArray[U8, 32].zero()
   vkc_put_u32(&f16_storage[0], 0, vkc_stype_16bit_storage_features)
   vkc_put_u32(&f16_storage[0], 16, 1) # storageBuffer16BitAccess
+  if ctx.props.supports_f16 and has_f16_ext
+    gf2_opt = get_iproc(inst, "vkGetPhysicalDeviceFeatures2")
+    if gf2_opt != nil
+      get_feats2 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](gf2_opt)
+      q_f16_s = StaticArray[U8, 32].zero()
+      vkc_put_u32(&q_f16_s[0], 0, vkc_stype_16bit_storage_features)
+      q_f2 = StaticArray[U8, 240].zero()
+      vkc_put_u32(&q_f2[0], 0, vkc_stype_phys_dev_features2)
+      vkc_put_ptr(&q_f2[0], 8, &q_f16_s[0])
+      get_feats2(pdev, &q_f2[0])
+      if vkc_get_u32(&q_f16_s[0], 24) != 0
+        vkc_put_u32(&f16_storage[0], 24, 1) # storagePushConstant16
+      end
+    end
+  end
 
   f16_shader = StaticArray[U8, 24].zero()
   vkc_put_u32(&f16_shader[0], 0, vkc_stype_shader_f16_i8_features)
@@ -1199,7 +1226,7 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
     return false
   end
 
-  # Allocate 1 primary command buffer
+  # Allocate primary command buffers (compute encoder + dedicated staging/copy transfers)
   cbai = StaticArray[U8, 32].zero()
   vkc_put_u32(&cbai[0], 0, vkc_stype_cmd_buf_alloc)
   vkc_put_u64(&cbai[0], 16, ctx.cmd_pool)
@@ -1215,8 +1242,12 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
     vkc_destroy(ctx)
     return false
   end
+  if acb(dev, &cbai[0], &ctx.transfer_cmd_buf) != 0 or ctx.transfer_cmd_buf == nil
+    vkc_destroy(ctx)
+    return false
+  end
 
-  # Fence for synchronous submit/wait
+  # Fences for synchronous compute and transfer submit/wait
   fci = StaticArray[U8, 24].zero()
   vkc_put_u32(&fci[0], 0, vkc_stype_fence_create)
   cf_opt = ctx.fn_create_fence
@@ -1229,15 +1260,19 @@ def vkc_init(ctx: Ptr[VkComputeCtx], preferred_device_index: I32) -> Bool
     vkc_destroy(ctx)
     return false
   end
+  if cf(dev, &fci[0], nil, &ctx.transfer_fence) != 0
+    vkc_destroy(ctx)
+    return false
+  end
 
-  # Timestamp query pool (64 slots) if compute queue supports timestamps
+  # Timestamp query pool (64 sync slots + 64 async slots) if compute queue supports timestamps
   cqp_opt = ctx.fn_create_query_pool
   if ctx.props.timestamp_valid_bits > 0 and cqp_opt != nil
     cqp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](cqp_opt)
     qpci = StaticArray[U8, 32].zero()
     vkc_put_u32(&qpci[0], 0, vkc_stype_query_pool_create)
     vkc_put_u32(&qpci[0], 20, vkc_query_type_timestamp)
-    vkc_put_u32(&qpci[0], 24, vkc_max_timestamps)
+    vkc_put_u32(&qpci[0], 24, vkc_total_timestamps)
     _ = cqp(dev, &qpci[0], nil, &ctx.query_pool)
   end
 
@@ -1418,6 +1453,10 @@ def vkc_init_external(
     vkc_destroy(ctx)
     return false
   end
+  if acb(device, &cbai[0], &ctx.transfer_cmd_buf) != 0 or ctx.transfer_cmd_buf == nil
+    vkc_destroy(ctx)
+    return false
+  end
 
   fci = StaticArray[U8, 24].zero()
   vkc_put_u32(&fci[0], 0, vkc_stype_fence_create)
@@ -1431,6 +1470,10 @@ def vkc_init_external(
     vkc_destroy(ctx)
     return false
   end
+  if cf(device, &fci[0], nil, &ctx.transfer_fence) != 0
+    vkc_destroy(ctx)
+    return false
+  end
 
   cqp_opt = ctx.fn_create_query_pool
   if ctx.props.timestamp_valid_bits > 0 and cqp_opt != nil
@@ -1438,7 +1481,7 @@ def vkc_init_external(
     qpci = StaticArray[U8, 32].zero()
     vkc_put_u32(&qpci[0], 0, vkc_stype_query_pool_create)
     vkc_put_u32(&qpci[0], 20, vkc_query_type_timestamp)
-    vkc_put_u32(&qpci[0], 24, vkc_max_timestamps)
+    vkc_put_u32(&qpci[0], 24, vkc_total_timestamps)
     _ = cqp(device, &qpci[0], nil, &ctx.query_pool)
   end
 
@@ -2017,6 +2060,9 @@ end
 
 @[nogc]
 def vkc_ensure_staging_up(ctx: Ptr[VkComputeCtx], bytes: U64) -> Bool
+  if bytes > 0x8000000000000000.to_u64
+    return false
+  end
   if ctx.staging_up.buffer != 0 and ctx.staging_up.size >= bytes
     return true
   end
@@ -2032,6 +2078,9 @@ end
 
 @[nogc]
 def vkc_ensure_staging_down(ctx: Ptr[VkComputeCtx], bytes: U64) -> Bool
+  if bytes > 0x8000000000000000.to_u64
+    return false
+  end
   if ctx.staging_down.buffer != 0 and ctx.staging_down.size >= bytes
     return true
   end
@@ -2046,6 +2095,63 @@ def vkc_ensure_staging_down(ctx: Ptr[VkComputeCtx], bytes: U64) -> Bool
 end
 
 @[nogc]
+priv def vkc_submit_transfer_copy(
+  ctx: Ptr[VkComputeCtx],
+  src_buf: U64,
+  dst_buf: U64,
+  src_offset: U64,
+  dst_offset: U64,
+  bytes: U64
+) -> Bool
+  dev_opt = ctx.device
+  q_opt = ctx.queue
+  tcmd_opt = ctx.transfer_cmd_buf
+  ecb_opt = ctx.fn_end_cmd_buf
+  rf_opt = ctx.fn_reset_fences
+  wf_opt = ctx.fn_wait_fences
+  qs_opt = ctx.fn_queue_submit
+  if !ctx.ready or dev_opt == nil or q_opt == nil or tcmd_opt == nil or \
+     ecb_opt == nil or rf_opt == nil or wf_opt == nil or qs_opt == nil or ctx.transfer_fence == 0
+    return false
+  end
+  dev: Ptr[U8] = dev_opt
+  q: Ptr[U8] = q_opt
+  tcmd: Ptr[U8] = tcmd_opt
+
+  if !vkc_cmd_begin_buf(ctx, tcmd, true, false)
+    return false
+  end
+  if !vkc_cmd_copy_buffer_buf(ctx, tcmd, src_buf, dst_buf, src_offset, dst_offset, bytes)
+    return false
+  end
+
+  ecb = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ecb_opt)
+  rf = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U64]) -> I32](rf_opt)
+  wf = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U64], U32, U64) -> I32](wf_opt)
+  qs = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U8], U64) -> I32](qs_opt)
+
+  if ecb(tcmd) != 0
+    return false
+  end
+
+  f = ctx.transfer_fence
+  if rf(dev, 1, &f) != 0
+    return false
+  end
+
+  cmd_slot: Ptr[U8]? = tcmd
+  si = StaticArray[U8, 72].zero()
+  vkc_put_u32(&si[0], 0, vkc_stype_submit_info)
+  vkc_put_u32(&si[0], 40, 1)
+  vkc_put_ptr(&si[0], 48, bitcast[Ptr[U8]](&cmd_slot))
+
+  if qs(q, 1, &si[0], f) != 0
+    return false
+  end
+  wf(dev, 1, &f, 1, vkc_whole_size) == 0
+end
+
+@[nogc]
 def vkc_upload_staged(ctx: Ptr[VkComputeCtx], dst_buf: U64, dst_offset: U64, src: Ptr[U8], bytes: U64) -> Bool
   if bytes == 0
     return true
@@ -2056,13 +2162,7 @@ def vkc_upload_staged(ctx: Ptr[VkComputeCtx], dst_buf: U64, dst_offset: U64, src
   if !vkc_map_write_at(ctx, &ctx.staging_up, 0, src, bytes)
     return false
   end
-  if !vkc_cmd_begin(ctx)
-    return false
-  end
-  if !vkc_cmd_copy_buffer(ctx, ctx.staging_up.buffer, dst_buf, 0, dst_offset, bytes)
-    return false
-  end
-  vkc_cmd_end_and_submit(ctx)
+  vkc_submit_transfer_copy(ctx, ctx.staging_up.buffer, dst_buf, 0, dst_offset, bytes)
 end
 
 @[nogc]
@@ -2073,13 +2173,7 @@ def vkc_download_staged(ctx: Ptr[VkComputeCtx], src_buf: U64, src_offset: U64, d
   if !vkc_ensure_staging_down(ctx, bytes)
     return false
   end
-  if !vkc_cmd_begin(ctx)
-    return false
-  end
-  if !vkc_cmd_copy_buffer(ctx, src_buf, ctx.staging_down.buffer, src_offset, 0, bytes)
-    return false
-  end
-  if !vkc_cmd_end_and_submit(ctx)
+  if !vkc_submit_transfer_copy(ctx, src_buf, ctx.staging_down.buffer, src_offset, 0, bytes)
     return false
   end
   vkc_map_read_at(ctx, &ctx.staging_down, 0, dst, bytes)
@@ -2462,12 +2556,37 @@ end
 @[nogc]
 def vkc_cmd_write_timestamp_buf(ctx: Ptr[VkComputeCtx], cmd: Ptr[U8], stage: U32) -> I32
   wt_opt = ctx.fn_cmd_write_timestamp
-  if !ctx.ready or ctx.query_pool == 0 or wt_opt == nil or ctx.ts_cursor >= vkc_max_timestamps
+  if !ctx.ready or ctx.query_pool == 0 or wt_opt == nil
+    return -1
+  end
+  wt = bitcast[@[nogc] Fn(Ptr[U8], U32, U64, U32) -> Void](wt_opt)
+  # Asynchronous command buffers use a dedicated ring of query slots (64..127)
+  # reset per-slot in the recording command buffer, isolated from sync slots 0..63.
+  is_sync_cmd = false
+  sync_opt = ctx.cmd_buf
+  if sync_opt != nil
+    sync_p: Ptr[U8] = sync_opt
+    if sync_p == cmd
+      is_sync_cmd = true
+    end
+  end
+  if !is_sync_cmd
+    rqp_opt = ctx.fn_cmd_reset_query_pool
+    if rqp_opt == nil
+      return -1
+    end
+    slot = vkc_max_timestamps + (ctx.async_ts_cursor % vkc_max_timestamps)
+    ctx.async_ts_cursor += 1
+    rqp = bitcast[@[nogc] Fn(Ptr[U8], U64, U32, U32) -> Void](rqp_opt)
+    rqp(cmd, ctx.query_pool, slot, 1)
+    wt(cmd, stage, ctx.query_pool, slot)
+    return slot.to_i32
+  end
+  if ctx.ts_cursor >= vkc_max_timestamps
     return -1
   end
   slot = ctx.ts_cursor
   ctx.ts_cursor += 1
-  wt = bitcast[@[nogc] Fn(Ptr[U8], U32, U64, U32) -> Void](wt_opt)
   wt(cmd, stage, ctx.query_pool, slot)
   slot.to_i32
 end
@@ -2479,7 +2598,7 @@ def vkc_read_timestamp_ns(ctx: Ptr[VkComputeCtx], start_slot: I32, end_slot: I32
   if !ctx.ready or dev_opt == nil or ctx.query_pool == 0 or gqpr_opt == nil
     return 0.0
   end
-  if start_slot < 0 or end_slot < 0 or start_slot >= vkc_max_timestamps.to_i32 or end_slot >= vkc_max_timestamps.to_i32
+  if start_slot < 0 or end_slot < 0 or start_slot >= vkc_total_timestamps.to_i32 or end_slot >= vkc_total_timestamps.to_i32
     return 0.0
   end
   dev: Ptr[U8] = dev_opt
@@ -2831,11 +2950,5 @@ def vkc_copy_buffer_sync(ctx: Ptr[VkComputeCtx], src_buf: U64, dst_buf: U64, byt
   if bytes == 0
     return true
   end
-  if !vkc_cmd_begin(ctx)
-    return false
-  end
-  if !vkc_cmd_copy_buffer(ctx, src_buf, dst_buf, 0, 0, bytes)
-    return false
-  end
-  vkc_cmd_end_and_submit(ctx)
+  vkc_submit_transfer_copy(ctx, src_buf, dst_buf, 0, 0, bytes)
 end

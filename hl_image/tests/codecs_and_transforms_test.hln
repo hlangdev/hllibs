@@ -733,3 +733,149 @@ def test_jpeg_baseline_decoder_and_encoder() -> Void
     t.fail("filled_image red err: #{e}")
   end
 end
+
+def push_bits_msb(out: Array[U8], bit_buf: Ptr[U32], bit_cnt: Ptr[U32], val: U32, nbits: U32) -> Void
+  i: U32 = nbits
+  while i > 0
+    i -= 1
+    b = (val >> i) & 1
+    bit_buf.* = (bit_buf.* << 1) | b
+    bit_cnt.* = bit_cnt.* + 1
+    if bit_cnt.* == 8
+      byte = (bit_buf.* & 0xFF).to_u8
+      out.push(byte)
+      if byte == 0xFF
+        out.push(0x00)
+      end
+      bit_buf.* = 0
+      bit_cnt.* = 0
+    end
+  end
+end
+
+def build_gray_jpeg_hv(w: U16, h: U16, hv: U8, scan_bytes: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  # SOI
+  out.push(0xFF); out.push(0xD8)
+  # DQT table 0: all entries = 8 so DC diff maps 1:1 to pixel delta
+  out.push(0xFF); out.push(0xDB); out.push(0x00); out.push(67); out.push(0x00)
+  qi: Usize = 0
+  while qi < 64
+    out.push(8)
+    qi += 1
+  end
+  # SOF0: 1 component with custom hv sampling factor
+  out.push(0xFF); out.push(0xC0); out.push(0x00); out.push(11)
+  out.push(8)
+  out.push((h >> 8).to_u8); out.push((h & 0xFF).to_u8)
+  out.push((w >> 8).to_u8); out.push((w & 0xFF).to_u8)
+  out.push(1)
+  out.push(1); out.push(hv); out.push(0)
+  # DHT DC table 0: length-2 codes 00->cat0, 01->cat5, 10->cat6
+  out.push(0xFF); out.push(0xC4); out.push(0x00); out.push(22); out.push(0x00)
+  out.push(0); out.push(3)
+  di: Usize = 2
+  while di < 16
+    out.push(0)
+    di += 1
+  end
+  out.push(0); out.push(5); out.push(6)
+  # DHT AC table 0: length-1 code 0->EOB (0x00)
+  out.push(0xFF); out.push(0xC4); out.push(0x00); out.push(20); out.push(0x10)
+  out.push(1)
+  ai: Usize = 1
+  while ai < 16
+    out.push(0)
+    ai += 1
+  end
+  out.push(0x00)
+  # SOS: 1 component
+  out.push(0xFF); out.push(0xDA); out.push(0x00); out.push(8)
+  out.push(1); out.push(1); out.push(0x00)
+  out.push(0); out.push(63); out.push(0)
+  si: Usize = 0
+  while si < scan_bytes.len
+    out.push(scan_bytes[si])
+    si += 1
+  end
+  # EOI
+  out.push(0xFF); out.push(0xD9)
+  out
+end
+
+def test_jpeg_grayscale_sampling_and_truncated_headers() -> Void
+  # 1. Grayscale 17x13 with SOF0 h_samp=2, v_samp=2 (0x22): 3x2 = 6 8x8 blocks (not 2x1 16x16 MCUs)
+  scan_17x13 = [0x00.to_u8, 0x00, 0x00]
+  jpg_17x13 = build_gray_jpeg_hv(17, 13, 0x22, scan_17x13.as_slice)
+  match lib.decode_jpeg(jpg_17x13.as_slice)
+  when .ok(im)
+    t.assert_eq(im.width.to_i64, 17, "gray 17x13 width")
+    t.assert_eq(im.height.to_i64, 13, "gray 17x13 height")
+    px = im.get_pixel(16, 12)
+    t.assert(px != nil and px.r == 128 and px.g == 128 and px.b == 128, "gray 17x13 corner decoded")
+  when .err(e)
+    t.fail("gray 17x13 hv=0x22 decode err: #{e}")
+  end
+
+  # 2. Grayscale 32x16 with SOF0 hv=0x22 and 8 distinct blocks in raster order:
+  #    top row: 128, 148, 168, 188; bottom row: 128, 108, 88, 68
+  scan_32 = Array[U8].new()
+  bb: U32 = 0
+  bc: U32 = 0
+  # Block 0 (diff 0): code 00 + EOB 0
+  push_bits_msb(scan_32, &bb, &bc, 0, 2); push_bits_msb(scan_32, &bb, &bc, 0, 1)
+  # Blocks 1..3 (diff +20 each): code 01 + 20 (5b) + EOB 0
+  bi: Usize = 0
+  while bi < 3
+    push_bits_msb(scan_32, &bb, &bc, 1, 2); push_bits_msb(scan_32, &bb, &bc, 20, 5); push_bits_msb(scan_32, &bb, &bc, 0, 1)
+    bi += 1
+  end
+  # Block 4 (diff -60): code 10 + 3 (6b -> 3-63=-60) + EOB 0
+  push_bits_msb(scan_32, &bb, &bc, 2, 2); push_bits_msb(scan_32, &bb, &bc, 3, 6); push_bits_msb(scan_32, &bb, &bc, 0, 1)
+  # Blocks 5..7 (diff -20 each): code 01 + 11 (5b -> 11-31=-20) + EOB 0
+  bi = 0
+  while bi < 3
+    push_bits_msb(scan_32, &bb, &bc, 1, 2); push_bits_msb(scan_32, &bb, &bc, 11, 5); push_bits_msb(scan_32, &bb, &bc, 0, 1)
+    bi += 1
+  end
+  if bc > 0
+    push_bits_msb(scan_32, &bb, &bc, (1.to_u32 << (8 - bc)) - 1, 8 - bc)
+  end
+
+  jpg_32 = build_gray_jpeg_hv(32, 16, 0x22, scan_32.as_slice)
+  match lib.decode_jpeg(jpg_32.as_slice)
+  when .ok(im32)
+    exp_top = [128.to_u8, 148, 168, 188]
+    exp_bot = [128.to_u8, 108, 88, 68]
+    col: Usize = 0
+    while col < 4
+      pt = im32.get_pixel((col * 8 + 4).to_u32, 4)
+      pb = im32.get_pixel((col * 8 + 4).to_u32, 12)
+      t.assert(pt != nil and pt.r == exp_top[col], "gray 32x16 top row block #{col} unscrambled")
+      t.assert(pb != nil and pb.r == exp_bot[col], "gray 32x16 bottom row block #{col} unscrambled")
+      col += 1
+    end
+  when .err(e)
+    t.fail("gray 32x16 hv=0x22 decode err: #{e}")
+  end
+
+  # 3. Truncated 16384x16384 TGA (uncompressed + RLE) and JPEG rejected before allocating 1 GiB
+  tga_raw = StaticArray[U8, 22].zero()
+  tga_raw[2] = 2
+  tga_raw[12] = 0x00; tga_raw[13] = 0x40 # width = 16384
+  tga_raw[14] = 0x00; tga_raw[15] = 0x40 # height = 16384
+  tga_raw[16] = 32; tga_raw[17] = 0x20
+  t.assert(result.is_err(lib.decode_tga(tga_raw.as_slice)), "truncated 16384x16384 uncompressed TGA rejected without OOM")
+
+  tga_rle = StaticArray[U8, 23].zero()
+  tga_rle[2] = 10
+  tga_rle[12] = 0x00; tga_rle[13] = 0x40
+  tga_rle[14] = 0x00; tga_rle[15] = 0x40
+  tga_rle[16] = 32; tga_rle[17] = 0x20
+  tga_rle[18] = 0xFF
+  t.assert(result.is_err(lib.decode_tga(tga_rle.as_slice)), "truncated 16384x16384 RLE TGA rejected without OOM")
+
+  tiny_scan = [0x00.to_u8, 0x00]
+  big_jpg = build_gray_jpeg_hv(16384, 16384, 0x11, tiny_scan.as_slice)
+  t.assert(result.is_err(lib.decode_jpeg(big_jpg.as_slice)), "truncated 16384x16384 JPEG rejected without OOM")
+end

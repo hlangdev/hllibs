@@ -633,7 +633,12 @@ def draw_text_input(buf: cell.Buffer, rect: layout.Rect, state: TextInputState, 
 
   col: Usize = 0
   idx = scroll
+  cursor_drawn = false
+  pending_cursor = false
   while col < w and idx < cps.len
+    if focused and idx == cur
+      pending_cursor = true
+    end
     sanitized = cell.sanitize_cell_cp(cps[idx])
     cw = cell.char_display_width(sanitized).to_usize
     if cw == 0
@@ -644,8 +649,10 @@ def draw_text_input(buf: cell.Buffer, rect: layout.Rect, state: TextInputState, 
       break
     end
     st = style
-    if focused and idx == cur
+    if focused and pending_cursor
       st = cursor_style
+      pending_cursor = false
+      cursor_drawn = true
     end
     buf.put_char(rect.x + col.to_i32, rect.y, sanitized, st)
     col += cw
@@ -653,9 +660,10 @@ def draw_text_input(buf: cell.Buffer, rect: layout.Rect, state: TextInputState, 
   end
   while col < w
     st = style
-    if focused and idx == cur and col < w
+    if focused and !cursor_drawn and (pending_cursor or idx == cur)
       st = cursor_style
-      idx += 1
+      pending_cursor = false
+      cursor_drawn = true
     end
     buf.put_char(rect.x + col.to_i32, rect.y, 32, st)
     col += 1
@@ -1375,6 +1383,7 @@ priv def wrap_styled_line(out_lines: Array[Array[StyledGlyph]], prefix: Array[St
   if max_w <= 0
     return
   end
+  start_len = out_lines.len
   indent = cont_indent
   if indent < 0
     indent = 0
@@ -1453,28 +1462,32 @@ priv def wrap_styled_line(out_lines: Array[Array[StyledGlyph]], prefix: Array[St
       k = w_start
       while k < w_end
         g = body[k]
-        if cur_w > line_start_w and cur_w + g.width > max_w
-          out_lines.push(cur)
-          cur = make_indent_glyphs(indent, pad_style)
-          cur_w = indent
-          line_start_w = indent
+        if cur_w + g.width > max_w
+          if cur_w > 0
+            out_lines.push(cur)
+          end
+          if indent + g.width <= max_w
+            cur = make_indent_glyphs(indent, pad_style)
+            cur_w = indent
+            line_start_w = indent
+          else
+            cur = Array[StyledGlyph].new()
+            cur_w = 0
+            line_start_w = 0
+          end
         end
         if cur_w + g.width <= max_w
           cur.push(g)
           cur_w += g.width
-        elsif cur_w == line_start_w
-          # Wide glyph cannot fit in max_w; skip without looping.
-          if g.width <= max_w
-            cur.push(g)
-            cur_w += g.width
-          end
         end
         k += 1
       end
     end
   end
 
-  out_lines.push(cur)
+  if cur.len > 0 or out_lines.len == start_len
+    out_lines.push(cur)
+  end
 end
 
 priv def is_md_hr(line: String) -> Bool
@@ -1566,26 +1579,28 @@ def draw_markdown(buf: cell.Buffer, area: layout.Rect, md_text: String, scroll: 
     end
 
     if in_fence
-      pref = make_indent_glyphs(2, code_style)
       body = Array[StyledGlyph].new()
       append_str_glyphs(body, line, code_style)
       # Preserve verbatim indentation inside code blocks without word collapsing.
       row_g = Array[StyledGlyph].new()
       cw: I32 = 0
-      pi: Usize = 0
-      while pi < pref.len and cw + pref[pi].width <= area.w
-        row_g.push(pref[pi])
-        cw += pref[pi].width
-        pi += 1
+      use_indent = area.w >= 3
+      if use_indent and body.len > 0 and 2 + body[0].width > area.w
+        use_indent = false
+      end
+      if use_indent
+        row_g = make_indent_glyphs(2, code_style)
+        cw = 2
       end
       bi: Usize = 0
       while bi < body.len
         g = body[bi]
         if cw > 0 and cw + g.width > area.w
           visual.push(row_g)
-          row_g = make_indent_glyphs(2, code_style)
-          cw = row_g.len.to_i32
-          if cw >= area.w
+          if 2 + g.width <= area.w
+            row_g = make_indent_glyphs(2, code_style)
+            cw = 2
+          else
             row_g = Array[StyledGlyph].new()
             cw = 0
           end

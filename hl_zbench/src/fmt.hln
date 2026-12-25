@@ -3,17 +3,25 @@
 #
 # Shared formatting, CPU detection, and PRNG helpers for hl-zbench.
 
-import "std/env" as env
-
+@[cfg(not(os = "windows"))]
 extern "C" def zb_sysconf(name: I32) -> I64 = "sysconf"
 extern "C" def zb_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
 
+@[cfg(os = "windows")]
 def detect_cpus() -> I32
-  if env.os_name() == "windows"
-    return 8
+  8
+end
+
+@[cfg(not(os = "windows"))]
+def detect_cpus() -> I32
+  # _SC_NPROCESSORS_ONLN: 84 on Linux, 58 on FreeBSD and macOS
+  sc_name: I32 = 84
+  if Target.os == "freebsd" or Target.os == "macos"
+    sc_name = 58
+  elsif Target.os != "linux"
+    return 4
   end
-  # _SC_NPROCESSORS_ONLN = 84 on Linux
-  n = zb_sysconf(84)
+  n = zb_sysconf(sc_name)
   if n >= 1 and n <= 64
     return n.to_i32
   end
@@ -141,7 +149,7 @@ def fmt_gbs(bytes: Usize, total_ns: I64, iters: I32) -> String
   if total_ns <= 0 or bytes == 0 or iters <= 0
     return "0.00 GB/s"
   end
-  gb = (bytes.to_f64 * iters.to_f64) / 1073741824.0
+  gb = (bytes.to_f64 * iters.to_f64) / 1000000000.0
   sec = total_ns.to_f64 / 1000000000.0
   fmt_fixed2(gb / sec) + " GB/s"
 end

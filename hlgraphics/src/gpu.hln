@@ -6,11 +6,33 @@
 # Intel (Mesa ANV Gen9.5/Gen11/Gen12 Xe/Arc/Xe2/Xe3), AMD (RADV/AMDVLK),
 # and software CPU fallback.
 
-extern "C" def vk_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
-extern "C" def vk_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
-extern "C" def vk_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+import "std/ffi" as ffi
+
 extern "C" def vk_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def vk_free(ptr: Ptr[U8]?) -> Void = "free"
+
+@[nogc]
+def vk_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+  h = ffi.hl_dlopen(filename, flags)
+  if h == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](h)
+end
+
+@[nogc]
+def vk_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]?
+  p = ffi.hl_dlsym(bitcast[Ptr[Void]](handle), symbol)
+  if p == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](p)
+end
+
+@[nogc]
+def vk_dlclose(handle: Ptr[U8]) -> I32
+  ffi.hl_dlclose(bitcast[Ptr[Void]](handle))
+end
 
 const vk_rtld_lazy: I32 = 1
 
@@ -307,7 +329,11 @@ def gpu_open_vulkan_lib() -> Ptr[U8]?
   if dl3 != nil
     return dl3
   end
-  vk_dlopen("libMoltenVK.dylib", vk_rtld_lazy)
+  dl4 = vk_dlopen("libMoltenVK.dylib", vk_rtld_lazy)
+  if dl4 != nil
+    return dl4
+  end
+  vk_dlopen("vulkan-1.dll", vk_rtld_lazy)
 end
 
 @[nogc]
@@ -345,7 +371,8 @@ def gpu_probe_system(wayland_has_syncobj: Bool) -> GpuInfo
       ebuf_opt = vk_calloc(ecount.to_usize, 260)
       if ebuf_opt != nil
         ebuf: Ptr[U8] = ebuf_opt
-        if enum_ext(nil, &ecount, ebuf) == 0
+        erc_e = enum_ext(nil, &ecount, ebuf)
+        if erc_e == 0 or erc_e == 5
           ei: U32 = 0
           while ei < ecount
             ename = &ebuf[ei.to_usize * 260]
@@ -423,7 +450,8 @@ def gpu_probe_system(wayland_has_syncobj: Bool) -> GpuInfo
         max_devs = 8
       end
       devs = StaticArray[Ptr[U8]?, 8].zero()
-      if enum_phys(inst, &max_devs, &devs[0]) == 0 and max_devs > 0
+      erc = enum_phys(inst, &max_devs, &devs[0])
+      if (erc == 0 or erc == 5) and max_devs > 0
         # Pick best device: discrete (2) > integrated (1) > virtual (3) > cpu (4)
         best_score: I32 = -1
         best_idx: U32 = 0

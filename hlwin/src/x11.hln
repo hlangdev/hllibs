@@ -6,15 +6,48 @@
 # WM_DELETE_WINDOW, pointer/scroll input, XLookupString keyboard input, and
 # standard X11 cursor shapes.
 
+import "std/ffi" as ffi
 import "events"
+import "events" as evmod
 
-extern "C" def x11_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
-extern "C" def x11_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
-extern "C" def x11_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
 extern "C" def x11_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def x11_free(ptr: Ptr[U8]?) -> Void = "free"
 extern "C" def x11_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+@[nogc]
+def x11_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+  h = ffi.hl_dlopen(filename, flags)
+  if h == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](h)
+end
+
+@[nogc]
+def x11_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]?
+  p = ffi.hl_dlsym(bitcast[Ptr[Void]](handle), symbol)
+  if p == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](p)
+end
+
+@[nogc]
+def x11_dlclose(handle: Ptr[U8]) -> I32
+  ffi.hl_dlclose(bitcast[Ptr[Void]](handle))
+end
+
+@[cfg(not(windows))]
 extern "C" def x11_poll(fds: Ptr[X11Pollfd], nfds: Usize, timeout_ms: I32) -> I32 = "poll"
+
+@[cfg(windows)]
+@[nogc]
+def x11_poll(fds: Ptr[X11Pollfd], nfds: Usize, timeout_ms: I32) -> I32
+  _ = fds
+  _ = nfds
+  _ = timeout_ms
+  0
+end
 
 const x11_rtld_lazy: I32 = 1
 const x11_zpixmap: I32 = 2
@@ -352,6 +385,9 @@ end
 @[nogc]
 def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
   w.* = x11_window_empty()
+  if width <= 0 or height <= 0
+    return false
+  end
   disp_env = x11_getenv("DISPLAY")
   if disp_env == nil
     return false
@@ -754,11 +790,22 @@ def x11_handle_selection_request(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -
 end
 
 @[nogc]
+def x11_clear_clipboard_cache(w: Ptr[X11Window]) -> Void
+  w.clipboard_len = 0
+  cb_opt = w.clipboard_buf
+  if cb_opt != nil
+    cb: Ptr[U8] = cb_opt
+    cb[0] = 0
+  end
+end
+
+@[nogc]
 def x11_handle_selection_notify(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
   prop = x11_read_u64(ev, 56)
   w.clipboard_notify_done = true
   gwp_opt = w.fn_get_window_property
   if prop == 0 or gwp_opt == nil
+    x11_clear_clipboard_cache(w)
     return
   end
   get_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I64, I64, I32, U64, Ptr[U64], Ptr[I32], Ptr[U64], Ptr[U64], Ptr[Ptr[U8]?]) -> I32](gwp_opt)
@@ -790,12 +837,15 @@ def x11_handle_selection_notify(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) ->
       xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
       _ = xf(dp)
     end
-  elsif data_opt != nil
-    dp: Ptr[U8] = data_opt
-    xf_opt = w.fn_xfree
-    if xf_opt != nil
-      xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
-      _ = xf(dp)
+  else
+    x11_clear_clipboard_cache(w)
+    if data_opt != nil
+      dp: Ptr[U8] = data_opt
+      xf_opt = w.fn_xfree
+      if xf_opt != nil
+        xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
+        _ = xf(dp)
+      end
     end
   end
   dp_opt = w.fn_delete_property
@@ -855,7 +905,9 @@ def x11_dispatch_event(w: Ptr[X11Window], dpy: Ptr[U8]?, ev: Ptr[U8]) -> Void
     w.needs_redraw = true
   elsif etype == x11_ev_button_press or etype == x11_ev_button_release
     down = etype == x11_ev_button_press
-    win_input_set_pos(&w.input, x11_read_i32(ev, 64), x11_read_i32(ev, 68))
+    if !w.pointer_locked
+      win_input_set_pos(&w.input, x11_read_i32(ev, 64), x11_read_i32(ev, 68))
+    end
     x11_update_mods(&w.input, x11_read_u32(ev, 80))
     btn = x11_read_u32(ev, 84)
     if btn == 1
@@ -883,7 +935,17 @@ def x11_dispatch_event(w: Ptr[X11Window], dpy: Ptr[U8]?, ev: Ptr[U8]) -> Void
       kbuf = StaticArray[U8, 16].zero()
       ksym: U64 = 0
       kn = lookup(ev, &kbuf[0], 16, &ksym, nil)
-      win_input_set_key_down(&w.input, x11_keysym_to_win_key(ksym), is_press)
+      wk = x11_keysym_to_win_key(ksym)
+      win_input_set_key_down(&w.input, wk, is_press)
+      if wk == evmod.win_key_lshift or wk == evmod.win_key_rshift
+        w.input.shift_down = win_input_key_down(&w.input, evmod.win_key_lshift) or win_input_key_down(&w.input, evmod.win_key_rshift)
+      elsif wk == evmod.win_key_lctrl or wk == evmod.win_key_rctrl
+        w.input.ctrl_down = win_input_key_down(&w.input, evmod.win_key_lctrl) or win_input_key_down(&w.input, evmod.win_key_rctrl)
+      elsif wk == evmod.win_key_lalt or wk == evmod.win_key_ralt
+        w.input.alt_down = win_input_key_down(&w.input, evmod.win_key_lalt) or win_input_key_down(&w.input, evmod.win_key_ralt)
+      elsif wk == evmod.win_key_lsuper or wk == evmod.win_key_rsuper
+        w.input.super_down = win_input_key_down(&w.input, evmod.win_key_lsuper) or win_input_key_down(&w.input, evmod.win_key_rsuper)
+      end
       if is_press
         ek = win_x11_keysym_to_edit_key(ksym)
         if ek != EditKey.none
@@ -982,7 +1044,9 @@ def x11_window_get_clipboard(w: Ptr[X11Window], out: Ptr[U8], cap: Usize) -> Usi
     dpy: Ptr[U8] = dpy_opt
     get_owner = bitcast[@[nogc] Fn(Ptr[U8], U64) -> U64](gso_opt)
     owner = get_owner(dpy, w.clipboard_atom)
-    if owner != 0 and owner != w.win_id
+    if owner == 0
+      x11_clear_clipboard_cache(w)
+    elsif owner != w.win_id
       w.clipboard_notify_done = false
       conv_sel = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U64, U64) -> I32](cs_opt)
       _ = conv_sel(dpy, w.clipboard_atom, w.utf8_string_atom, w.hlwin_sel_atom, w.win_id, 0)

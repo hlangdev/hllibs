@@ -248,6 +248,9 @@ class ImageGpu
     if !img.is_valid()
       return Result[Image, String].err("invalid source image")
     end
+    if radius > max_box_blur_radius()
+      return Result[Image, String].err("box blur radius exceeds maximum limit")
+    end
     if radius == 0
       return Result[Image, String].ok(img.clone())
     end
@@ -280,6 +283,7 @@ class ImageGpu
       return Result[Image, String].err("failed to begin compute pass")
     end
     enc = enc_opt
+    defer enc.release_sets()
     gx = div_ceil_u32(n_px, 256)
     pk_h = PushPacker.new()
     _ = pk_h.push_u32(img.width).push_u32(img.height).push_u32(radius).push_u32(0)
@@ -288,7 +292,6 @@ class ImageGpu
     _ = pk_v.push_u32(img.width).push_u32(img.height).push_u32(radius).push_u32(1)
     b2: Array[GpuBuffer] = [bb, bc]
     if !enc.dispatch(pipe, b1.as_slice, pk_h.as_slice(), gx)
-      enc.release_sets()
       return Result[Image, String].err("GPU horizontal box blur dispatch failed")
     end
     if !enc.barrier() or !enc.dispatch(pipe, b2.as_slice, pk_v.as_slice(), gx) or !enc.submit()

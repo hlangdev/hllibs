@@ -14,18 +14,28 @@ import zstd
 
 const hlz_version: String = "0.2.0"
 
+@[cfg(not(os = "windows"))]
 extern "C" def hlz_sysconf(name: I32) -> I64 = "sysconf"
 
 def eputs(msg: String) -> Void
   _ = fs.stderr_file().write_str(msg + "\n")
 end
 
+@[cfg(os = "windows")]
 def detect_cpu_threads() -> I32
-  if env.os_name() == "windows"
-    return 8
+  8
+end
+
+@[cfg(not(os = "windows"))]
+def detect_cpu_threads() -> I32
+  # _SC_NPROCESSORS_ONLN: 84 on Linux, 58 on FreeBSD and macOS
+  sc_name: I32 = 84
+  if Target.os == "freebsd" or Target.os == "macos"
+    sc_name = 58
+  elsif Target.os != "linux"
+    return 4
   end
-  # _SC_NPROCESSORS_ONLN = 84 on Linux (fallback 4 if unavailable)
-  n = hlz_sysconf(84)
+  n = hlz_sysconf(sc_name)
   if n >= 1 and n <= 64
     return n.to_i32
   end
@@ -152,11 +162,13 @@ def format_pct(comp: Usize, raw: Usize) -> String
 end
 
 def format_mb_s(bytes: Usize, ns: I64) -> String
-  if ns <= 0
+  if ns <= 0 or bytes == 0
     return "0.0 MB/s"
   end
-  # MiB/s * 10 = (bytes * 10^9 * 10) / (ns * 1048576)
-  tenths = (bytes.to_u64 * 10000000000.to_u64) / (ns.to_u64 * 1048576)
+  mb = bytes.to_f64 / 1048576.0
+  sec = ns.to_f64 / 1000000000.0
+  mbs = mb / sec
+  tenths = (mbs * 10.0 + 0.5).to_u64
   if tenths > 9999999
     tenths = 9999999
   end

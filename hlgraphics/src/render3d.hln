@@ -55,7 +55,7 @@ end
 
 @[nogc]
 def r3d_clamp01(v: F32) -> F32
-  if v < 0.0.to_f32
+  if !(v >= 0.0.to_f32)
     return 0.0.to_f32
   elsif v > 1.0.to_f32
     return 1.0.to_f32
@@ -202,12 +202,20 @@ def mat4_perspective_vk(fov_rad: F32, aspect: F32, znear: F32, zfar: F32) -> Mat
   if s > 0.001.to_f32
     f = c / s
   end
+  asp = aspect
+  if !(asp > 0.0001.to_f32)
+    asp = 1.0.to_f32
+  end
+  dz = znear - zfar
+  if !(dz < (0.0.to_f32 - 0.0001.to_f32) or dz > 0.0001.to_f32)
+    dz = 0.0.to_f32 - 1.0.to_f32
+  end
   r = Mat4.zero()
-  r.m[0] = f / aspect
+  r.m[0] = f / asp
   r.m[5] = 0.0.to_f32 - f
-  r.m[10] = zfar / (znear - zfar)
+  r.m[10] = zfar / dz
   r.m[11] = (0.0.to_f32 - 1.0.to_f32)
-  r.m[14] = (zfar * znear) / (znear - zfar)
+  r.m[14] = (zfar * znear) / dz
   r
 end
 
@@ -357,6 +365,7 @@ def mesh3d_push_tri_vert(m: Ptr[Mesh3D], p: Vec3, n: Vec3, c: Vec3) -> Void
   tv: Ptr[Vertex3D] = t_opt
   tv[m.tri_count.to_usize] = Vertex3D.new(p.x, p.y, p.z, n.x, n.y, n.z, c.x, c.y, c.z)
   m.tri_count = m.tri_count + 1
+  m.revision = m.revision + 1
 end
 
 @[nogc]
@@ -370,6 +379,7 @@ def mesh3d_push_line(m: Ptr[Mesh3D], a: Vec3, b: Vec3, c: Vec3) -> Void
   lv[m.line_count.to_usize] = Vertex3D.new(a.x, a.y, a.z, n.x, n.y, n.z, c.x, c.y, c.z)
   lv[(m.line_count + 1).to_usize] = Vertex3D.new(b.x, b.y, b.z, n.x, n.y, n.z, c.x, c.y, c.z)
   m.line_count = m.line_count + 2
+  m.revision = m.revision + 1
 end
 
 @[nogc]
@@ -724,6 +734,7 @@ end
 @[nogc]
 def particles_step_and_draw(ps: Ptr[ParticleSystem], c: Ptr[Canvas], vp: Rect) -> Bool
   any_alive = false
+  prev_clip_depth = c.clip_depth
   canvas_push_clip(c, vp)
   i: Usize = 0
   while i < 96
@@ -751,7 +762,9 @@ def particles_step_and_draw(ps: Ptr[ParticleSystem], c: Ptr[Canvas], vp: Rect) -
     end
     i += 1
   end
-  canvas_pop_clip(c)
+  if c.clip_depth > prev_clip_depth
+    canvas_pop_clip(c)
+  end
   any_alive
 end
 
@@ -1077,12 +1090,23 @@ def cpu3d_render(
           cpu3d_xform_mvp(pc, la.px, la.py, la.pz, &ax, &ay, &az, &aw)
           cpu3d_xform_mvp(pc, lb.px, lb.py, lb.pz, &bx, &by, &bz, &bw)
           if aw > 0.05.to_f32 and bw > 0.05.to_f32
-            sx0 = vp.x + ((ax / aw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
-            sy0 = vp.y + ((ay / aw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
-            sx1 = vp.x + ((bx / bw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
-            sy1 = vp.y + ((by / bw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
-            wcol = rgba((la.cr * 255.0.to_f32).to_u8, (la.cg * 255.0.to_f32).to_u8, (la.cb * 255.0.to_f32).to_u8, 175)
-            canvas_draw_line_aa(c, sx0, sy0, sx1, sy1, 1.1.to_f32, wcol)
+            fx0 = (ax / aw * 0.5.to_f32 + 0.5.to_f32) * fw
+            fy0 = (ay / aw * 0.5.to_f32 + 0.5.to_f32) * fh
+            fx1 = (bx / bw * 0.5.to_f32 + 0.5.to_f32) * fw
+            fy1 = (by / bw * 0.5.to_f32 + 0.5.to_f32) * fh
+            lim = 100000.0.to_f32
+            nlim = 0.0.to_f32 - lim
+            if fx0 >= nlim and fx0 <= lim and fy0 >= nlim and fy0 <= lim and fx1 >= nlim and fx1 <= lim and fy1 >= nlim and fy1 <= lim
+              sx0 = vp.x + fx0.to_i32
+              sy0 = vp.y + fy0.to_i32
+              sx1 = vp.x + fx1.to_i32
+              sy1 = vp.y + fy1.to_i32
+              wr = (r3d_clamp01(la.cr) * 255.0.to_f32).to_u8
+              wg = (r3d_clamp01(la.cg) * 255.0.to_f32).to_u8
+              wb = (r3d_clamp01(la.cb) * 255.0.to_f32).to_u8
+              wcol = rgba(wr, wg, wb, 175)
+              canvas_draw_line_aa(c, sx0, sy0, sx1, sy1, 1.1.to_f32, wcol)
+            end
           end
           li += 2
         end

@@ -404,23 +404,45 @@ def bench_bz2_inmem(data: Slice[U8], out: Array[ExtCodecStats]) -> Bool
   defer Heap.free_slice(cbuf)
   defer Heap.free_slice(dbuf)
 
+  # Warmup + byte-exact roundtrip verification
   clen: U32 = cap.to_u32
-  t0 = time.monotonic_ns()
   if fn_cp(cbuf.ptr, &clen, data.ptr, data.len.to_u32, 9, 0, 30) != 0
     return false
   end
-  t1 = time.monotonic_ns()
-
   dlen: U32 = data.len.to_u32
-  t2 = time.monotonic_ns()
   if fn_dc(dbuf.ptr, &dlen, cbuf.ptr, clen, 0, 0) != 0 or dlen.to_usize != data.len
     return false
   end
-  t3 = time.monotonic_ns()
   if data.len > 0 and fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) != 0
     return false
   end
-  out.push(ExtCodecStats.new("libbz2 -9", data.len, clen.to_usize, t1 - t0, t3 - t2, 1, 1))
+
+  c_ns: I64 = 0
+  c_it: I32 = 0
+  while c_it < 1 or (c_ns < 80000000 and c_it < 4)
+    clen = cap.to_u32
+    t0 = time.monotonic_ns()
+    if fn_cp(cbuf.ptr, &clen, data.ptr, data.len.to_u32, 9, 0, 30) != 0
+      return false
+    end
+    t1 = time.monotonic_ns()
+    c_ns += (t1 - t0)
+    c_it += 1
+  end
+
+  d_ns: I64 = 0
+  d_it: I32 = 0
+  while d_it < 1 or (d_ns < 80000000 and d_it < 8)
+    dlen = data.len.to_u32
+    t2 = time.monotonic_ns()
+    if fn_dc(dbuf.ptr, &dlen, cbuf.ptr, clen, 0, 0) != 0 or dlen.to_usize != data.len
+      return false
+    end
+    t3 = time.monotonic_ns()
+    d_ns += (t3 - t2)
+    d_it += 1
+  end
+  out.push(ExtCodecStats.new("libbz2 -9", data.len, clen.to_usize, c_ns, d_ns, c_it, d_it))
   true
 end
 
@@ -447,35 +469,49 @@ def bench_lzma_inmem(data: Slice[U8], out: Array[ExtCodecStats]) -> Bool
   defer Heap.free_slice(cbuf)
   defer Heap.free_slice(dbuf)
 
+  # Warmup + byte-exact roundtrip verification
   out_pos: Usize = 0
-  t0 = time.monotonic_ns()
   # preset = 6, check = 4 (LZMA_CHECK_CRC64)
   if fn_enc(6, 4, nil, data.ptr, data.len, cbuf.ptr, &out_pos, cap) != 0 or out_pos == 0
     return false
   end
-  t1 = time.monotonic_ns()
-
   memlimit: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
   in_pos: Usize = 0
   dec_pos: Usize = 0
-  t2 = time.monotonic_ns()
   if fn_dec(&memlimit, 0, nil, cbuf.ptr, &in_pos, out_pos, dbuf.ptr, &dec_pos, data.len) != 0 or dec_pos != data.len
     return false
   end
-  t3 = time.monotonic_ns()
   if data.len > 0 and fmt.zb_memcmp(dbuf.ptr, data.ptr, data.len) != 0
     return false
   end
 
-  memlimit = 0xFFFFFFFFFFFFFFFF.to_u64
-  in_pos = 0
-  dec_pos = 0
-  t2b = time.monotonic_ns()
-  if fn_dec(&memlimit, 0, nil, cbuf.ptr, &in_pos, out_pos, dbuf.ptr, &dec_pos, data.len) == 0 and dec_pos == data.len
-    t3b = time.monotonic_ns()
-    out.push(ExtCodecStats.new("liblzma -6", data.len, out_pos, t1 - t0, (t3 - t2) + (t3b - t2b), 1, 2))
-  else
-    out.push(ExtCodecStats.new("liblzma -6", data.len, out_pos, t1 - t0, t3 - t2, 1, 1))
+  c_ns: I64 = 0
+  c_it: I32 = 0
+  while c_it < 1 or (c_ns < 80000000 and c_it < 4)
+    out_pos = 0
+    t0 = time.monotonic_ns()
+    if fn_enc(6, 4, nil, data.ptr, data.len, cbuf.ptr, &out_pos, cap) != 0 or out_pos == 0
+      return false
+    end
+    t1 = time.monotonic_ns()
+    c_ns += (t1 - t0)
+    c_it += 1
   end
+
+  d_ns: I64 = 0
+  d_it: I32 = 0
+  while d_it < 1 or (d_ns < 80000000 and d_it < 8)
+    memlimit = 0xFFFFFFFFFFFFFFFF.to_u64
+    in_pos = 0
+    dec_pos = 0
+    t2 = time.monotonic_ns()
+    if fn_dec(&memlimit, 0, nil, cbuf.ptr, &in_pos, out_pos, dbuf.ptr, &dec_pos, data.len) != 0 or dec_pos != data.len
+      return false
+    end
+    t3 = time.monotonic_ns()
+    d_ns += (t3 - t2)
+    d_it += 1
+  end
+  out.push(ExtCodecStats.new("liblzma -6", data.len, out_pos, c_ns, d_ns, c_it, d_it))
   true
 end

@@ -69,6 +69,13 @@ def biquad_from_raw(b0: F64, b1: F64, b2: F64, a0: F64, a1: F64, a2: F64) -> Biq
 end
 
 @[nogc]
+priv def biquad_clamp_freq(fc: F64, sr: F64) -> F64
+  hi = sr * 0.499
+  lo = math.min_f64(1.0, sr * 0.001)
+  math.clamp_f64(fc, lo, hi)
+end
+
+@[nogc]
 def biquad_lowpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32) -> BiquadFilter
   sr = sample_rate.to_f64
   fc = cutoff_hz.to_f64
@@ -76,7 +83,7 @@ def biquad_lowpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32)
   if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
     return biquad_identity()
   end
-  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  fc = biquad_clamp_freq(fc, sr)
   qv = math.max_f64(qv, 0.001)
   w0 = math.tau * fc / sr
   cos_w0 = math.cos_f64(w0)
@@ -99,7 +106,7 @@ def biquad_highpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32
   if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
     return biquad_identity()
   end
-  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  fc = biquad_clamp_freq(fc, sr)
   qv = math.max_f64(qv, 0.001)
   w0 = math.tau * fc / sr
   cos_w0 = math.cos_f64(w0)
@@ -122,7 +129,7 @@ def biquad_bandpass(sample_rate: F32, center_hz: F32, q: F32 = 1.0.to_f32) -> Bi
   if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
     return biquad_identity()
   end
-  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  fc = biquad_clamp_freq(fc, sr)
   qv = math.max_f64(qv, 0.001)
   w0 = math.tau * fc / sr
   cos_w0 = math.cos_f64(w0)
@@ -145,7 +152,7 @@ def biquad_notch(sample_rate: F32, center_hz: F32, q: F32 = 1.0.to_f32) -> Biqua
   if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
     return biquad_identity()
   end
-  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  fc = biquad_clamp_freq(fc, sr)
   qv = math.max_f64(qv, 0.001)
   w0 = math.tau * fc / sr
   cos_w0 = math.cos_f64(w0)
@@ -169,7 +176,7 @@ def biquad_peaking_eq(sample_rate: F32, center_hz: F32, q: F32, gain_db: F32) ->
   if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv) or !math.is_finite_f64(gdb)
     return biquad_identity()
   end
-  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  fc = biquad_clamp_freq(fc, sr)
   qv = math.max_f64(qv, 0.001)
   gdb = math.clamp_f64(gdb, -48.0, 48.0)
   amp = math.pow_f64(10.0, gdb / 40.0)
@@ -241,10 +248,20 @@ class DelayLine
   end
 
   def read_delayed(delay_samps: F32) -> F32
-    d = sample.clamp_f32(delay_samps, 0.0.to_f32, @max_delay.to_f32)
+    d = sample.clamp_f32(delay_samps, 1.0.to_f32, @max_delay.to_f32)
     n = @buf.len
     int_d = d.floor().to_usize
+    if int_d < 1
+      int_d = 1
+    elsif int_d > @max_delay
+      int_d = @max_delay
+    end
     frac = d - int_d.to_f32
+    if frac < 0.0.to_f32
+      frac = 0.0.to_f32
+    elsif frac > 1.0.to_f32
+      frac = 1.0.to_f32
+    end
     idx0 = (@write_pos + n - int_d) % n
     if frac == 0.0.to_f32
       return @buf[idx0]

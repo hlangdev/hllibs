@@ -28,6 +28,7 @@ def hkdf_sha256_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Resul
   end
 
   prev_t = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(prev_t.as_slice)
   ctr: U32 = 1
   while out.len < okm_len
     st = hmac.hmac_sha256_init(prk)
@@ -56,5 +57,6 @@ end
 
 def hkdf_sha256(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
   prk = hkdf_sha256_extract(salt, ikm)
+  defer hmac.secure_zero(prk.as_slice)
   hkdf_sha256_expand(prk.as_slice, info, okm_len)
 end

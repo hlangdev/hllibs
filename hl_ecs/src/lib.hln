@@ -366,9 +366,19 @@ class Store[T]
   def each_mut(cb: Fn(Entity, T) -> T) -> Void
     i: Usize = 0
     while i < @dense_entities.len
-      @dense_values[i] = cb(@dense_entities[i], @dense_values[i])
-      @dense_changed[i] = @cur_tick
-      i += 1
+      e = @dense_entities[i]
+      res = cb(e, @dense_values[i])
+      if i < @dense_entities.len and @dense_entities[i] == e
+        @dense_values[i] = res
+        @dense_changed[i] = @cur_tick
+        i += 1
+      else
+        if self.has(e)
+          du = @sparse[e.id.to_usize].to_usize
+          @dense_values[du] = res
+          @dense_changed[du] = @cur_tick
+        end
+      end
     end
   end
 
@@ -680,25 +690,27 @@ end
 def query2[A, B](sa: Store[A], sb: Store[B], cb: Fn(Entity, A, B) -> Void) -> Void
   if sa.len() <= sb.len()
     i: Usize = 0
-    n = sa.len()
-    while i < n
+    while i < sa.len()
       e = sa.entity_at(i)
       b_opt = sb.get(e)
       if b_opt != nil
         cb(e, sa.at(i), b_opt)
       end
-      i += 1
+      if i < sa.len() and sa.entity_at(i) == e
+        i += 1
+      end
     end
   else
     i: Usize = 0
-    n = sb.len()
-    while i < n
+    while i < sb.len()
       e = sb.entity_at(i)
       a_opt = sa.get(e)
       if a_opt != nil
         cb(e, a_opt, sb.at(i))
       end
-      i += 1
+      if i < sb.len() and sb.entity_at(i) == e
+        i += 1
+      end
     end
   end
 end
@@ -709,36 +721,42 @@ def query3[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], cb: Fn(Entity, A, 
   lc = sc.len()
   if la <= lb and la <= lc
     i: Usize = 0
-    while i < la
+    while i < sa.len()
       e = sa.entity_at(i)
       b_opt = sb.get(e)
       c_opt = sc.get(e)
       if b_opt != nil and c_opt != nil
         cb(e, sa.at(i), b_opt, c_opt)
       end
-      i += 1
+      if i < sa.len() and sa.entity_at(i) == e
+        i += 1
+      end
     end
   elsif lb <= la and lb <= lc
     i: Usize = 0
-    while i < lb
+    while i < sb.len()
       e = sb.entity_at(i)
       a_opt = sa.get(e)
       c_opt = sc.get(e)
       if a_opt != nil and c_opt != nil
         cb(e, a_opt, sb.at(i), c_opt)
       end
-      i += 1
+      if i < sb.len() and sb.entity_at(i) == e
+        i += 1
+      end
     end
   else
     i: Usize = 0
-    while i < lc
+    while i < sc.len()
       e = sc.entity_at(i)
       a_opt = sa.get(e)
       b_opt = sb.get(e)
       if a_opt != nil and b_opt != nil
         cb(e, a_opt, b_opt, sc.at(i))
       end
-      i += 1
+      if i < sc.len() and sc.entity_at(i) == e
+        i += 1
+      end
     end
   end
 end
@@ -862,7 +880,7 @@ def query4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], c
   ld = sd.len()
   if la <= lb and la <= lc and la <= ld
     i: Usize = 0
-    while i < la
+    while i < sa.len()
       e = sa.entity_at(i)
       b_opt = sb.get(e)
       c_opt = sc.get(e)
@@ -870,11 +888,13 @@ def query4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], c
       if b_opt != nil and c_opt != nil and d_opt != nil
         cb(e, sa.at(i), b_opt, c_opt, d_opt)
       end
-      i += 1
+      if i < sa.len() and sa.entity_at(i) == e
+        i += 1
+      end
     end
   elsif lb <= la and lb <= lc and lb <= ld
     i: Usize = 0
-    while i < lb
+    while i < sb.len()
       e = sb.entity_at(i)
       a_opt = sa.get(e)
       c_opt = sc.get(e)
@@ -882,11 +902,13 @@ def query4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], c
       if a_opt != nil and c_opt != nil and d_opt != nil
         cb(e, a_opt, sb.at(i), c_opt, d_opt)
       end
-      i += 1
+      if i < sb.len() and sb.entity_at(i) == e
+        i += 1
+      end
     end
   elsif lc <= la and lc <= lb and lc <= ld
     i: Usize = 0
-    while i < lc
+    while i < sc.len()
       e = sc.entity_at(i)
       a_opt = sa.get(e)
       b_opt = sb.get(e)
@@ -894,11 +916,13 @@ def query4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], c
       if a_opt != nil and b_opt != nil and d_opt != nil
         cb(e, a_opt, b_opt, sc.at(i), d_opt)
       end
-      i += 1
+      if i < sc.len() and sc.entity_at(i) == e
+        i += 1
+      end
     end
   else
     i: Usize = 0
-    while i < ld
+    while i < sd.len()
       e = sd.entity_at(i)
       a_opt = sa.get(e)
       b_opt = sb.get(e)
@@ -906,7 +930,9 @@ def query4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], c
       if a_opt != nil and b_opt != nil and c_opt != nil
         cb(e, a_opt, b_opt, c_opt, sd.at(i))
       end
-      i += 1
+      if i < sd.len() and sd.entity_at(i) == e
+        i += 1
+      end
     end
   end
 end
@@ -1059,8 +1085,7 @@ end
 def query2_without[A, B](sa: Store[A], sb: Store[B], excl: EntityFilter, cb: Fn(Entity, A, B) -> Void) -> Void
   if sa.len() <= sb.len()
     i: Usize = 0
-    n = sa.len()
-    while i < n
+    while i < sa.len()
       e = sa.entity_at(i)
       if !excl.has(e)
         b_opt = sb.get(e)
@@ -1068,12 +1093,13 @@ def query2_without[A, B](sa: Store[A], sb: Store[B], excl: EntityFilter, cb: Fn(
           cb(e, sa.at(i), b_opt)
         end
       end
-      i += 1
+      if i < sa.len() and sa.entity_at(i) == e
+        i += 1
+      end
     end
   else
     i: Usize = 0
-    n = sb.len()
-    while i < n
+    while i < sb.len()
       e = sb.entity_at(i)
       if !excl.has(e)
         a_opt = sa.get(e)
@@ -1081,7 +1107,9 @@ def query2_without[A, B](sa: Store[A], sb: Store[B], excl: EntityFilter, cb: Fn(
           cb(e, a_opt, sb.at(i))
         end
       end
-      i += 1
+      if i < sb.len() and sb.entity_at(i) == e
+        i += 1
+      end
     end
   end
 end
@@ -1092,7 +1120,7 @@ def query3_without[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: Enti
   lc = sc.len()
   if la <= lb and la <= lc
     i: Usize = 0
-    while i < la
+    while i < sa.len()
       e = sa.entity_at(i)
       if !excl.has(e)
         b_opt = sb.get(e)
@@ -1101,11 +1129,13 @@ def query3_without[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: Enti
           cb(e, sa.at(i), b_opt, c_opt)
         end
       end
-      i += 1
+      if i < sa.len() and sa.entity_at(i) == e
+        i += 1
+      end
     end
   elsif lb <= la and lb <= lc
     i: Usize = 0
-    while i < lb
+    while i < sb.len()
       e = sb.entity_at(i)
       if !excl.has(e)
         a_opt = sa.get(e)
@@ -1114,11 +1144,13 @@ def query3_without[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: Enti
           cb(e, a_opt, sb.at(i), c_opt)
         end
       end
-      i += 1
+      if i < sb.len() and sb.entity_at(i) == e
+        i += 1
+      end
     end
   else
     i: Usize = 0
-    while i < lc
+    while i < sc.len()
       e = sc.entity_at(i)
       if !excl.has(e)
         a_opt = sa.get(e)
@@ -1127,7 +1159,9 @@ def query3_without[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: Enti
           cb(e, a_opt, b_opt, sc.at(i))
         end
       end
-      i += 1
+      if i < sc.len() and sc.entity_at(i) == e
+        i += 1
+      end
     end
   end
 end
@@ -1255,10 +1289,13 @@ class EcsWorld
   tag_sets: Array[TagSet]
   i64_map: map.StrIntMap
   i64_vals: Array[I64]
+  i64_free: Array[Usize]
   f64_map: map.StrIntMap
   f64_vals: Array[F64]
+  f64_free: Array[Usize]
   str_map: map.StrIntMap
   str_vals: Array[String]
+  str_free: Array[Usize]
 
   def initialize()
     @allocator = EntityAllocator.new()
@@ -1271,10 +1308,13 @@ class EcsWorld
     @tag_sets = Array[TagSet].new()
     @i64_map = map.StrIntMap.new()
     @i64_vals = Array[I64].new()
+    @i64_free = Array[Usize].new()
     @f64_map = map.StrIntMap.new()
     @f64_vals = Array[F64].new()
+    @f64_free = Array[Usize].new()
     @str_map = map.StrIntMap.new()
     @str_vals = Array[String].new()
+    @str_free = Array[Usize].new()
   end
 
   def tick() -> U64
@@ -1429,6 +1469,14 @@ class EcsWorld
       @i64_vals[idx_opt.to_usize] = val
       return
     end
+    if @i64_free.len > 0
+      free_opt = @i64_free.pop()
+      if free_opt != nil
+        @i64_vals[free_opt] = val
+        @i64_map.set(key, free_opt.to_i64)
+        return
+      end
+    end
     idx = @i64_vals.len
     @i64_vals.push(val)
     @i64_map.set(key, idx.to_i64)
@@ -1447,7 +1495,15 @@ class EcsWorld
   end
 
   def remove_i64(key: String) -> Bool
-    @i64_map.remove(key)
+    idx_opt = @i64_map.get(key)
+    if idx_opt == nil
+      return false
+    end
+    idx = idx_opt.to_usize
+    _ = @i64_map.remove(key)
+    @i64_vals[idx] = 0
+    @i64_free.push(idx)
+    true
   end
 
   def set_f64(key: String, val: F64) -> Void
@@ -1455,6 +1511,14 @@ class EcsWorld
     if idx_opt != nil
       @f64_vals[idx_opt.to_usize] = val
       return
+    end
+    if @f64_free.len > 0
+      free_opt = @f64_free.pop()
+      if free_opt != nil
+        @f64_vals[free_opt] = val
+        @f64_map.set(key, free_opt.to_i64)
+        return
+      end
     end
     idx = @f64_vals.len
     @f64_vals.push(val)
@@ -1474,7 +1538,15 @@ class EcsWorld
   end
 
   def remove_f64(key: String) -> Bool
-    @f64_map.remove(key)
+    idx_opt = @f64_map.get(key)
+    if idx_opt == nil
+      return false
+    end
+    idx = idx_opt.to_usize
+    _ = @f64_map.remove(key)
+    @f64_vals[idx] = 0.0
+    @f64_free.push(idx)
+    true
   end
 
   def set_str(key: String, val: String) -> Void
@@ -1482,6 +1554,14 @@ class EcsWorld
     if idx_opt != nil
       @str_vals[idx_opt.to_usize] = val
       return
+    end
+    if @str_free.len > 0
+      free_opt = @str_free.pop()
+      if free_opt != nil
+        @str_vals[free_opt] = val
+        @str_map.set(key, free_opt.to_i64)
+        return
+      end
     end
     idx = @str_vals.len
     @str_vals.push(val)
@@ -1501,7 +1581,15 @@ class EcsWorld
   end
 
   def remove_str(key: String) -> Bool
-    @str_map.remove(key)
+    idx_opt = @str_map.get(key)
+    if idx_opt == nil
+      return false
+    end
+    idx = idx_opt.to_usize
+    _ = @str_map.remove(key)
+    @str_vals[idx] = ""
+    @str_free.push(idx)
+    true
   end
 
   def clear() -> Void
@@ -1519,10 +1607,13 @@ class EcsWorld
     end
     @i64_map = map.StrIntMap.new()
     @i64_vals = Array[I64].new()
+    @i64_free = Array[Usize].new()
     @f64_map = map.StrIntMap.new()
     @f64_vals = Array[F64].new()
+    @f64_free = Array[Usize].new()
     @str_map = map.StrIntMap.new()
     @str_vals = Array[String].new()
+    @str_free = Array[Usize].new()
   end
 end
 

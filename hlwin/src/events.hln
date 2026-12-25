@@ -1355,6 +1355,8 @@ def win_x11_keysym_to_edit_key(ksym: U64) -> EditKey
     return EditKey.backspace
   when 0xFFFF
     return EditKey.delete_key
+  when 0xFE20
+    return EditKey.tab
   when 0xFF09
     return EditKey.tab
   when 0xFF0D

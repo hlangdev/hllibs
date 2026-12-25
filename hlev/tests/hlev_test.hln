@@ -10,6 +10,8 @@ import "os"
 import "core"
 import "h_api"
 
+extern "C" def test_hl_gc_collect() -> Void = "hl_gc_collect"
+
 @[repr(C)]
 struct CloseState
   fired: I32
@@ -587,4 +589,173 @@ def test_timer_saturating_deadline_no_wrap() -> Void
   _ = core_timer_stop(raw_t)
   core_timer_free(raw_t)
   t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "saturated timer loop closed cleanly")
+end
+
+def test_pending_close_timeout_and_drain() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  raw_t = core_timer_new(lp.raw_ptr())
+  t.assert(raw_t != nil, "raw timer allocated")
+  if raw_t == nil
+    _ = lp.close()
+    return
+  end
+
+  cs = CloseState.new(0, 0)
+  tp: Ptr[HlevTimer] = raw_t
+  tp.hdr.user_data = (&cs).as_ptr[Void]()
+  core_timer_close(raw_t, &close_state_cb)
+
+  # Pending close callbacks must force a 0ms poll timeout so run_default never blocks forever.
+  lp_raw_opt = lp.raw_ptr()
+  t.assert(lp_raw_opt != nil, "raw loop ptr non-nil")
+  if lp_raw_opt != nil
+    lp_raw: Ptr[HlevLoop] = lp_raw_opt
+    t.assert_eq_i64(core_backend_timeout(lp_raw).to_i64, 0, "pending close yields 0ms backend timeout")
+  end
+  t.assert_eq_i64(lp.run_default().to_i64, 0, "run_default drains pending close promptly")
+  t.assert_eq_i64(cs.fired.to_i64, 1, "pending close callback fired once")
+
+  # Timer closing itself inside its callback as the sole active handle also drains immediately.
+  raw_t2 = core_timer_new(lp.raw_ptr())
+  t.assert(raw_t2 != nil, "raw timer 2 allocated")
+  if raw_t2 != nil
+    cs2 = CloseState.new(0, 0)
+    t.assert_eq_i64(core_timer_start(raw_t2, &close_inside_timer_cb, (&cs2).as_ptr[Void](), 0, 0).to_i64, types.hlev_ok.to_i64, "start self-closing timer")
+    t.assert_eq_i64(lp.run_default().to_i64, 0, "self-closing 0ms timer drains cleanly")
+    t.assert_eq_i64(cs2.fired.to_i64, 1, "self-closing timer close callback fired")
+  end
+
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "pending close loop closed cleanly")
+end
+
+def test_failed_restart_preserves_gc_slot_root() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  u_opt = udp_bind("127.0.0.1", 0)
+  t.assert(u_opt != nil, "udp_bind succeeds")
+  if u_opt == nil
+    _ = lp.close()
+    return
+  end
+  u: UdpSocket = u_opt
+
+  p_opt = lp.poll(u.fd())
+  t.assert(p_opt != nil, "poll created")
+  if p_opt == nil
+    u.close()
+    _ = lp.close()
+    return
+  end
+  p: PollHandle = p_opt
+
+  good_hits = [0.to_i64]
+  bad_hits = [0.to_i64]
+
+  rc_ok = p.start(types.hlev_writable, fn(_st: I32, _ev: I32) -> Void do
+      good_hits[0] += 1
+      _ = p.stop()
+    end)
+  t.assert_eq_i64(rc_ok.to_i64, types.hlev_ok.to_i64, "initial poll start succeeded")
+
+  # Invalid events mask (0) fails core_poll_start; existing active callback root must stay tracked.
+  rc_bad = p.start(0, fn(_st: I32, _ev: I32) -> Void do
+      bad_hits[0] += 1
+      _ = p.stop()
+    end)
+  t.assert_eq_i64(rc_bad.to_i64, types.hlev_err_inval.to_i64, "poll start with events=0 fails with EINVAL")
+
+  # Churn heap allocations and force GC cycles to verify the original CbSlot stays rooted.
+  gi: I64 = 0
+  while gi < 200
+    _ = Array[I64].new()
+    gi += 1
+  end
+  test_hl_gc_collect()
+  test_hl_gc_collect()
+
+  t.assert_eq_i64(lp.run_default().to_i64, 0, "loop runs cleanly after failed restart")
+  t.assert_eq_i64(good_hits[0], 1, "original active poll callback remained rooted and fired")
+  t.assert_eq_i64(bad_hits[0], 0, "rejected replacement callback did not fire")
+
+  p.destroy()
+  u.close()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "failed restart loop closed cleanly")
+end
+
+def test_reentrant_loop_run_returns_busy() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  h_opt = lp.prepare()
+  t.assert(h_opt != nil, "prepare hook created")
+  if h_opt == nil
+    _ = lp.close()
+    return
+  end
+  h: HookHandle = h_opt
+
+  rcs = [0.to_i64, 0.to_i64]
+  _ = h.start(fn() -> Void do
+      rcs[0] = lp.run_nowait().to_i64
+      rcs[1] = lp.run_once().to_i64
+      _ = h.stop()
+      lp.stop()
+    end)
+
+  t.assert_eq_i64(lp.run_default().to_i64, 0, "outer loop run completed cleanly")
+  t.assert_eq_i64(rcs[0], types.hlev_err_busy.to_i64, "re-entrant run_nowait returned HLEV_ERR_BUSY")
+  t.assert_eq_i64(rcs[1], types.hlev_err_busy.to_i64, "re-entrant run_once returned HLEV_ERR_BUSY")
+
+  h.destroy()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "re-entrant loop closed cleanly")
+end
+
+def test_timer_again_zero_repeat_and_closed() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  raw_t = core_timer_new(lp.raw_ptr())
+  t.assert(raw_t != nil, "raw timer allocated")
+  if raw_t == nil
+    _ = lp.close()
+    return
+  end
+
+  cs = CloseState.new(0, 0)
+  t.assert_eq_i64(core_timer_start(raw_t, &close_state_cb, (&cs).as_ptr[Void](), 50, 0).to_i64, types.hlev_ok.to_i64, "start one-shot timer")
+  t.assert_eq_i64(core_timer_again(raw_t).to_i64, types.hlev_ok.to_i64, "timer_again on repeat=0 succeeds")
+  t.assert(!lp.is_alive(), "timer_again with repeat=0 stopped active one-shot timer")
+  t.assert_eq_i64(lp.run_default().to_i64, 0, "loop returns immediately after timer stopped")
+  t.assert_eq_i64(cs.fired.to_i64, 0, "stopped timer did not fire")
+
+  core_timer_close(raw_t, &close_state_cb)
+  t.assert_eq_i64(core_timer_again(raw_t).to_i64, types.hlev_err_closed.to_i64, "timer_again on closing timer returns HLEV_ERR_CLOSED")
+  t.assert_eq_i64(lp.run_default().to_i64, 0, "drain closing timer")
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "timer_again loop closed cleanly")
+end
+
+def test_udp_negative_fd_rejected() -> Void
+  buf: StaticArray[U8, 4] = [1, 2, 3, 4]
+  port_out: U16 = 0
+  t.assert_eq_i64(hlev_os_udp_send(-1, "127.0.0.1".cstr, 9999, &buf[0], 4), types.hlev_err_inval.to_i64, "udp_send rejects fd < 0")
+  t.assert_eq_i64(hlev_os_udp_recv(-1, &buf[0], 4, &port_out), types.hlev_err_inval.to_i64, "udp_recv rejects fd < 0")
 end

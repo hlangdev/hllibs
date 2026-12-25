@@ -602,6 +602,9 @@ def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, 
   has_year = false
   has_month = false
   has_day = false
+  has_hour = false
+  has_minute = false
+  has_second = false
   has_doy = false
   parsed_doy: I32 = 0
   has_wd = false
@@ -640,13 +643,17 @@ def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, 
       end
       ipos += 1
     elsif spec == 89
-      # %Y
+      # %Y (4 digits in compact patterns; up to 9 digits when followed by a non-digit delimiter or EOF)
       neg_yr = false
       if ipos < input.len and input[ipos] == 45
         neg_yr = true
         ipos += 1
       end
-      yr_opt = fmt_parse_digits(input, ipos, 4, 4)
+      max_yr_d: Usize = 4
+      if fpos + 2 >= fmt.len or (fmt[fpos + 2] != 37 and !fmt_is_digit(fmt[fpos + 2]))
+        max_yr_d = 9
+      end
+      yr_opt = fmt_parse_digits(input, ipos, 4, max_yr_d)
       if yr_opt == nil
         return Result[FmtDateTimeParts, String].err("pattern: invalid %Y year")
       end
@@ -715,6 +722,7 @@ def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, 
       end
       hour = h_opt.val
       ipos = h_opt.next_pos
+      has_hour = true
     elsif spec == 77
       # %M
       mi_opt = fmt_parse_digits(input, ipos, 1, 2)
@@ -723,6 +731,7 @@ def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, 
       end
       minute = mi_opt.val
       ipos = mi_opt.next_pos
+      has_minute = true
     elsif spec == 83
       # %S
       s_opt = fmt_parse_digits(input, ipos, 1, 2)
@@ -731,6 +740,7 @@ def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, 
       end
       second = s_opt.val
       ipos = s_opt.next_pos
+      has_second = true
     elsif spec == 102
       # %f (1..3 digits scaled to milliseconds)
       weights: StaticArray[I32, 3] = [100, 10, 1]
@@ -859,7 +869,22 @@ def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, 
     if unix_sec > max_unix_sec or unix_sec < -max_unix_sec or (unix_sec == max_unix_sec and ms > 807)
       return Result[FmtDateTimeParts, String].err("pattern: %s Unix timestamp out of representable range")
     end
+    if (has_year or has_month or has_day) and !fmt_is_valid_date(year, month, day)
+      return Result[FmtDateTimeParts, String].err("pattern: invalid calendar date alongside %s")
+    end
+    if (has_hour or has_minute or has_second) and !fmt_is_valid_time(hour, minute, second, ms)
+      return Result[FmtDateTimeParts, String].err("pattern: invalid time of day alongside %s")
+    end
     parts = fmt_parts_from_unix_sec(unix_sec, ms, offset_sec)
+    if (has_year and year != parts.year) or (has_month and month != parts.month) or (has_day and day != parts.day)
+      return Result[FmtDateTimeParts, String].err("pattern: calendar date does not match Unix timestamp")
+    end
+    if (has_hour and hour != parts.hour) or (has_minute and minute != parts.minute) or (has_second and second != parts.second)
+      return Result[FmtDateTimeParts, String].err("pattern: time of day does not match Unix timestamp")
+    end
+    if has_doy and fmt_day_of_year(parts.year, parts.month, parts.day) != parsed_doy
+      return Result[FmtDateTimeParts, String].err("pattern: day of year does not match Unix timestamp")
+    end
     if has_wd and fmt_weekday(parts.year, parts.month, parts.day) != parsed_wd
       return Result[FmtDateTimeParts, String].err("pattern: weekday does not match Unix timestamp")
     end

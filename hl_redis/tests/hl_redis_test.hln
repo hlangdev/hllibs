@@ -4333,3 +4333,215 @@ def test_url_ipv6_brackets_doubles_setopts_nx_get_pipeline_del_pubsub_and_pool_p
     _ = srv_th.join()
   end
 end
+
+def test_pool_ownership_pubsub_multi_ack_read_cap_and_resp3_attrs() -> Void
+  # 1. RESP3 Attribute frames (|) and rejection of leading '+' on bulk/collection lengths
+  attr_wire = redis.string_to_bytes("|1\r\n+key-popularity\r\n:42\r\n+OK\r\n")
+  v_attr = expect_decode_complete(attr_wire, "RESP3 attribute + simple_str")
+  t.assert_eq_str(redis.as_string(v_attr) ?? "", "OK", "RESP3 attribute decodes following value")
+
+  # Partial attribute frame returns incomplete until trailing value arrives
+  partial_attr = redis.string_to_bytes("|1\r\n+k\r\n:1\r\n")
+  match redis.decode_value(partial_attr.as_slice, 0)
+  when .ok(dr)
+    match dr
+    when .incomplete
+      t.assert(true, "incomplete after RESP3 attribute map")
+    when .complete(_, _)
+      t.fail("expected incomplete when attributed value missing")
+    end
+  when .err(e)
+    t.fail("partial RESP3 attribute err: #{e}")
+  end
+
+  expect_decode_err("|-1\r\n+OK\r\n", "negative attribute length")
+  expect_decode_err("|+1\r\n+k\r\n:1\r\n+OK\r\n", "leading plus in attribute length")
+  expect_decode_err("$+5\r\nhello\r\n", "leading plus in bulk length")
+  expect_decode_err("!+3\r\nERR\r\n", "leading plus in blob error length")
+  expect_decode_err("=+5\r\ntxt:a\r\n", "leading plus in verbatim length")
+  expect_decode_err("*+1\r\n+OK\r\n", "leading plus in array length")
+  expect_decode_err("~+1\r\n+OK\r\n", "leading plus in set length")
+  expect_decode_err(">+1\r\n+OK\r\n", "leading plus in push length")
+  expect_decode_err("%+1\r\n+a\r\n:1\r\n", "leading plus in map length")
+
+  # 2. Cross-pool release/discard isolation and standalone connection preservation
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      match ln.accept()
+      when .ok(s1)
+        defer s1.close()
+        match ln.accept()
+        when .ok(s2)
+          defer s2.close()
+          _ = s2.write_str("+ONE\r\n+TWO\r\n")
+          _ = s2.read_str(64)
+        when .err(_)
+        end
+        _ = s1.read_str(64)
+      when .err(_)
+      end
+    end)
+
+    cfg_a = redis.pool_config_default("127.0.0.1", port)
+    cfg_a.max_open = 1
+    cfg_a.max_idle = 1
+    cfg_a.health_check_ping = false
+    pool_a = redis.RedisPool.new(cfg_a)
+
+    cfg_b = redis.pool_config_default("127.0.0.1", port)
+    cfg_b.max_open = 2
+    cfg_b.max_idle = 2
+    cfg_b.health_check_ping = false
+    pool_b = redis.RedisPool.new(cfg_b)
+
+    match pool_a.acquire()
+    when .ok(ca)
+      pool_b.release(ca)
+      pool_b.discard(ca)
+      t.assert(ca.is_open(), "foreign pool release/discard leaves connection open")
+      t.assert_eq(pool_a.open_count().to_i64, 1, "pool_a open_count unchanged after foreign release/discard")
+      t.assert_eq(pool_b.idle_count().to_i64, 0, "pool_b idle_count remains 0")
+      t.assert_eq(pool_b.open_count().to_i64, 0, "pool_b open_count remains 0")
+      pool_a.release(ca)
+      t.assert_eq(pool_a.idle_count().to_i64, 1, "pool_a accepts its own connection back")
+    when .err(e)
+      t.fail("pool_a acquire err: #{e}")
+    end
+
+    match redis.connect_timeout("127.0.0.1", port, 2000)
+    when .ok(standalone)
+      defer standalone.close()
+      _ = standalone.read_value()
+      t.assert(standalone.has_buffered_unread(), "standalone has buffered unread reply")
+      pool_b.release(standalone)
+      pool_b.discard(standalone)
+      t.assert(standalone.is_open(), "pool release/discard does not close unrelated standalone connection")
+      match standalone.read_value()
+      when .ok(v2)
+        t.assert_eq_str(redis.as_string(v2) ?? "", "TWO", "standalone buffered reply intact")
+      when .err(e)
+        t.fail("standalone read 2 err: #{e}")
+      end
+      standalone.close()
+    when .err(e)
+      t.fail("standalone connect err: #{e}")
+    end
+
+    pool_a.close_all()
+    pool_b.close_all()
+    _ = srv.join()
+  when .err(e)
+    t.fail("tcp_listen pool ownership err: #{e}")
+  end
+
+  # 3. Multi-pattern psubscribe/punsubscribe/unsubscribe drain all N ack frames
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln2)
+    defer ln2.close()
+    port2 = ln2.local_port()
+    srv2 = thread.spawn(fn() -> Void do
+      match ln2.accept()
+      when .ok(s)
+        sc = redis.from_tcp(s)
+        _ = sc.read_value() # PSUBSCRIBE a* b*
+        _ = s.write_str("*3\r\n$10\r\npsubscribe\r\n$2\r\na*\r\n:1\r\n")
+        _ = s.write_str("*3\r\n$10\r\npsubscribe\r\n$2\r\nb*\r\n:2\r\n")
+        _ = s.write_str("*4\r\n$8\r\npmessage\r\n$2\r\na*\r\n$4\r\na.ok\r\n$2\r\nhi\r\n")
+        _ = sc.read_value() # PUNSUBSCRIBE a* b*
+        _ = s.write_str("*3\r\n$12\r\npunsubscribe\r\n$2\r\na*\r\n:1\r\n")
+        _ = s.write_str("*3\r\n$12\r\npunsubscribe\r\n$2\r\nb*\r\n:0\r\n")
+        _ = sc.read_value() # UNSUBSCRIBE c1 c2
+        _ = s.write_str("*3\r\n$11\r\nunsubscribe\r\n$2\r\nc1\r\n:1\r\n")
+        _ = s.write_str("*3\r\n$11\r\nunsubscribe\r\n$2\r\nc2\r\n:0\r\n")
+        _ = sc.read_value() # PING
+        _ = s.write_str("+PONG\r\n")
+        sc.close()
+      when .err(_)
+      end
+    end)
+
+    match redis.connect_timeout("127.0.0.1", port2, 2000)
+    when .ok(cli)
+      defer cli.close()
+      match cli.psubscribe(["a*", "b*"])
+      when .ok(ack_v)
+        match redis.parse_pubsub_event(ack_v)
+        when .ok(ev)
+          t.assert_eq_str(ev.pattern, "b*", "psubscribe returns final pattern ack")
+          t.assert_eq(ev.count, 2, "psubscribe count == 2")
+        when .err(e)
+          t.fail("psubscribe parse err: #{e}")
+        end
+      when .err(e)
+        t.fail("psubscribe multi err: #{e}")
+      end
+
+      match cli.read_pubsub_event()
+      when .ok(ev)
+        t.assert_eq_str(ev.channel, "a.ok", "next event is pmessage without leftover ack desync")
+        t.assert_eq_str(ev.payload, "hi", "pmessage payload intact")
+      when .err(e)
+        t.fail("read_pubsub_event err: #{e}")
+      end
+
+      t.assert(result.is_ok(cli.punsubscribe(["a*", "b*"])), "punsubscribe multi ok")
+      t.assert(result.is_ok(cli.unsubscribe(["c1", "c2"])), "unsubscribe multi ok")
+      match cli.ping()
+      when .ok(pong)
+        t.assert_eq_str(pong, "PONG", "ping succeeds cleanly after multi-channel unsubscribe")
+      when .err(e)
+        t.fail("ping after multi unsubscribe err: #{e}")
+      end
+    when .err(e)
+      t.fail("connect pubsub multi err: #{e}")
+    end
+    _ = srv2.join()
+  when .err(e)
+    t.fail("tcp_listen pubsub multi err: #{e}")
+  end
+
+  # 4. Pipelined small replies fit within max_read_buf_len without false limit errors
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln3)
+    defer ln3.close()
+    port3 = ln3.local_port()
+    srv3 = thread.spawn(fn() -> Void do
+      match ln3.accept()
+      when .ok(s)
+        rep1 = "$32\r\n01234567890123456789012345678901\r\n"
+        rep2 = "$32\r\nabcdefghijklmnopqrstuvwxyzABCDEF\r\n"
+        _ = s.write_str(rep1 + rep2)
+        _ = s.read_str(64)
+        s.close()
+      when .err(_)
+      end
+    end)
+
+    match redis.connect_timeout("127.0.0.1", port3, 2000)
+    when .ok(cli)
+      defer cli.close()
+      cli.set_max_read_buf(64)
+      match cli.read_value()
+      when .ok(v1)
+        t.assert_eq_str(redis.as_string(v1) ?? "", "01234567890123456789012345678901", "pipelined reply 1 decoded within 64-byte read buf")
+      when .err(e)
+        t.fail("pipelined reply 1 err: #{e}")
+      end
+      match cli.read_value()
+      when .ok(v2)
+        t.assert_eq_str(redis.as_string(v2) ?? "", "abcdefghijklmnopqrstuvwxyzABCDEF", "pipelined reply 2 decoded within 64-byte read buf")
+      when .err(e)
+        t.fail("pipelined reply 2 err: #{e}")
+      end
+      cli.close()
+    when .err(e)
+      t.fail("connect pipe cap err: #{e}")
+    end
+    _ = srv3.join()
+  when .err(e)
+    t.fail("tcp_listen pipe cap err: #{e}")
+  end
+end

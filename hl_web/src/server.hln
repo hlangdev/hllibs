@@ -111,10 +111,11 @@ class ServerHandle
     wh = @wake_host
     wp = @wake_port
     hook = @wake_close_fn
-    @wake_mtx.unlock()
+    @wake_close_fn = nil
     if hook != nil
       hook()
     end
+    @wake_mtx.unlock()
     if wp > 0 and wh.len > 0
       wc = net.tcp_connect_timeout(wh, wp, 100)
       match wc
@@ -335,9 +336,20 @@ class BufferedConnReader
       if te_raw != "chunked"
         return WireReadResult.http_err(400, "unsupported Transfer-Encoding coding")
       end
+      @pos = body_start
+      self.compact(true)
       decoded = Array[U8].new()
-      cur = body_start
+      wire_overhead: Usize = 0
+      z_u: Usize = 0
+      max_u = ~z_u
+      max_wire_overhead = cfg.max_header_bytes
+      if cfg.max_body_bytes <= max_u - max_wire_overhead
+        max_wire_overhead = max_wire_overhead + cfg.max_body_bytes
+      else
+        max_wire_overhead = max_u
+      end
       while true
+        cur = @pos
         le: I64 = -1
         while true
           le = http.find_crlf_at(@buf.as_slice, cur)
@@ -360,6 +372,12 @@ class BufferedConnReader
             end
           end
         end
+
+        hdr_line_bytes = (le.to_usize - cur) + 2
+        if hdr_line_bytes > max_wire_overhead or wire_overhead > max_wire_overhead - hdr_line_bytes
+          return WireReadResult.http_err(413, "HTTP chunked framing exceeds maximum size")
+        end
+        wire_overhead += hdr_line_bytes
 
         hdr_scan = cur
         while hdr_scan < le.to_usize
@@ -465,12 +483,17 @@ class BufferedConnReader
           return WireReadResult.http_err(400, "missing CRLF after HTTP chunk")
         end
 
+        if 2 > max_wire_overhead or wire_overhead > max_wire_overhead - 2
+          return WireReadResult.http_err(413, "HTTP chunked framing exceeds maximum size")
+        end
+        wire_overhead += 2
         ci: Usize = 0
         while ci < csz
           decoded.push(@buf[after_hdr + ci])
           ci += 1
         end
-        cur = after_hdr + csz + 2
+        @pos = after_hdr + csz + 2
+        self.compact()
       end
     elsif info.has_clen
       need = info.clen

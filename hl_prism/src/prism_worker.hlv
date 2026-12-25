@@ -237,10 +237,12 @@ def w_extract_edges(t: String, lang_id: I32, edges: Array[String]) -> Void
   end
   if lang_id == 9
     if str.starts_with(t, "import \"")
-      w_push_edge(edges, "import", w_first_quoted(t))
-    end
-    if str.contains(t, "import \"C\"")
-      w_push_edge(edges, "ffi", "cgo (C ABI)")
+      q = w_first_quoted(t)
+      if q == "C"
+        w_push_edge(edges, "ffi", "cgo (C ABI)")
+      elsif q != ""
+        w_push_edge(edges, "import", q)
+      end
     end
     return
   end
@@ -340,10 +342,10 @@ def w_extract_edges(t: String, lang_id: I32, edges: Array[String]) -> Void
 end
 
 def w_analyze_payload(payload: String) -> String
-  # Format: "<lang_id>|<comment_kind>\n<source>"
+  # Format: "<lang_id>|<comment_kind>[|<in_block>]\n<source>"
   nl = str.index_of(payload, "\n")
   if nl == nil
-    return "0|0|0|0\n"
+    return "0|0|0|0|0\n"
   end
   hdr = payload.slice(0, nl).to_string
   body = ""
@@ -354,6 +356,7 @@ def w_analyze_payload(payload: String) -> String
   parts = str.split(hdr, 124)
   lang_id: I32 = 0
   ck: I32 = 0
+  in_block = false
   if parts.len >= 2
     v0 = str.parse_i64(parts[0])
     if v0 != nil
@@ -363,6 +366,12 @@ def w_analyze_payload(payload: String) -> String
     if v1 != nil
       ck = v1.to_i32
     end
+    if parts.len >= 3
+      v2 = str.parse_i64(parts[2])
+      if v2 != nil and v2 != 0
+        in_block = true
+      end
+    end
   end
 
   edges = Array[String].new()
@@ -370,7 +379,6 @@ def w_analyze_payload(payload: String) -> String
   code: I64 = 0
   comment: I64 = 0
   blank: I64 = 0
-  in_block = false
 
   lines = str.split(body, 10)
   i: Usize = 0
@@ -381,7 +389,7 @@ def w_analyze_payload(payload: String) -> String
       blank += 1
     elsif in_block
       comment += 1
-      if ck == 1 and str.contains(t, "*/")
+      if (ck == 1 or ck == 63) and str.contains(t, "*/")
         in_block = false
       elsif ck == 5 and str.contains(t, "-->")
         in_block = false
@@ -410,8 +418,12 @@ def w_analyze_payload(payload: String) -> String
     i += 1
   end
 
+  out_block: I32 = 0
+  if in_block
+    out_block = 1
+  end
   out_parts = Array[String].new()
-  out_parts.push("#{total}|#{code}|#{comment}|#{blank}")
+  out_parts.push("#{total}|#{code}|#{comment}|#{blank}|#{out_block}")
   j: Usize = 0
   while j < edges.len
     out_parts.push(edges[j])

@@ -571,12 +571,21 @@ def match_autolink_or_html(s: String, lt_pos: Usize) -> AutolinkHtmlMatch
     return AutolinkHtmlMatch.new(false, false, "", "", lt_pos + 1)
   end
 
-  # Find closing '>' without newline/lt for autolink check
+  # Find closing '>', ignoring '>' inside quoted HTML attribute values
   gt: Usize = 0
   found_gt = false
+  saw_ws = false
+  quote: U8 = 0
   q = p
   while q < s.len
     c = s[q]
+    if quote != 0
+      if c == quote
+        quote = 0
+      end
+      q += 1
+      next
+    end
     if c == '>'
       gt = q
       found_gt = true
@@ -584,6 +593,11 @@ def match_autolink_or_html(s: String, lt_pos: Usize) -> AutolinkHtmlMatch
     end
     if c == '<'
       break
+    end
+    if is_ascii_ws(c)
+      saw_ws = true
+    elsif saw_ws and (c == '"' or c == '\'')
+      quote = c
     end
     q += 1
   end
@@ -621,7 +635,7 @@ def match_autolink_or_html(s: String, lt_pos: Usize) -> AutolinkHtmlMatch
     end
   end
 
-  # Check email autolink: local@domain.tld
+  # Check email autolink: local@example.com
   at_idx: Usize = 0
   at_count: I32 = 0
   valid_email = true
@@ -732,7 +746,7 @@ def parse_link_dest_and_title(s: String, paren_pos: Usize) -> LinkDestParse
     closed = false
     while i < s.len
       c = s[i]
-      if c == '\\' and i + 1 < s.len
+      if c == '\\' and i + 1 < s.len and is_ascii_punct(s[i + 1])
         i += 2
         next
       end
@@ -755,7 +769,7 @@ def parse_link_dest_and_title(s: String, paren_pos: Usize) -> LinkDestParse
     p_depth: I32 = 0
     while i < s.len
       c = s[i]
-      if c == '\\' and i + 1 < s.len
+      if c == '\\' and i + 1 < s.len and is_ascii_punct(s[i + 1])
         i += 2
         next
       end
@@ -1010,7 +1024,7 @@ def tokenize_inlines(
     # Autolink or inline raw HTML
     if c == '<'
       am = match_autolink_or_html(s, i)
-      if am.matched
+      if am.matched and (!am.is_autolink or allow_links)
         if lit_buf.len > 0
           toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
           lit_buf = Array[U8].new()
@@ -2146,8 +2160,12 @@ def try_parse_ref_def(lines: Array[String], start_idx: Usize) -> RefDefParse
   if url.len == 0
     return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
   end
+  had_ws_before_title = p < rest.len and is_horiz_ws(rest[p])
   tail = trim_horiz(rest.slice(p, rest.len).to_string)
   if tail.len > 0
+    if !had_ws_before_title
+      return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+    end
     q = tail[0]
     end_q = q
     if q == '"' or q == '\''
@@ -2157,10 +2175,30 @@ def try_parse_ref_def(lines: Array[String], start_idx: Usize) -> RefDefParse
     else
       return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
     end
-    if tail.len < 2 or tail[tail.len - 1] != end_q
+    ti: Usize = 1
+    closed_t = false
+    while ti < tail.len
+      tc = tail[ti]
+      if tc == '\\' and ti + 1 < tail.len and is_ascii_punct(tail[ti + 1])
+        ti += 2
+        next
+      end
+      if q == '(' and tc == '('
+        return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+      end
+      if tc == end_q
+        if ti + 1 != tail.len
+          return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+        end
+        title = unescape_md_string(tail.slice(1, ti).to_string)
+        closed_t = true
+        break
+      end
+      ti += 1
+    end
+    if !closed_t
       return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
     end
-    title = unescape_md_string(tail.slice(1, tail.len - 1).to_string)
   end
   RefDefParse.new(true, MdRefDef.new(label, url, title), 1)
 end
@@ -2199,6 +2237,7 @@ def collect_ref_defs_pass(
   in_fence = false
   fence_ch: U8 = 0
   fence_len: Usize = 0
+  in_para = false
 
   while i < lines.len
     line = lines[i]
@@ -2209,6 +2248,24 @@ def collect_ref_defs_pass(
       i += 1
       next
     end
+    if is_blank_line(line)
+      in_para = false
+      i += 1
+      next
+    end
+    if in_para
+      if parse_setext_underline(line) > 0
+        in_para = false
+        i += 1
+        next
+      end
+      if !is_block_interrupt(line, true)
+        i += 1
+        next
+      end
+      in_para = false
+    end
+
     fo = parse_fence_open(line)
     if fo.ok
       in_fence = true
@@ -2217,24 +2274,177 @@ def collect_ref_defs_pass(
       i += 1
       next
     end
-    if line_indent_cols(line) < 4
-      if fn_reg != nil
-        fnd = try_parse_footnote_def(lines, i)
-        if fnd.ok
-          fn_reg.register_def(fnd.label, fnd.body_lines)
-          i += fnd.lines_used
+    if parse_atx_heading(line).ok or parse_thematic_break(line)
+      i += 1
+      next
+    end
+    if is_blockquote_line(line)
+      bq_lines = Array[String].new()
+      bq_in_fence = false
+      bq_fence_ch: U8 = 0
+      bq_fence_len: Usize = 0
+      while i < lines.len
+        cur_line = lines[i]
+        if is_blockquote_line(cur_line)
+          stripped = strip_blockquote_prefix(cur_line)
+          if bq_in_fence
+            if is_fence_close(stripped, bq_fence_ch, bq_fence_len)
+              bq_in_fence = false
+            end
+          else
+            bfo = parse_fence_open(stripped)
+            if bfo.ok
+              bq_in_fence = true
+              bq_fence_ch = bfo.ch
+              bq_fence_len = bfo.len
+            end
+          end
+          bq_lines.push(stripped)
+          i += 1
           next
         end
-      end
-      rd = try_parse_ref_def(lines, i)
-      if rd.ok
-        if lookup_ref_def(refs, rd.def_val.label) == nil
-          refs.push(rd.def_val)
+        if is_blank_line(cur_line) or bq_in_fence
+          break
         end
-        i += rd.lines_used
+        if is_block_interrupt(cur_line, true) or parse_setext_underline(cur_line) > 0
+          break
+        end
+        if bq_lines.len == 0 or is_blank_line(bq_lines[bq_lines.len - 1])
+          break
+        end
+        last_bq = bq_lines[bq_lines.len - 1]
+        if parse_thematic_break(last_bq) or parse_atx_heading(last_bq).ok or line_indent_cols(last_bq) >= 4
+          break
+        end
+        bq_lines.push(cur_line)
+        i += 1
+      end
+      collect_ref_defs_pass(bq_lines, refs, depth + 1, fn_reg)
+      next
+    end
+    mk = parse_list_marker(line)
+    if mk.ok
+      item_lines = Array[String].new()
+      item_lines.push(mk.first_rest)
+      content_col = mk.content_col
+      i += 1
+      item_in_fence = false
+      item_fence_ch: U8 = 0
+      item_fence_len: Usize = 0
+      fo0 = parse_fence_open(mk.first_rest)
+      if fo0.ok
+        item_in_fence = true
+        item_fence_ch = fo0.ch
+        item_fence_len = fo0.len
+      end
+      while i < lines.len
+        nl = lines[i]
+        if is_blank_line(nl)
+          look = i + 1
+          while look < lines.len and is_blank_line(lines[look])
+            look += 1
+          end
+          if look >= lines.len
+            break
+          end
+          if line_indent_cols(lines[look]) >= content_col
+            while i < look
+              item_lines.push("")
+              i += 1
+            end
+            next
+          end
+          i = look
+          break
+        end
+        if line_indent_cols(nl) >= content_col
+          stripped_item = strip_indent_cols(nl, content_col)
+          if item_in_fence
+            if is_fence_close(stripped_item, item_fence_ch, item_fence_len)
+              item_in_fence = false
+            end
+          else
+            ifo = parse_fence_open(stripped_item)
+            if ifo.ok
+              item_in_fence = true
+              item_fence_ch = ifo.ch
+              item_fence_len = ifo.len
+            end
+          end
+          item_lines.push(stripped_item)
+          i += 1
+          next
+        end
+        if item_in_fence or item_lines.len == 0 or is_blank_line(item_lines[item_lines.len - 1])
+          break
+        end
+        if is_block_interrupt(nl, true) or parse_list_marker(nl).ok or parse_setext_underline(nl) > 0
+          break
+        end
+        last_il = item_lines[item_lines.len - 1]
+        if parse_thematic_break(last_il) or parse_atx_heading(last_il).ok or line_indent_cols(last_il) >= 4
+          break
+        end
+        item_lines.push(nl)
+        i += 1
+      end
+      collect_ref_defs_pass(item_lines, refs, depth + 1, fn_reg)
+      next
+    end
+    if line_indent_cols(line) >= 4
+      while i < lines.len and (is_blank_line(lines[i]) or line_indent_cols(lines[i]) >= 4)
+        i += 1
+      end
+      next
+    end
+    if is_html_block_start(line)
+      h_idx = first_non_horiz_idx(line)
+      is_comment_block = h_idx + 3 < line.len and line[h_idx] == '<' and line[h_idx + 1] == '!' and line[h_idx + 2] == '-' and line[h_idx + 3] == '-'
+      raw_close_tag = ""
+      if !is_comment_block and h_idx + 1 < line.len and line[h_idx] == '<' and line[h_idx + 1] != '/'
+        tp = h_idx + 1
+        while tp < line.len and (is_ascii_alnum(line[tp]) or line[tp] == '-')
+          tp += 1
+        end
+        htag = str.to_lower(line.slice(h_idx + 1, tp).to_string)
+        if htag == "script" or htag == "style" or htag == "pre" or htag == "textarea"
+          raw_close_tag = "</" + htag + ">"
+        end
+      end
+      while i < lines.len
+        if is_blank_line(lines[i]) and !is_comment_block and raw_close_tag.len == 0
+          break
+        end
+        if is_comment_block and str.contains(lines[i], "-->")
+          i += 1
+          break
+        end
+        if raw_close_tag.len > 0 and str.contains(str.to_lower(lines[i]), raw_close_tag)
+          i += 1
+          break
+        end
+        i += 1
+      end
+      next
+    end
+    if fn_reg != nil
+      fnd = try_parse_footnote_def(lines, i)
+      if fnd.ok
+        fn_reg.register_def(fnd.label, fnd.body_lines)
+        collect_ref_defs_pass(fnd.body_lines, refs, depth + 1, fn_reg)
+        i += fnd.lines_used
         next
       end
     end
+    rd = try_parse_ref_def(lines, i)
+    if rd.ok
+      if lookup_ref_def(refs, rd.def_val.label) == nil
+        refs.push(rd.def_val)
+      end
+      i += rd.lines_used
+      next
+    end
+    in_para = true
     i += 1
   end
 end
@@ -2356,14 +2566,14 @@ def parse_blocks_with_raw_first(
         if is_blank_line(cur_line) or bq_in_fence
           break
         end
-        if is_block_interrupt(cur_line, true)
+        if is_block_interrupt(cur_line, true) or parse_setext_underline(cur_line) > 0
           break
         end
         if bq_lines.len == 0 or is_blank_line(bq_lines[bq_lines.len - 1])
           break
         end
         last_bq = bq_lines[bq_lines.len - 1]
-        if parse_thematic_break(last_bq) or parse_atx_heading(last_bq).ok
+        if parse_thematic_break(last_bq) or parse_atx_heading(last_bq).ok or line_indent_cols(last_bq) >= 4
           break
         end
         bq_lines.push(cur_line)
@@ -2463,11 +2673,11 @@ def parse_blocks_with_raw_first(
           if item_in_fence or item_lines.len == 0 or is_blank_line(item_lines[item_lines.len - 1])
             break
           end
-          if is_block_interrupt(nl, true) or parse_list_marker(nl).ok
+          if is_block_interrupt(nl, true) or parse_list_marker(nl).ok or parse_setext_underline(nl) > 0
             break
           end
           last_il = item_lines[item_lines.len - 1]
-          if parse_thematic_break(last_il) or parse_atx_heading(last_il).ok
+          if parse_thematic_break(last_il) or parse_atx_heading(last_il).ok or line_indent_cols(last_il) >= 4
             break
           end
           item_lines.push(nl)
@@ -2615,7 +2825,7 @@ def parse_blocks_with_raw_first(
         break
       end
       # Stop if next pair of lines starts a GFM table
-      if i + 1 < lines.len and (line_has_unescaped_pipe(nl) or line_has_unescaped_pipe(lines[i + 1]))
+      if i + 1 < lines.len and line_indent_cols(nl) <= 3 and (line_has_unescaped_pipe(nl) or line_has_unescaped_pipe(lines[i + 1]))
         maybe_aligns = parse_table_delimiter_row(lines[i + 1])
         if maybe_aligns != nil and split_table_row(nl).len == maybe_aligns.len
           break
@@ -2962,14 +3172,32 @@ class SlugTracker
     @counts = Array[I64].new()
   end
 
+  def has_name(name: String) -> Bool
+    i: Usize = 0
+    while i < @names.len
+      if @names[i] == name
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
   def next_slug(raw_text: String) -> String
     base = slugify(raw_text)
     i: Usize = 0
     while i < @names.len
       if @names[i] == base
         n = @counts[i]
+        cand = "#{base}-#{n}"
+        while self.has_name(cand)
+          n += 1
+          cand = "#{base}-#{n}"
+        end
         @counts[i] = n + 1
-        return "#{base}-#{n}"
+        @names.push(cand)
+        @counts.push(1)
+        return cand
       end
       i += 1
     end
@@ -3347,7 +3575,7 @@ def render_text_with_autolinks(
         end
       end
 
-      # 3. Email autolink literal user@domain.tld
+      # 3. Email autolink literal user@example.com
       if is_ascii_alnum(s[i])
         em_end = match_email_autolink_end(s, i)
         if em_end != nil
@@ -4119,7 +4347,17 @@ def render_code_span_md(code: String, out: Array[U8], in_table_cell: Bool) -> Vo
     k: Usize = 0
     while k < code.len
       if code[k] == '|'
-        buf.push('\\')
+        # Ensure an odd number of backslashes precedes '|' so split_table_row keeps the cell intact
+        bs: Usize = 0
+        while bs < buf.len and buf[buf.len - 1 - bs] == '\\'
+          bs += 1
+        end
+        if (bs % 2) == 1
+          buf.push('\\')
+          buf.push('\\')
+        else
+          buf.push('\\')
+        end
       end
       buf.push(code[k])
       k += 1

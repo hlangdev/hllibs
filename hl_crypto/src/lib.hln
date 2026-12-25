@@ -55,6 +55,11 @@ def constant_time_eq(a: Slice[U8], b: Slice[U8]) -> Bool
 end
 
 @[nogc]
+def secure_zero(buf: Slice[U8]) -> Void
+  hmac.secure_zero(buf)
+end
+
+@[nogc]
 def hmac_sha256(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 32]
   hmac.hmac_sha256(key, data)
 end
@@ -294,6 +299,7 @@ def argon2id_verify(
   parallelism: U32
 ) -> Result[Bool, String]
   derived = argon2.argon2id_hash(password, salt, time_cost, mem_kib, parallelism, expected_hash.len)?
+  defer hmac.secure_zero(derived.as_slice)
   Result[Bool, String].ok(hmac.constant_time_eq(derived.as_slice, expected_hash))
 end
 
@@ -308,6 +314,7 @@ def argon2id_verify_with_ad(
   parallelism: U32
 ) -> Result[Bool, String]
   derived = argon2.argon2id_hash_with_ad(password, salt, secret, ad, time_cost, mem_kib, parallelism, expected_hash.len)?
+  defer hmac.secure_zero(derived.as_slice)
   Result[Bool, String].ok(hmac.constant_time_eq(derived.as_slice, expected_hash))
 end
 

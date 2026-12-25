@@ -1,0 +1,982 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/math" as math
+import "std/path" as path
+import "std/test" as test
+import "hlgpu/vk_compute"
+import "../src/gpu" as gpu_mod
+import "../src/gpu_graph" as gg
+import "../src/model" as model
+import "../src/nemotron" as nh
+import "../src/plane" as plane
+import "../src/quant" as quant
+import "../src/qwen3_moe" as qm
+import "../src/safetensors" as st
+import "../src/sample" as sample
+import "../src/vram_planner" as vp
+import "../src/weights" as weights
+
+def approx(a: F64, b: F64, tol: F64) -> Bool
+  (a - b).abs() <= tol
+end
+
+def mk_f32_slice(n: Usize, val: F32) -> Slice[F32]
+  sl = Heap.alloc_slice[F32](n)
+  i: Usize = 0
+  while i < n
+    sl[i] = val
+    i += 1
+  end
+  sl
+end
+
+def mk_const_linear(rows: Usize, cols: Usize, val: F32) -> model.LinearStorage
+  model.LinearStorage.new(mk_f32_slice(rows * cols, val), Heap.alloc_slice[U8](0), rows, cols, quant.gemv_mode_f32)
+end
+
+def test_gpu_state_teardown_and_cross_device_isolation() -> Void
+  # 1. NemotronState teardown followed by heap reuse before NemotronWeights.free_mem()
+  nh_cfg = nh.NemotronConfig.new(
+    4, 1, 8, 16, 0.00001, "*",
+    2, 1, 2,
+    2, 2, 2, 1, 2,
+    0, 0, 0, 0, 1.0, true,
+    false, -1, Array[Usize].new()
+  )
+  nh_layers = Array[nh.NemotronLayerWeights].new()
+  la = nh.NemotronLayerWeights.new(nh.nh_layer_attn)
+  la.norm = mk_f32_slice(4, 1.0.to_f32)
+  la.wq = mk_const_linear(4, 4, 0.1.to_f32)
+  la.wk = mk_const_linear(2, 4, 0.1.to_f32)
+  la.wv = mk_const_linear(2, 4, 0.1.to_f32)
+  la.wo = mk_const_linear(4, 4, 0.1.to_f32)
+  nh_layers.push(la)
+  nw = nh.NemotronWeights.new(
+    nh_cfg,
+    mk_f32_slice(32, 0.25.to_f32),
+    nh_layers,
+    mk_f32_slice(4, 1.0.to_f32),
+    mk_const_linear(8, 4, 0.1.to_f32),
+    quant.gemv_mode_f32,
+    0
+  )
+
+  st_nh1 = nh.NemotronState.new(nh_cfg, 1)
+  match nh.nemotron_forward_token(nw, st_nh1, 1)
+  when .err(e)
+    test.fail("nemotron_forward_token st1 failed: #{e}")
+  when .ok(_)
+  end
+  had_gpu = st_nh1.using_gpu()
+  st_nh1.free_mem()
+
+  # Reclaim freed VkComputeCtx heap slots before touching weights again
+  ctx_sz = sizeof[VkComputeCtx]()
+  poisons = Array[Slice[U8]].new()
+  pi: Usize = 0
+  while pi < 6
+    p = Heap.alloc_slice[U8](ctx_sz)
+    _ = plane.hlt_memset(p.ptr, 0x41, ctx_sz)
+    poisons.push(p)
+    pi += 1
+  end
+
+  # Second state created after first state's GPU destruction must re-attach cleanly
+  st_nh2 = nh.NemotronState.new(nh_cfg, 1)
+  match nh.nemotron_forward_token(nw, st_nh2, 1)
+  when .err(e)
+    test.fail("nemotron_forward_token st2 failed: #{e}")
+  when .ok(_)
+  end
+  if had_gpu
+    gb2 = nw.layers[0].wq.gpu_buf
+    g2 = st_nh2.tgpu
+    test.assert(gb2 != nil and g2 != nil and g2.owns_weight_buffer(gb2), "nemotron second state cleanly re-attaches after first teardown")
+  end
+  st_nh2.free_mem()
+  nw.free_mem()
+  for p in poisons
+    Heap.free_slice(p)
+  end
+
+  # 2. Qwen3MoeState teardown followed by heap reuse before Qwen3MoeWeights.free_mem()
+  q_cfg = qm.Qwen3MoeConfig.new(
+    4, 1, 2, 1, 2, 8, 16, 0.00001, 10000.0,
+    4, 0, 0, 0, true, 1, Array[Usize].new(), false, -1, Array[Usize].new()
+  )
+  q_layers = Array[qm.Qwen3MoeLayerWeights].new()
+  qlw = qm.Qwen3MoeLayerWeights.new(false)
+  qlw.attn_norm = mk_f32_slice(4, 1.0.to_f32)
+  qlw.ffn_norm = mk_f32_slice(4, 1.0.to_f32)
+  qlw.wq = mk_const_linear(4, 4, 0.1.to_f32)
+  qlw.wk = mk_const_linear(2, 4, 0.1.to_f32)
+  qlw.wv = mk_const_linear(2, 4, 0.1.to_f32)
+  qlw.wo = mk_const_linear(4, 4, 0.1.to_f32)
+  qlw.dense_gate = mk_const_linear(4, 4, 0.1.to_f32)
+  qlw.dense_up = mk_const_linear(4, 4, 0.1.to_f32)
+  qlw.dense_down = mk_const_linear(4, 4, 0.1.to_f32)
+  q_layers.push(qlw)
+  qw = qm.Qwen3MoeWeights.new(
+    q_cfg,
+    mk_f32_slice(32, 0.25.to_f32),
+    q_layers,
+    mk_f32_slice(4, 1.0.to_f32),
+    mk_const_linear(8, 4, 0.1.to_f32),
+    quant.gemv_mode_f32,
+    0
+  )
+  st_q = qm.Qwen3MoeState.new(q_cfg, 1, -1, false, 0)
+  match qm.qwen3_moe_forward_token(qw, st_q, 1)
+  when .err(e)
+    test.fail("qwen3_moe_forward_token failed: #{e}")
+  when .ok(_)
+  end
+  st_q.free_mem()
+  q_poisons = Array[Slice[U8]].new()
+  pi = 0
+  while pi < 6
+    p = Heap.alloc_slice[U8](ctx_sz)
+    _ = plane.hlt_memset(p.ptr, 0x42, ctx_sz)
+    q_poisons.push(p)
+    pi += 1
+  end
+  qw.free_mem()
+  for p in q_poisons
+    Heap.free_slice(p)
+  end
+
+  # 3. Cross-device VkBuffer rejection, VRAM budget accounting across all 7 gemv_* methods,
+  #    and upload_weights_hlt1 zero-length rejection
+  g1_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if g1_opt == nil
+    return
+  end
+  g1 = g1_opt
+  defer g1.destroy()
+
+  g2_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if g2_opt != nil
+    g2 = g2_opt
+    defer g2.destroy()
+    test.assert(g1.gpu_id() != g2.gpu_id(), "distinct TensorGpu instances have unique IDs")
+
+    mat = mk_const_linear(16, 256, 0.5.to_f32)
+    defer mat.free_mem()
+    test.assert(mat.attach_gpu(g1, quant.gemv_mode_f32), "attach mat to g1")
+    gb_opt = mat.gpu_buf
+    test.assert(gb_opt != nil, "mat.gpu_buf populated on g1")
+    if gb_opt != nil
+      test.assert(g1.owns_weight_buffer(gb_opt), "g1 owns gb")
+      test.assert(!g2.owns_weight_buffer(gb_opt), "g2 does not own g1's buffer")
+
+      x = mk_f32_slice(256, 1.0.to_f32)
+      y = Heap.alloc_slice[F32](16)
+      defer Heap.free_slice(x)
+      defer Heap.free_slice(y)
+      test.assert(!g2.gemv_resident(gb_opt, x.ptr, y.ptr), "g2 rejects cross-device gemv_resident")
+      test.assert(!mat.attach_gpu(g2, quant.gemv_mode_f32), "attach_gpu does not steal live g1 buffer")
+
+      # detach_gpu(g2) must not disturb g1's live buffer
+      mat.detach_gpu(g2)
+      test.assert(g1.owns_weight_buffer(gb_opt), "detach_gpu(g2) leaves g1 buffer intact")
+
+      # run_linear with g2 falls back cleanly to CPU without cross-device dispatch
+      qpool = quant.QuantPool.new(2)
+      defer qpool.shutdown()
+      model.run_linear(qpool, quant.gemv_mode_f32, mat, x.ptr, y.ptr, g2)
+      test.assert(approx(y[0].to_f64, 128.0, 0.01), "run_linear CPU fallback matches exact dot product")
+
+      # acquire_graph_weight on g2 uploads an owned buffer on g2 instead of borrowing g1's
+      gw_opt = gg.acquire_graph_weight(g2, mat, quant.gemv_mode_f32)
+      test.assert(gw_opt != nil, "acquire_graph_weight uploads owned copy on g2")
+      if gw_opt != nil
+        test.assert(gw_opt.owned, "cross-device acquire_graph_weight marks buffer owned")
+        test.assert(g2.owns_weight_buffer(gw_opt.wb), "acquire_graph_weight buffer owned by g2")
+        gw_opt.release(g2)
+      end
+    end
+    mat.detach_gpu(g1)
+  end
+
+  # 4. One-shot gemv_* VRAM budget accounting must release bytes on every call
+  g_bud_opt = gpu_mod.open_tensor_gpu(-1, false)
+  if g_bud_opt != nil
+    gb = g_bud_opt
+    defer gb.destroy()
+    gb.vram_budget_bytes = 65536
+    rows: Usize = 16
+    cols: Usize = 256
+    n = rows * cols
+    w_f32 = mk_f32_slice(n, 0.25.to_f32)
+    x_v = mk_f32_slice(cols, 1.0.to_f32)
+    y_v = Heap.alloc_slice[F32](rows)
+    q8 = Heap.alloc_slice[U8]((n / 32) * quant.q8_block_bytes)
+    q4 = Heap.alloc_slice[U8]((n / 32) * quant.q4_block_bytes)
+    q8k = Heap.alloc_slice[U8]((n / 256) * quant.q8k_block_bytes)
+    q4k = Heap.alloc_slice[U8]((n / 256) * quant.q4k_block_bytes)
+    q8kr = Heap.alloc_slice[U8]((n / 256) * quant.rep_q8k_block_bytes)
+    q4kr = Heap.alloc_slice[U8]((n / 256) * quant.rep_q4k_block_bytes)
+    defer Heap.free_slice(w_f32)
+    defer Heap.free_slice(x_v)
+    defer Heap.free_slice(y_v)
+    defer Heap.free_slice(q8)
+    defer Heap.free_slice(q4)
+    defer Heap.free_slice(q8k)
+    defer Heap.free_slice(q4k)
+    defer Heap.free_slice(q8kr)
+    defer Heap.free_slice(q4kr)
+    _ = quant.quantize_q8(w_f32.ptr, n, q8.ptr)
+    _ = quant.quantize_q4(w_f32.ptr, n, q4.ptr)
+    _ = quant.quantize_q8_k(w_f32.ptr, n, q8k.ptr)
+    _ = quant.quantize_q4_k(w_f32.ptr, n, q4k.ptr)
+    _ = quant.repack_q8_k(q8k.ptr, n, q8kr.ptr)
+    _ = quant.repack_q4_k(q4k.ptr, n, q4kr.ptr)
+
+    rep: Usize = 0
+    while rep < 5
+      test.assert(gb.gemv_f32(w_f32.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_f32 repeated under tight VRAM budget")
+      test.assert(gb.vram_used_bytes == 0, "gemv_f32 released VRAM budget")
+      test.assert(gb.gemv_q8_0(q8.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_q8_0 repeated")
+      test.assert(gb.vram_used_bytes == 0, "gemv_q8_0 released VRAM budget")
+      test.assert(gb.gemv_q4_0(q4.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_q4_0 repeated")
+      test.assert(gb.vram_used_bytes == 0, "gemv_q4_0 released VRAM budget")
+      test.assert(gb.gemv_q8_k(q8k.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_q8_k repeated")
+      test.assert(gb.vram_used_bytes == 0, "gemv_q8_k released VRAM budget")
+      test.assert(gb.gemv_q4_k(q4k.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_q4_k repeated")
+      test.assert(gb.vram_used_bytes == 0, "gemv_q4_k released VRAM budget")
+      test.assert(gb.gemv_q8_k_rep(q8kr.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_q8_k_rep repeated")
+      test.assert(gb.vram_used_bytes == 0, "gemv_q8_k_rep released VRAM budget")
+      test.assert(gb.gemv_q4_k_rep(q4kr.ptr, x_v.ptr, y_v.ptr, rows, cols), "gemv_q4_k_rep repeated")
+      test.assert(gb.vram_used_bytes == 0, "gemv_q4_k_rep released VRAM budget")
+      rep += 1
+    end
+
+    # 5. upload_weights_hlt1 must reject byte_len == 0 and truncated lengths
+    empty_q = Heap.alloc_slice[U8](0)
+    tiny_q = Heap.alloc_slice[U8](16)
+    defer Heap.free_slice(empty_q)
+    defer Heap.free_slice(tiny_q)
+    test.assert(gb.upload_weights_hlt1(empty_q.ptr, 0, 1, 256) == nil, "upload_weights_hlt1 rejects byte_len=0")
+    test.assert(gb.upload_weights_hlt1(tiny_q.ptr, 16, 1, 256) == nil, "upload_weights_hlt1 rejects byte_len<32")
+    test.assert(gb.upload_weights_mode(w_f32.ptr, empty_q.ptr, 1, 256, quant.gemv_mode_hlt1) == nil, "upload_weights_mode default q_len=0 rejected for HLT1")
+  end
+end
+
+def test_hlt1_zblk_and_hlg1_bounds_validation() -> Void
+  pool = plane.PlanePool.new(4)
+  defer pool.shutdown()
+
+  # 1. Crafted zblk with bitmap popcount > nz_blocks (large n_blocks >= 16)
+  n_blocks: Usize = 1024
+  raw_len: Usize = n_blocks * 64
+  bm_bytes: Usize = n_blocks / 8
+  zbuf = Heap.alloc_slice[U8](21 + bm_bytes + 13)
+  defer Heap.free_slice(zbuf)
+  zbuf[0] = 'H'; zbuf[1] = 'L'; zbuf[2] = 'T'; zbuf[3] = '1'
+  zbuf[4] = plane.mode_bf16_zblk
+  plane.write_u64_le(zbuf.ptr, 5, raw_len.to_u64)
+  plane.write_u32_le(zbuf.ptr, 13, n_blocks.to_u32)
+  plane.write_u32_le(zbuf.ptr, 17, 0.to_u32)
+  _ = plane.hlt_memset(&zbuf.ptr[21], 0xFF, bm_bytes)
+  in_off = 21 + bm_bytes
+  zbuf[in_off + 0] = 'H'; zbuf[in_off + 1] = 'L'; zbuf[in_off + 2] = 'T'; zbuf[in_off + 3] = '1'
+  zbuf[in_off + 4] = plane.mode_raw
+  plane.write_u64_le(zbuf.ptr, in_off + 5, 0.to_u64)
+
+  match plane.bf16_unpack_slice(zbuf)
+  when .ok(out)
+    Heap.free_slice(out)
+    test.fail("ST zblk must reject bitmap popcount > nz_blocks")
+  when .err(_)
+  end
+  match pool.bf16_unpack_slice(zbuf)
+  when .ok(out)
+    Heap.free_slice(out)
+    test.fail("MT zblk must reject bitmap popcount > nz_blocks")
+  when .err(_)
+  end
+
+  # 2. Crafted zblk hitting PlanePool n_blocks < 16 branch (raw_len >= 65536, n_blocks = 8, nz_blocks = 0)
+  small_nb: Usize = 8
+  big_raw: Usize = 65536
+  tail_b: Usize = big_raw - small_nb * 64
+  zbuf2 = Heap.alloc_slice[U8](21 + 1 + 13 + tail_b)
+  defer Heap.free_slice(zbuf2)
+  _ = plane.hlt_memset(zbuf2.ptr, 0, zbuf2.len)
+  zbuf2[0] = 'H'; zbuf2[1] = 'L'; zbuf2[2] = 'T'; zbuf2[3] = '1'
+  zbuf2[4] = plane.mode_bf16_zblk
+  plane.write_u64_le(zbuf2.ptr, 5, big_raw.to_u64)
+  plane.write_u32_le(zbuf2.ptr, 13, small_nb.to_u32)
+  plane.write_u32_le(zbuf2.ptr, 17, 0.to_u32)
+  zbuf2[21] = 0xFF.to_u8
+  zbuf2[22] = 'H'; zbuf2[23] = 'L'; zbuf2[24] = 'T'; zbuf2[25] = '1'
+  zbuf2[26] = plane.mode_raw
+  plane.write_u64_le(zbuf2.ptr, 27, tail_b.to_u64)
+
+  match pool.bf16_unpack_slice(zbuf2)
+  when .ok(out)
+    Heap.free_slice(out)
+    test.fail("MT zblk n_blocks<16 must reject bitmap popcount mismatch")
+  when .err(_)
+  end
+
+  # 3. Nested mode_bf16_zblk must be rejected cleanly without unbounded recursion
+  depth: Usize = 128
+  nest = Heap.alloc_slice[U8](depth * 21 + 13)
+  defer Heap.free_slice(nest)
+  di: Usize = 0
+  while di < depth
+    off = di * 21
+    nest[off + 0] = 'H'; nest[off + 1] = 'L'; nest[off + 2] = 'T'; nest[off + 3] = '1'
+    nest[off + 4] = plane.mode_bf16_zblk
+    plane.write_u64_le(nest.ptr, off + 5, 0.to_u64)
+    plane.write_u32_le(nest.ptr, off + 13, 0.to_u32)
+    plane.write_u32_le(nest.ptr, off + 17, 0.to_u32)
+    di += 1
+  end
+  toff = depth * 21
+  nest[toff + 0] = 'H'; nest[toff + 1] = 'L'; nest[toff + 2] = 'T'; nest[toff + 3] = '1'
+  nest[toff + 4] = plane.mode_raw
+  plane.write_u64_le(nest.ptr, toff + 5, 0.to_u64)
+  match plane.bf16_unpack_slice(nest)
+  when .ok(out)
+    Heap.free_slice(out)
+    test.fail("nested zblk must be rejected ST")
+  when .err(_)
+  end
+  match pool.bf16_unpack_slice(nest)
+  when .ok(out)
+    Heap.free_slice(out)
+    test.fail("nested zblk must be rejected MT")
+  when .err(_)
+  end
+
+  # 4. Crafted HLG1 pal2 escape OOB, pal3 escape OOB, and huge descriptor offset OOB
+  total_words: Usize = 91
+  hlg = Heap.alloc_slice[U8](total_words * 4)
+  dst_bf = Heap.alloc_slice[U8](512)
+  dst_f32 = Heap.alloc_slice[F32](256)
+  x_v = mk_f32_slice(256, 1.0.to_f32)
+  y_v = mk_f32_slice(1, 99.0.to_f32)
+  defer Heap.free_slice(hlg)
+  defer Heap.free_slice(dst_bf)
+  defer Heap.free_slice(dst_f32)
+  defer Heap.free_slice(x_v)
+  defer Heap.free_slice(y_v)
+
+  _ = plane.hlt_memset(hlg.ptr, 0, hlg.len)
+  plane.write_u32_le(hlg.ptr, 0, quant.hlg1_magic)
+  plane.write_u32_le(hlg.ptr, 4, 1.to_u32)
+  plane.write_u32_le(hlg.ptr, 8, 9.to_u32)
+  plane.write_u32_le(hlg.ptr, 12, total_words.to_u32)
+  plane.write_u32_le(hlg.ptr, 32, (quant.hlg1_sb_pal2 << 30) | 9.to_u32)
+  plane.write_u32_le(hlg.ptr, 36 + 256, 0xFFFFFFFF.to_u32)
+  plane.write_u32_le(hlg.ptr, 36 + 260, 0xFFFFFFFF.to_u32)
+  hlg[36 + 320] = 255.to_u8
+
+  test.assert(!quant.validate_hlg1_stream(hlg.ptr, hlg.len, 256), "validate_hlg1_stream rejects pal2 escape OOB")
+  test.assert(!quant.unpack_hlg1_to_bf16(hlg.ptr, 256, dst_bf.ptr), "unpack_hlg1_to_bf16 rejects pal2 escape OOB")
+  test.assert(!quant.dequantize_hlg1(hlg.ptr, 256, dst_f32.ptr), "dequantize_hlg1 rejects pal2 escape OOB")
+
+  res_buf = Heap.alloc_slice[U8](1 + hlg.len)
+  defer Heap.free_slice(res_buf)
+  res_buf[0] = vp.res_mode_orig_hlg1
+  _ = plane.hlt_memcpy(&res_buf.ptr[1], hlg.ptr, hlg.len)
+  test.assert(!vp.reconstruct_bf16_from_residual_hlg1(dst_bf.ptr, res_buf, 1, 256, dst_bf.ptr), "reconstruct_bf16_from_residual_hlg1 rejects pal2 escape OOB")
+
+  # Massive OOB word offset in raw super-block descriptor
+  plane.write_u32_le(hlg.ptr, 32, (quant.hlg1_sb_raw << 30) | 0x20000000.to_u32)
+  test.assert(!quant.validate_hlg1_stream(hlg.ptr, hlg.len, 256), "validate_hlg1_stream rejects 2GiB OOB descriptor")
+  test.assert(!quant.unpack_hlg1_to_bf16(hlg.ptr, 256, dst_bf.ptr), "unpack_hlg1_to_bf16 rejects 2GiB OOB descriptor")
+  test.assert(!quant.dequantize_hlg1(hlg.ptr, 256, dst_f32.ptr), "dequantize_hlg1 rejects 2GiB OOB descriptor")
+  quant.gemv_hlg1_f32_range(hlg.ptr, x_v.ptr, y_v.ptr, 0, 1, 256)
+  test.assert(approx(y_v[0].to_f64, 0.0, 0.0001), "gemv_hlg1_f32_range skips OOB descriptor safely")
+
+  # Truncated total_words smaller than descriptor table
+  plane.write_u32_le(hlg.ptr, 12, 4.to_u32)
+  test.assert(!quant.unpack_hlg1_to_bf16(hlg.ptr, 256, dst_bf.ptr), "unpack_hlg1_to_bf16 rejects header total_words < 8 + n_sb")
+  test.assert(!quant.dequantize_hlg1(hlg.ptr, 256, dst_f32.ptr), "dequantize_hlg1 rejects header total_words < 8 + n_sb")
+end
+
+def test_muse_glimmer_cpu_and_gpu_graph_parity() -> Void
+  dim: Usize = 256
+  hidden: Usize = 256
+  n_layers: Usize = 2
+  n_heads: Usize = 4
+  n_kv: Usize = 2
+  head_dim: Usize = 64
+  q_dim = n_heads * head_dim
+  kv_dim = n_kv * head_dim
+  vocab: Usize = 256
+  max_seq: Usize = 8
+
+  cfg_muse = model.TransformerConfig.new(
+    dim, hidden, n_layers, n_heads, n_kv, max_seq, vocab,
+    500000.0, 0.00001, true, head_dim,
+    2, 3.87, 1.5, 10.0, true, true, true
+  )
+  cfg_plain = model.TransformerConfig.new(
+    dim, hidden, n_layers, n_heads, n_kv, max_seq, vocab,
+    500000.0, 0.00001, true, head_dim,
+    0, 1.0, 1.0, 0.0, false, false, false
+  )
+
+  qpool = quant.QuantPool.new(4)
+  defer qpool.shutdown()
+
+  rng: U64 = 0x13579BDF2468ACE0.to_u64
+  w_sq = Heap.alloc_slice[F32](q_dim * dim)
+  w_skv = Heap.alloc_slice[F32](kv_dim * dim)
+  w_so = Heap.alloc_slice[F32](dim * q_dim)
+  w_sm = Heap.alloc_slice[F32](hidden * dim)
+  w_sd = Heap.alloc_slice[F32](dim * hidden)
+  w_gh = Heap.alloc_slice[F32](n_heads * dim)
+  w_sv = Heap.alloc_slice[F32](vocab * dim)
+  defer Heap.free_slice(w_sq)
+  defer Heap.free_slice(w_skv)
+  defer Heap.free_slice(w_so)
+  defer Heap.free_slice(w_sm)
+  defer Heap.free_slice(w_sd)
+  defer Heap.free_slice(w_gh)
+  defer Heap.free_slice(w_sv)
+
+  layers = Array[model.TransformerLayerWeights].new()
+  li: Usize = 0
+  while li < n_layers
+    an = Heap.alloc_slice[F32](dim)
+    fn_w = Heap.alloc_slice[F32](dim)
+    model.fill_scaled_norm_weights(an, &rng, 0.1.to_f32)
+    model.fill_scaled_norm_weights(fn_w, &rng, 0.1.to_f32)
+    model.fill_scaled_proj_f32(w_sq, q_dim, dim, &rng, 0.8)
+    wq = model.build_linear_for_mode(w_sq, q_dim, dim, quant.gemv_mode_f32, qpool)
+    model.fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wk = model.build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_f32, qpool)
+    model.fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wv = model.build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_f32, qpool)
+    model.fill_scaled_proj_f32(w_so, dim, q_dim, &rng, 0.6)
+    wo = model.build_linear_for_mode(w_so, dim, q_dim, quant.gemv_mode_f32, qpool)
+    model.fill_scaled_proj_f32(w_sm, hidden, dim, &rng, 0.8)
+    w1 = model.build_linear_for_mode(w_sm, hidden, dim, quant.gemv_mode_f32, qpool)
+    model.fill_scaled_proj_f32(w_sm, hidden, dim, &rng, 0.8)
+    w3 = model.build_linear_for_mode(w_sm, hidden, dim, quant.gemv_mode_f32, qpool)
+    model.fill_scaled_proj_f32(w_sd, dim, hidden, &rng, 0.6)
+    w2 = model.build_linear_for_mode(w_sd, dim, hidden, quant.gemv_mode_f32, qpool)
+
+    lw = model.TransformerLayerWeights.new(an, fn_w, wq, wk, wv, wo, w1, w3, w2)
+    bq = Heap.alloc_slice[F32](q_dim)
+    bk = Heap.alloc_slice[F32](kv_dim)
+    bv = Heap.alloc_slice[F32](kv_dim)
+    model.fill_scaled_norm_weights(bq, &rng, 0.05.to_f32)
+    model.fill_scaled_norm_weights(bk, &rng, 0.05.to_f32)
+    model.fill_scaled_norm_weights(bv, &rng, 0.05.to_f32)
+    lw.set_qkv_bias(bq, bk, bv)
+    if li == 0
+      # Layer 0: sliding window + RoPE + per-element attention gate [q_dim, dim]
+      lw.set_layer_attention(true, true)
+      model.fill_scaled_proj_f32(w_sq, q_dim, dim, &rng, 1.0)
+      lw.set_attn_gate(model.build_linear_for_mode(w_sq, q_dim, dim, quant.gemv_mode_f32, qpool))
+    else
+      # Layer 1: full attention + NoPE + per-head attention gate [n_heads, dim]
+      lw.set_layer_attention(false, false)
+      model.fill_scaled_proj_f32(w_gh, n_heads, dim, &rng, 1.0)
+      lw.set_attn_gate(model.build_linear_for_mode(w_gh, n_heads, dim, quant.gemv_mode_f32, qpool))
+    end
+    layers.push(lw)
+    li += 1
+  end
+
+  out_norm = Heap.alloc_slice[F32](dim)
+  model.fill_scaled_norm_weights(out_norm, &rng, 0.1.to_f32)
+  model.fill_scaled_proj_f32(w_sv, vocab, dim, &rng, 8.0)
+  lm_head = model.build_linear_for_mode(w_sv, vocab, dim, quant.gemv_mode_f32, qpool)
+
+  kc_m = Heap.alloc_slice[F32](n_layers * max_seq * kv_dim)
+  vc_m = Heap.alloc_slice[F32](n_layers * max_seq * kv_dim)
+  kc_p = Heap.alloc_slice[F32](n_layers * max_seq * kv_dim)
+  vc_p = Heap.alloc_slice[F32](n_layers * max_seq * kv_dim)
+  x_in = Heap.alloc_slice[F32](dim)
+  x_m = Heap.alloc_slice[F32](dim)
+  x_p = Heap.alloc_slice[F32](dim)
+  xb = Heap.alloc_slice[F32](q_dim)
+  xb2 = Heap.alloc_slice[F32](dim)
+  hb = Heap.alloc_slice[F32](hidden)
+  hb2 = Heap.alloc_slice[F32](hidden)
+  qb = Heap.alloc_slice[F32](q_dim)
+  sc = Heap.alloc_slice[F32](max_seq)
+  lg_m = Heap.alloc_slice[F32](vocab)
+  lg_p = Heap.alloc_slice[F32](vocab)
+  lg_g = Heap.alloc_slice[F32](vocab)
+  h_g = Heap.alloc_slice[F32](dim)
+  defer Heap.free_slice(kc_m)
+  defer Heap.free_slice(vc_m)
+  defer Heap.free_slice(kc_p)
+  defer Heap.free_slice(vc_p)
+  defer Heap.free_slice(x_in)
+  defer Heap.free_slice(x_m)
+  defer Heap.free_slice(x_p)
+  defer Heap.free_slice(xb)
+  defer Heap.free_slice(xb2)
+  defer Heap.free_slice(hb)
+  defer Heap.free_slice(hb2)
+  defer Heap.free_slice(qb)
+  defer Heap.free_slice(sc)
+  defer Heap.free_slice(lg_m)
+  defer Heap.free_slice(lg_p)
+  defer Heap.free_slice(lg_g)
+  defer Heap.free_slice(h_g)
+
+  tgpu_opt = gpu_mod.open_tensor_gpu(-1, false)
+  graph_opt: gg.GpuGraph? = nil
+  if tgpu_opt != nil
+    graph_opt = gg.open_gpu_graph(cfg_muse, layers, out_norm, lm_head, quant.gemv_mode_f32, tgpu_opt)
+    test.assert(graph_opt != nil, "open_gpu_graph succeeds on full Muse-Glimmer config")
+  end
+
+  step_rng: U64 = 0xABCDEF0123456789.to_u64
+  pos: Usize = 0
+  while pos < 4
+    model.fill_scaled_norm_weights(x_in, &step_rng, 0.25.to_f32)
+    model.copy_f32(x_m.ptr, x_in.ptr, dim)
+    model.copy_f32(x_p.ptr, x_in.ptr, dim)
+
+    model.forward_token(cfg_muse, layers, out_norm, lm_head, quant.gemv_mode_f32, qpool, x_m.ptr, pos, kc_m, vc_m, xb, xb2, hb, hb2, qb, sc, lg_m, nil)
+    model.forward_token(cfg_plain, layers, out_norm, lm_head, quant.gemv_mode_f32, qpool, x_p.ptr, pos, kc_p, vc_p, xb, xb2, hb, hb2, qb, sc, lg_p, nil)
+
+    # Confirm Muse-Glimmer ops actively change logits and enforce softcap <= 10.0
+    diff_m_p = quant.compare_f32_tensors(lg_m.ptr, lg_p.ptr, vocab)
+    test.assert(diff_m_p.rmse > 0.01, "forward_token applies Muse-Glimmer ops instead of ignoring them")
+    vi: Usize = 0
+    while vi < vocab
+      test.assert(lg_m[vi].to_f64.abs() <= 10.001, "final_logit_softcapping enforced on CPU")
+      vi += 1
+    end
+
+    if graph_opt != nil
+      gr = graph_opt
+      test.assert(gr.forward_token_logits(x_in.ptr, pos, lg_g.ptr), "GpuGraph Muse-Glimmer forward_token_logits ok")
+      test.assert(gr.download_hidden(h_g.ptr), "GpuGraph Muse-Glimmer download_hidden ok")
+      hm = quant.compare_f32_tensors(x_m.ptr, h_g.ptr, dim)
+      lm = quant.compare_f32_tensors(lg_m.ptr, lg_g.ptr, vocab)
+      cpu_top1 = model.argmax_f32(lg_m.ptr, vocab)
+      gpu_top1 = model.argmax_f32(lg_g.ptr, vocab)
+      test.assert(hm.cosine_sim >= 0.9999, "Muse-Glimmer CPU vs GpuGraph hidden cosine >= 0.9999")
+      test.assert(lm.cosine_sim >= 0.9999, "Muse-Glimmer CPU vs GpuGraph logits cosine >= 0.9999")
+      test.assert(gpu_top1 == cpu_top1, "Muse-Glimmer CPU vs GpuGraph top1 match")
+      am_opt = gr.forward_token_argmax(x_in.ptr, pos)
+      test.assert(am_opt != nil and am_opt == cpu_top1, "Muse-Glimmer GpuGraph argmax matches CPU")
+    end
+    pos += 1
+  end
+
+  if graph_opt != nil
+    graph_opt.destroy()
+  end
+  if tgpu_opt != nil
+    tgpu_opt.destroy()
+  end
+  for lw in layers
+    lw.free_mem()
+  end
+  Heap.free_slice(out_norm)
+  lm_head.free_mem()
+end
+
+def write_synthetic_f32_safetensors(
+    st_path: String,
+    names: Array[String],
+    rlist: Array[Usize],
+    clist: Array[Usize],
+    is1d: Array[Bool]
+  ) -> Bool
+  entries = Array[String].new()
+  chunks = Array[Slice[U8]].new()
+  off: Usize = 0
+  i: Usize = 0
+  while i < names.len
+    nb = rlist[i] * clist[i] * 4
+    ch = Heap.alloc_slice[U8](nb)
+    j: Usize = 0
+    while j < rlist[i] * clist[i]
+      quant.write_f32_le(ch.ptr, j * 4, 0.25.to_f32)
+      j += 1
+    end
+    chunks.push(ch)
+    sh = "[#{rlist[i]},#{clist[i]}]"
+    if is1d[i]
+      sh = "[#{clist[i]}]"
+    end
+    entries.push("\"#{names[i]}\":{\"dtype\":\"F32\",\"shape\":#{sh},\"data_offsets\":[#{off},#{off + nb}]}")
+    off += nb
+    i += 1
+  end
+  hb = Array[U8].new()
+  hb.push('{')
+  i = 0
+  while i < entries.len
+    if i > 0
+      hb.push(',')
+    end
+    es = entries[i]
+    j: Usize = 0
+    while j < es.len
+      hb.push(es[j])
+      j += 1
+    end
+    i += 1
+  end
+  hb.push('}')
+  hdr_s = hb.as_slice.to_string
+  ok = false
+  match fs.open_create(st_path)
+  when .ok(sf)
+    lb = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb.ptr, 0, hdr_s.len.to_u64)
+    _ = sf.write_all(lb)
+    _ = sf.write_str(hdr_s)
+    Heap.free_slice(lb)
+    for ch in chunks
+      _ = sf.write_all(ch)
+    end
+    sf.close()
+    ok = true
+  when .err(_)
+  end
+  for ch in chunks
+    Heap.free_slice(ch)
+  end
+  ok
+end
+
+def test_config_and_loader_validation_and_bounds() -> Void
+  # 1. Non-divisible n_heads / n_kv_heads and zero/negative n_kv_heads rejected across all config parsers
+  bad_std = "{\"hidden_size\":12,\"intermediate_size\":16,\"num_hidden_layers\":1,\"num_attention_heads\":3,\"num_key_value_heads\":2,\"vocab_size\":16}"
+  match weights.parse_config_json_str(bad_std, 16)
+  when .ok(_)
+    test.fail("weights config must reject n_heads % n_kv_heads != 0")
+  when .err(_)
+  end
+
+  bad_q3 = "{\"model_type\":\"qwen3_moe\",\"hidden_size\":12,\"num_hidden_layers\":1,\"num_attention_heads\":3,\"num_key_value_heads\":2,\"vocab_size\":16}"
+  match qm.parse_qwen3_moe_config_json(bad_q3, 16)
+  when .ok(_)
+    test.fail("qwen3_moe config must reject n_heads % n_kv_heads != 0")
+  when .err(_)
+  end
+
+  bad_nh_div = "{\"hidden_size\":12,\"num_hidden_layers\":1,\"vocab_size\":16,\"num_attention_heads\":3,\"num_key_value_heads\":2}"
+  match nh.parse_nemotron_config_json(bad_nh_div, 16)
+  when .ok(_)
+    test.fail("nemotron config must reject n_heads % n_kv_heads != 0")
+  when .err(_)
+  end
+
+  # 2. Nemotron config div-by-zero and negative wraparound rejected
+  bad_nh_zero = "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":64,\"num_attention_heads\":0}"
+  match nh.parse_nemotron_config_json(bad_nh_zero, 16)
+  when .ok(_)
+    test.fail("nemotron config must reject num_attention_heads=0")
+  when .err(_)
+  end
+
+  bad_nh_neg = "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":64,\"num_attention_heads\":4,\"n_routed_experts\":-5}"
+  match nh.parse_nemotron_config_json(bad_nh_neg, 16)
+  when .ok(_)
+    test.fail("nemotron config must reject negative n_routed_experts")
+  when .err(_)
+  end
+
+  bad_nh_ck = "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":64,\"num_attention_heads\":4,\"conv_kernel\":-1}"
+  match nh.parse_nemotron_config_json(bad_nh_ck, 16)
+  when .ok(_)
+    test.fail("nemotron config must reject negative conv_kernel")
+  when .err(_)
+  end
+
+  # 3. GQA decode clamps kv_h safely instead of reading past v_cache[0..n_kv_heads*head_dim)
+  q = mk_f32_slice(12, 1.0.to_f32)
+  kc = Heap.alloc_slice[F32](12)
+  vc = Heap.alloc_slice[F32](12)
+  out = Heap.alloc_slice[F32](12)
+  scores = Heap.alloc_slice[F32](4)
+  defer Heap.free_slice(q)
+  defer Heap.free_slice(kc)
+  defer Heap.free_slice(vc)
+  defer Heap.free_slice(out)
+  defer Heap.free_slice(scores)
+  i: Usize = 0
+  while i < 8
+    kc[i] = 1.0.to_f32
+    vc[i] = 2.0.to_f32
+    i += 1
+  end
+  while i < 12
+    kc[i] = 999.0.to_f32
+    vc[i] = 7777.0.to_f32
+    i += 1
+  end
+  model.gqa_attention_decode_window(q.ptr, kc.ptr, vc.ptr, out.ptr, 3, 2, 4, 1, 0, 0.0.to_f32, scores.ptr)
+  test.assert(approx(out[8].to_f64, 2.0, 0.001), "gqa_attention_decode_window clamps kv_h within n_kv_heads")
+
+  # 4. eval_one_model_mode handles prefill_toks >= max_seq cleanly without Usize underflow or OOB
+  ecfg = model.TransformerConfig.new(4, 4, 1, 2, 1, 4, 4)
+  elayers = Array[model.TransformerLayerWeights].new()
+  elayers.push(model.TransformerLayerWeights.new(
+    mk_f32_slice(4, 1.0.to_f32), mk_f32_slice(4, 1.0.to_f32),
+    mk_const_linear(4, 4, 0.1.to_f32), mk_const_linear(2, 4, 0.1.to_f32), mk_const_linear(2, 4, 0.1.to_f32),
+    mk_const_linear(4, 4, 0.1.to_f32), mk_const_linear(4, 4, 0.1.to_f32), mk_const_linear(4, 4, 0.1.to_f32), mk_const_linear(4, 4, 0.1.to_f32)
+  ))
+  eon = mk_f32_slice(4, 1.0.to_f32)
+  elm = mk_const_linear(4, 4, 0.1.to_f32)
+  eqpool = quant.QuantPool.new(1)
+  defer eqpool.shutdown()
+  oh = Heap.alloc_slice[F32](4)
+  ol = Heap.alloc_slice[F32](4)
+  defer Heap.free_slice(oh)
+  defer Heap.free_slice(ol)
+
+  rep_over = model.eval_one_model_mode(ecfg, elayers, eon, elm, quant.gemv_mode_f32, eqpool, 6, 2, 123, oh, ol, nil, nil, 0, nil)
+  test.assert(rep_over.top1_token < 4, "eval_one_model_mode clamps prefill_toks > max_seq")
+  rep_eq = model.eval_one_model_mode(ecfg, elayers, eon, elm, quant.gemv_mode_f32, eqpool, 4, 1, 123, oh, ol, nil, nil, 0, nil)
+  test.assert(rep_eq.top1_token < 4, "eval_one_model_mode clamps prefill_toks == max_seq")
+  elayers[0].free_mem()
+  Heap.free_slice(eon)
+  elm.free_mem()
+
+  # 5. Shape mismatch and missing layer tensor rejection in Qwen3-MoE and Nemotron loaders
+  tmp_root = path.join(fs.temp_dir(), "hltensor_loader_validation_test")
+  q3_dir = path.join(tmp_root, "bad_q3")
+  nh_dir = path.join(tmp_root, "bad_nh_shape")
+  nh_miss_dir = path.join(tmp_root, "bad_nh_miss")
+  _ = fs.mkdir_all(q3_dir)
+  _ = fs.mkdir_all(nh_dir)
+  _ = fs.mkdir_all(nh_miss_dir)
+
+  q3_cfg_json = "{\"model_type\":\"qwen3_moe\",\"hidden_size\":4,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":2,\"vocab_size\":8,\"max_position_embeddings\":4,\"intermediate_size\":4,\"moe_intermediate_size\":4,\"num_experts\":2,\"num_experts_per_tok\":1,\"decoder_sparse_step\":1,\"mlp_only_layers\":[0]}"
+  test.assert(fs.write_file(path.join(q3_dir, "config.json"), q3_cfg_json), "write bad q3 config")
+  q3_names = ["model.embed_tokens.weight", "model.norm.weight", "model.layers.0.input_layernorm.weight", "model.layers.0.post_attention_layernorm.weight", "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.o_proj.weight", "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight", "model.layers.0.mlp.down_proj.weight"]
+  q3_r = [8.to_usize, 1.to_usize, 1.to_usize, 1.to_usize, 64.to_usize, 2.to_usize, 2.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize]
+  q3_c = [4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize]
+  q3_1d = [false, true, true, true, false, false, false, false, false, false, false]
+  test.assert(write_synthetic_f32_safetensors(path.join(q3_dir, "model.safetensors"), q3_names, q3_r, q3_c, q3_1d), "write bad q3 safetensors")
+  match qm.load_qwen3_moe_weights(q3_dir, quant.gemv_mode_f32, 1, 4, false)
+  when .ok(w)
+    w.free_mem()
+    test.fail("load_qwen3_moe_weights must reject oversized q_proj shape")
+  when .err(_)
+  end
+
+  nh_cfg_json = "{\"model_type\":\"nemotron_h\",\"hidden_size\":4,\"num_hidden_layers\":1,\"vocab_size\":8,\"hybrid_override_pattern\":\"*\",\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":2}"
+  test.assert(fs.write_file(path.join(nh_dir, "config.json"), nh_cfg_json), "write bad nh config")
+  nh_names = ["backbone.embeddings.weight", "backbone.norm_f.weight", "backbone.layers.0.norm.weight", "backbone.layers.0.mixer.q_proj.weight", "backbone.layers.0.mixer.k_proj.weight", "backbone.layers.0.mixer.v_proj.weight", "backbone.layers.0.mixer.o_proj.weight"]
+  nh_r = [8.to_usize, 1.to_usize, 1.to_usize, 64.to_usize, 2.to_usize, 2.to_usize, 4.to_usize]
+  nh_c = [4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize, 4.to_usize]
+  nh_1d = [false, true, true, false, false, false, false]
+  test.assert(write_synthetic_f32_safetensors(path.join(nh_dir, "model.safetensors"), nh_names, nh_r, nh_c, nh_1d), "write bad nh shape safetensors")
+  match nh.load_nemotron_weights(nh_dir, quant.gemv_mode_f32, 1, 4, false)
+  when .ok(w)
+    w.free_mem()
+    test.fail("load_nemotron_weights must reject oversized q_proj shape")
+  when .err(_)
+  end
+
+  test.assert(fs.write_file(path.join(nh_miss_dir, "config.json"), nh_cfg_json), "write missing nh config")
+  nh_m_names = ["backbone.embeddings.weight", "backbone.norm_f.weight"]
+  nh_m_r = [8.to_usize, 1.to_usize]
+  nh_m_c = [4.to_usize, 4.to_usize]
+  nh_m_1d = [false, true]
+  test.assert(write_synthetic_f32_safetensors(path.join(nh_miss_dir, "model.safetensors"), nh_m_names, nh_m_r, nh_m_c, nh_m_1d), "write incomplete nh safetensors")
+  match nh.load_nemotron_weights(nh_miss_dir, quant.gemv_mode_f32, 1, 4, false)
+  when .ok(w)
+    w.free_mem()
+    test.fail("load_nemotron_weights must reject checkpoint missing layer weights")
+  when .err(_)
+  end
+
+  _ = fs.remove(path.join(q3_dir, "model.safetensors"))
+  _ = fs.remove(path.join(q3_dir, "config.json"))
+  _ = fs.rmdir(q3_dir)
+  _ = fs.remove(path.join(nh_dir, "model.safetensors"))
+  _ = fs.remove(path.join(nh_dir, "config.json"))
+  _ = fs.rmdir(nh_dir)
+  _ = fs.remove(path.join(nh_miss_dir, "model.safetensors"))
+  _ = fs.remove(path.join(nh_miss_dir, "config.json"))
+  _ = fs.rmdir(nh_miss_dir)
+  _ = fs.rmdir(tmp_root)
+end
+
+def test_safetensors_alignment_fp32_tail_pools_and_sampler() -> Void
+  # 1. PlanePool and QuantPool multi-thread startup stability (no push/read init race)
+  it: Usize = 0
+  while it < 8
+    pp = plane.PlanePool.new(16)
+    qp = quant.QuantPool.new(16)
+    pp.shutdown()
+    qp.shutdown()
+    it += 1
+  end
+
+  # 2. fp32_split_forward/inverse MT & PlanePool preserve byte_len 1..3
+  pp4 = plane.PlanePool.new(4)
+  defer pp4.shutdown()
+  len: Usize = 1
+  while len <= 3
+    src = Heap.alloc_slice[U8](len)
+    dst = Heap.alloc_slice[U8](len)
+    rev = Heap.alloc_slice[U8](len)
+    i: Usize = 0
+    while i < len
+      src[i] = (0xA0 + i.to_u32 * 0x11).to_u8
+      dst[i] = 0x55.to_u8
+      rev[i] = 0x55.to_u8
+      i += 1
+    end
+    plane.fp32_split_forward_mt(src.ptr, len, dst.ptr, 4)
+    plane.fp32_split_inverse_mt(dst.ptr, len, rev.ptr, 4)
+    i = 0
+    while i < len
+      test.assert(dst[i] == src[i], "fp32_split_forward_mt copies 1..3 byte tail")
+      test.assert(rev[i] == src[i], "fp32_split_inverse_mt copies 1..3 byte tail")
+      dst[i] = 0x44.to_u8
+      rev[i] = 0x44.to_u8
+      i += 1
+    end
+    pp4.fp32_split_forward(src.ptr, len, dst.ptr)
+    pp4.fp32_split_inverse(dst.ptr, len, rev.ptr)
+    i = 0
+    while i < len
+      test.assert(dst[i] == src[i], "PlanePool.fp32_split_forward copies 1..3 byte tail")
+      test.assert(rev[i] == src[i], "PlanePool.fp32_split_inverse copies 1..3 byte tail")
+      i += 1
+    end
+    Heap.free_slice(src)
+    Heap.free_slice(dst)
+    Heap.free_slice(rev)
+    len += 1
+  end
+
+  # 3. Unaligned F32 blen=1025 packs as raw (not quantized) and roundtrips cleanly;
+  #    crafted unaligned 35-elem Q8_0 HLTS record is rejected by unpack and shard loader.
+  tmp = path.join(fs.temp_dir(), "hltensor_align_test")
+  _ = fs.mkdir_all(tmp)
+  st_path = path.join(tmp, "unaligned_f32.safetensors")
+  hlt_path = path.join(tmp, "unaligned_f32.hlt")
+  out_st = path.join(tmp, "unaligned_f32_out.safetensors")
+  hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[256],\"data_offsets\":[0,1025]}}"
+  match fs.open_create(st_path)
+  when .ok(f)
+    lb = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb.ptr, 0, hdr.len.to_u64)
+    _ = f.write_all(lb)
+    _ = f.write_str(hdr)
+    payload = Heap.alloc_slice[U8](1025)
+    j: Usize = 0
+    while j < 256
+      quant.write_f32_le(payload.ptr, j * 4, 1.0.to_f32)
+      j += 1
+    end
+    payload[1024] = 0x7F.to_u8
+    _ = f.write_all(payload)
+    Heap.free_slice(lb)
+    Heap.free_slice(payload)
+    f.close()
+  when .err(e)
+    test.fail("create unaligned safetensors failed: #{e}")
+  end
+  match st.pack_safetensors_quant_file(st_path, true, hlt_path, quant.gemv_mode_q4k_rep, 1)
+  when .err(e)
+    test.fail("pack_safetensors_quant_file failed on unaligned blen: #{e}")
+  when .ok(ps)
+    test.assert(ps.quant_tensors == 0 and ps.other_tensors == 1, "unaligned blen falls back to raw record")
+    match st.unpack_safetensors_file(hlt_path, out_st, 1)
+    when .err(e)
+      test.fail("unpack failed on raw fallback HLTS: #{e}")
+    when .ok(us)
+      test.assert(us.restored_bytes == 1025 and us.data_crc32 == ps.data_crc32, "unaligned blen roundtrips exact")
+    end
+  end
+
+  hlt2 = path.join(tmp, "unaligned_q8.hlt")
+  out2 = path.join(tmp, "unaligned_q8_out.safetensors")
+  hdr2 = "{\"w\":{\"dtype\":\"F32\",\"shape\":[35],\"data_offsets\":[0,140]}}"
+  match fs.open_create(hlt2)
+  when .ok(f)
+    mh = Heap.alloc_slice[U8](12)
+    mh[0] = 'H'; mh[1] = 'L'; mh[2] = 'T'; mh[3] = 'S'
+    plane.write_u64_le(mh.ptr, 4, hdr2.len.to_u64)
+    _ = f.write_all(mh)
+    _ = f.write_str(hdr2)
+    rh = Heap.alloc_slice[U8](9)
+    rh[0] = st.hlts_kind_q8_0
+    plane.write_u64_le(rh.ptr, 1, 36.to_u64)
+    _ = f.write_all(rh)
+    qb = Heap.alloc_slice[U8](36)
+    quant.write_f32_le(qb.ptr, 0, 1.0.to_f32)
+    _ = f.write_all(qb)
+    Heap.free_slice(mh)
+    Heap.free_slice(rh)
+    Heap.free_slice(qb)
+    f.close()
+  when .err(e)
+    test.fail("create unaligned q8 hlt failed: #{e}")
+  end
+  match st.unpack_safetensors_file(hlt2, out2, 1)
+  when .ok(_)
+    test.fail("unpack_safetensors_file must reject unaligned 35-elem Q8_0 record")
+  when .err(_)
+  end
+  match fs.open_read(hlt2)
+  when .ok(rf)
+    defer rf.close()
+    match st.read_header_from_file_opts(rf, true)
+    when .ok(hr)
+      defer Heap.free_slice(hr.hdr_buf)
+      match st.scan_hlts_records(rf, hr.summary)
+      when .ok(recs)
+        match weights.read_shard_tensor_f32(rf, true, recs, 0, hr.summary.data_offset, hr.summary.file_bytes, hr.summary.tensors[0], 35, pp4)
+        when .ok(sl)
+          Heap.free_slice(sl)
+          test.fail("read_shard_tensor_f32 must reject unaligned 35-elem Q8_0 record")
+        when .err(_)
+        end
+      when .err(_)
+      end
+    when .err(_)
+    end
+  when .err(_)
+  end
+
+  _ = fs.remove(st_path)
+  _ = fs.remove(hlt_path)
+  _ = fs.remove(out_st)
+  _ = fs.remove(hlt2)
+  _ = fs.remove(out2)
+  _ = fs.rmdir(tmp)
+
+  # 4. Sampler top_k == 0 and top_k > vocab_size must not clamp to 512 on vocab_size == 600
+  vlen: Usize = 600
+  logits = mk_f32_slice(vlen, 0.0.to_f32)
+  defer Heap.free_slice(logits)
+  hist = Array[Usize].new()
+  cfg0 = sample.SamplerConfig.new(1.0, 0, 1.0, 0.0, 1.0, 0, 42)
+  cfg_hi = sample.SamplerConfig.new(1.0, 700, 1.0, 0.0, 1.0, 0, 42)
+  rng0 = sample.RngState.new(42)
+  rng_hi = sample.RngState.new(42)
+  hi0: Usize = 0
+  hi_over: Usize = 0
+  s: Usize = 0
+  while s < 500
+    t0 = sample.sample_next_token(logits.ptr, vlen, cfg0, hist, rng0)
+    th = sample.sample_next_token(logits.ptr, vlen, cfg_hi, hist, rng_hi)
+    test.assert(t0 == th, "top_k=0 and top_k>vocab_size produce identical sampling")
+    if t0 >= 512
+      hi0 += 1
+    end
+    if th >= 512
+      hi_over += 1
+    end
+    s += 1
+  end
+  test.assert(hi0 > 20 and hi_over > 20, "top_k=0 and top_k>vocab_size sample tokens >= 512 on vocab=600")
+end

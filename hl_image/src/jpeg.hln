@@ -701,9 +701,16 @@ def decode(data: Slice[U8]) -> Result[Image, String]
         return Result[Image, String].err("jpeg decode: non-baseline SOS spectral selection")
       end
 
+      # Non-interleaved single-component scans use 1x1 8x8 MCUs per ITU-T T.81 A.2.2
+      if nf == 1
+        comps[0].h_samp = 1
+        comps[0].v_samp = 1
+      end
+
       # Validate tables and sampling factors
       max_h: Usize = 1
       max_v: Usize = 1
+      blocks_per_mcu: U64 = 0
       ci: Usize = 0
       while ci < nf
         if !qvalid[comps[ci].qt_id.to_usize]
@@ -718,6 +725,7 @@ def decode(data: Slice[U8]) -> Result[Image, String]
         if comps[ci].v_samp.to_usize > max_v
           max_v = comps[ci].v_samp.to_usize
         end
+        blocks_per_mcu += comps[ci].h_samp.to_u64 * comps[ci].v_samp.to_u64
         ci += 1
       end
 
@@ -728,6 +736,13 @@ def decode(data: Slice[U8]) -> Result[Image, String]
       mcu_cols = (wu + mcu_w - 1) / mcu_w
       mcu_rows = (hu + mcu_h - 1) / mcu_h
       total_mcus = mcu_cols * mcu_rows
+
+      # Each 8x8 baseline block consumes at least 2 Huffman bits (1-bit DC + 1-bit AC EOB).
+      total_blocks = total_mcus.to_u64 * blocks_per_mcu
+      min_scan_bytes = (total_blocks + 3) / 4
+      if pos >= data.len or (data.len - pos).to_u64 < min_scan_bytes
+        return Result[Image, String].err("jpeg decode: truncated entropy-coded scan data")
+      end
 
       out_im = img.create_image(width, height)?
       dst = out_im.pixels.as_slice

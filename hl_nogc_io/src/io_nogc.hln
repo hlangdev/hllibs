@@ -12,6 +12,8 @@ extern "C" def c_fwrite(ptr: Ptr[U8], sz: Usize, nmemb: Usize, fp: Ptr[U8]) -> U
 extern "C" def c_fflush(fp: Ptr[U8]) -> I32 = "fflush"
 extern "C" def c_ferror(fp: Ptr[U8]) -> I32 = "ferror"
 extern "C" def c_clearerr(fp: Ptr[U8]) -> Void = "clearerr"
+extern "C" def c_fgetc(fp: Ptr[U8]) -> I32 = "fgetc"
+extern "C" def c_ungetc(ch: I32, fp: Ptr[U8]) -> I32 = "ungetc"
 extern "C" def c_fclose(fp: Ptr[U8]) -> I32 = "fclose"
 
 @[cfg(windows)]
@@ -616,6 +618,31 @@ struct SliceLineReader
       end
 
       if @start == 0 and @end_pos == @buf.len
+        # Buffer is full without a newline; probe one byte to distinguish exact-fit EOF/LF from an overlong line.
+        f = @file.fp
+        if f == nil
+          @failed = true
+          return nil
+        end
+        ch = c_fgetc(f)
+        if ch < 0
+          if c_ferror(f) != 0
+            @failed = true
+            return nil
+          end
+          @eof_seen = true
+          next
+        end
+        if ch == '\n'.to_i32
+          line_stop = @end_pos
+          if line_stop > 0 and @buf[line_stop - 1] == '\r'
+            line_stop -= 1
+          end
+          @start = 0
+          @end_pos = 0
+          return @buf.slice(0, line_stop)
+        end
+        _ = c_ungetc(ch, f)
         # Line exceeds caller scratch buffer capacity without allocation.
         return nil
       end
@@ -772,6 +799,8 @@ extern "C" def c_posix_socket(domain: I32, stype: I32, protocol: I32) -> I32 = "
 @[cfg(not(windows))]
 extern "C" def c_posix_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[U8], optlen: U32) -> I32 = "setsockopt"
 @[cfg(not(windows))]
+extern "C" def c_posix_getsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[I32], optlen: Ptr[U32]) -> I32 = "getsockopt"
+@[cfg(not(windows))]
 extern "C" def c_posix_bind(fd: I32, addr: Ptr[U8], addrlen: U32) -> I32 = "bind"
 @[cfg(not(windows))]
 extern "C" def c_posix_listen(fd: I32, backlog: I32) -> I32 = "listen"
@@ -791,6 +820,59 @@ extern "C" def c_posix_recvfrom(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, s
 extern "C" def c_posix_getsockname(fd: I32, addr: Ptr[U8], addrlen: Ptr[U32]) -> I32 = "getsockname"
 @[cfg(not(windows))]
 extern "C" def c_posix_close(fd: I32) -> I32 = "close"
+
+@[cfg(any(macos, freebsd))]
+extern "C" def c_posix_errno_loc() -> Ptr[I32] = "__error"
+@[cfg(all(not(windows), not(macos), not(freebsd)))]
+extern "C" def c_posix_errno_loc() -> Ptr[I32] = "__errno_location"
+
+@[cfg(not(windows))]
+@[repr(C)]
+priv struct PosixPollFd
+  fd: I32
+  events: I16
+  revents: I16
+end
+
+@[cfg(any(macos, freebsd))]
+extern "C" def c_posix_poll(fds: Ptr[PosixPollFd], nfds: U32, timeout: I32) -> I32 = "poll"
+@[cfg(all(not(windows), not(macos), not(freebsd)))]
+extern "C" def c_posix_poll(fds: Ptr[PosixPollFd], nfds: Usize, timeout: I32) -> I32 = "poll"
+
+@[cfg(not(windows))]
+const posix_eintr: I32 = 4
+@[cfg(not(windows))]
+const posix_pollout: I16 = 4
+
+@[cfg(not(windows))]
+@[nogc]
+def posix_is_eintr() -> Bool
+  c_posix_errno_loc().* == posix_eintr
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def posix_so_error() -> I32
+  0x1007
+end
+
+@[cfg(all(not(windows), not(macos), not(freebsd)))]
+@[nogc]
+def posix_so_error() -> I32
+  4
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def posix_poll_one(pfd: Ptr[PosixPollFd]) -> I32
+  c_posix_poll(pfd, 1, -1)
+end
+
+@[cfg(all(not(windows), not(macos), not(freebsd)))]
+@[nogc]
+def posix_poll_one(pfd: Ptr[PosixPollFd]) -> I32
+  c_posix_poll(pfd, 1, -1)
+end
 
 @[cfg(windows)]
 @[callconv("winapi")]
@@ -1083,19 +1165,19 @@ def posix_set_timeout_sockopt(fd: I32, ms: I64) -> Bool
 end
 
 @[cfg(windows)]
-g_nogc_wsa_ready: Bool = false
+g_nogc_wsa_ready: I32 = 0
 
 @[cfg(windows)]
 @[nogc]
 def ensure_wsa() -> Bool
-  if g_nogc_wsa_ready
+  if (&g_nogc_wsa_ready).atomic_load(1) != 0
     return true
   end
   wsa_buf = IoBuf512.zero()
   if c_wsa_startup(0x0202, &wsa_buf.b[0]) != 0
     return false
   end
-  g_nogc_wsa_ready = true
+  (&g_nogc_wsa_ready).atomic_store(1, 2)
   true
 end
 
@@ -1239,12 +1321,17 @@ def raw_sock_accept(h: I64) -> I64
   if h < 0
     return -1
   end
-  cfd = c_posix_accept(h.to_i32, nil, nil)
-  if cfd < 0
-    return -1
+  while true
+    cfd = c_posix_accept(h.to_i32, nil, nil)
+    if cfd >= 0
+      posix_apply_nosigpipe(cfd)
+      return cfd.to_i64
+    end
+    if !posix_is_eintr()
+      return -1
+    end
   end
-  posix_apply_nosigpipe(cfd)
-  cfd.to_i64
+  -1
 end
 
 @[cfg(windows)]
@@ -1272,7 +1359,31 @@ def raw_sock_connect_ipv4(h: I64, host_cstr: Ptr[U8], port: U16) -> Bool
   if !build_sockaddr_in(host_cstr, port, &sa.b[0])
     return false
   end
-  c_posix_connect(h.to_i32, &sa.b[0], 16) == 0
+  fd = h.to_i32
+  if c_posix_connect(fd, &sa.b[0], 16) == 0
+    return true
+  end
+  if !posix_is_eintr()
+    return false
+  end
+  # Interrupted blocking connect continues asynchronously; wait for writability and check SO_ERROR.
+  pfd = PosixPollFd.new(fd, posix_pollout, 0)
+  while true
+    prc = posix_poll_one(&pfd)
+    if prc > 0
+      break
+    end
+    if prc < 0 and posix_is_eintr()
+      next
+    end
+    return false
+  end
+  soerr: I32 = 0
+  solen: U32 = 4
+  if c_posix_getsockopt(fd, posix_sol_socket(), posix_so_error(), &soerr, &solen) != 0
+    return false
+  end
+  soerr == 0
 end
 
 @[cfg(windows)]
@@ -1322,7 +1433,14 @@ def raw_tcp_send(h: I64, ptr: Ptr[U8], len: Usize) -> Isize
   if h < 0
     return -1
   end
-  c_posix_send(h.to_i32, ptr, len, posix_send_nosigpipe_flags())
+  flags = posix_send_nosigpipe_flags()
+  while true
+    n = c_posix_send(h.to_i32, ptr, len, flags)
+    if n >= 0 or !posix_is_eintr()
+      return n
+    end
+  end
+  -1
 end
 
 @[cfg(windows)]
@@ -1348,7 +1466,13 @@ def raw_tcp_recv_flags(h: I64, ptr: Ptr[U8], len: Usize, flags: I32) -> Isize
   if h < 0
     return -1
   end
-  c_posix_recv(h.to_i32, ptr, len, flags)
+  while true
+    n = c_posix_recv(h.to_i32, ptr, len, flags)
+    if n >= 0 or !posix_is_eintr()
+      return n
+    end
+  end
+  -1
 end
 
 @[cfg(windows)]
@@ -1378,7 +1502,13 @@ def raw_udp_send_to_ipv4(h: I64, host_cstr: Ptr[U8], port: U16, src: Slice[U8]) 
   if !build_sockaddr_in(host_cstr, port, &sa.b[0])
     return -1
   end
-  c_posix_sendto(h.to_i32, src.ptr, src.len, 0, &sa.b[0], 16)
+  while true
+    n = c_posix_sendto(h.to_i32, src.ptr, src.len, 0, &sa.b[0], 16)
+    if n >= 0 or !posix_is_eintr()
+      return n
+    end
+  end
+  -1
 end
 
 @[cfg(windows)]
@@ -1407,7 +1537,13 @@ def raw_udp_recv_into(h: I64, dst: Slice[U8]) -> Isize
   if h < 0
     return -1
   end
-  c_posix_recvfrom(h.to_i32, dst.ptr, dst.len, 0, nil, nil)
+  while true
+    n = c_posix_recvfrom(h.to_i32, dst.ptr, dst.len, 0, nil, nil)
+    if n >= 0 or !posix_is_eintr()
+      return n
+    end
+  end
+  -1
 end
 
 @[cfg(windows)]

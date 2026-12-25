@@ -253,6 +253,15 @@ end
 
 # Benchmark hltensor byte-plane separation + hl-zip end-to-end (dtype_kind: 0=bf16, 1=fp16, 2=fp32).
 def run_plane_hlz_bench(data: Slice[U8], dtype_kind: I32, level: I32, threads: I32, min_iters: I32) -> Result[TensorCompStats, String]
+  if (dtype_kind == 0 or dtype_kind == 1) and (data.len & 1) != 0
+    return Result[TensorCompStats, String].err("BF16/FP16 input length must be a multiple of 2 bytes")
+  end
+  if dtype_kind == 2 and (data.len & 3) != 0
+    return Result[TensorCompStats, String].err("FP32 input length must be a multiple of 4 bytes")
+  end
+  if data.len == 0
+    return Result[TensorCompStats, String].ok(TensorCompStats.new(0, 0, 0, 0, 0, 0))
+  end
   cfg = codec.default_config(level, threads)
   pp = PlanePool.new(threads)
   defer pp.shutdown()
@@ -356,10 +365,10 @@ def run_plane_hlz_bench(data: Slice[U8], dtype_kind: I32, level: I32, threads: I
       else
         pp.fp32_split_inverse(dsl.ptr, data.len, out_buf.ptr)
       end
+      t3 = time.monotonic_ns()
       db.free_buf()
+      dec_ns += (t3 - t2)
     end
-    t3 = time.monotonic_ns()
-    dec_ns += (t3 - t2)
     dec_iters += 1
   end
 
@@ -466,6 +475,7 @@ def run_quant_matrix_suite(rows: Usize, cols: Usize, batch: Usize, threads: I32,
       src_buf = Heap.alloc_slice[U8](src_bytes)
       _ = pool_mt.quantize(src_mode, f32_w.ptr, aligned, src_buf.ptr)
 
+      _ = pool_1.repack(md, src_buf.ptr, aligned, q_buf.ptr)
       t0 = time.monotonic_ns()
       _ = pool_1.repack(md, src_buf.ptr, aligned, q_buf.ptr)
       q1_ns = time.monotonic_ns() - t0
@@ -476,6 +486,7 @@ def run_quant_matrix_suite(rows: Usize, cols: Usize, batch: Usize, threads: I32,
       qmt_ns = time.monotonic_ns() - t0
       Heap.free_slice(src_buf)
     else
+      _ = pool_1.quantize(md, f32_w.ptr, aligned, q_buf.ptr)
       t0 = time.monotonic_ns()
       _ = pool_1.quantize(md, f32_w.ptr, aligned, q_buf.ptr)
       q1_ns = time.monotonic_ns() - t0
@@ -822,16 +833,52 @@ def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBen
   end
   a_mat = Heap.alloc_slice[F32](mm_m * mm_k)
   b_mat = Heap.alloc_slice[F32](mm_k * mm_n)
+  b_t = Heap.alloc_slice[F32](mm_n * mm_k)
+  c_gpu = Heap.alloc_slice[F32](mm_m * mm_n)
+  c_ref = Heap.alloc_slice[F32](mm_m * mm_n)
   defer Heap.free_slice(a_mat)
   defer Heap.free_slice(b_mat)
+  defer Heap.free_slice(b_t)
+  defer Heap.free_slice(c_gpu)
+  defer Heap.free_slice(c_ref)
   fill_f32_synthetic(a_mat, mm_m * mm_k, 0x1122334455667788.to_u64)
   fill_f32_synthetic(b_mat, mm_k * mm_n, 0x8877665544332211.to_u64)
   ms_mm = gpu.matmul_f32_bench_ms(a_mat.ptr, b_mat.ptr, mm_m, mm_n, mm_k, warmup, runs)
-  if ms_mm > 0.0
+  if ms_mm > 0.0 and gpu.matmul_f32(a_mat.ptr, b_mat.ptr, c_gpu.ptr, mm_m, mm_n, mm_k)
+    # Compute CPU FP32 reference C = A * B via transposed B and multi-threaded GEMM
+    ki: Usize = 0
+    while ki < mm_k
+      nj: Usize = 0
+      while nj < mm_n
+        b_t[nj * mm_k + ki] = b_mat[ki * mm_n + nj]
+        nj += 1
+      end
+      ki += 1
+    end
+    ref_pool = QuantPool.new(fmt.detect_cpus())
+    ref_pool.gemm(hlt.gemv_mode_f32, b_t.ptr, b_t.ptr.as_ptr[U8], a_mat.ptr, c_ref.ptr, mm_m, mm_n, mm_k)
+    ref_pool.shutdown()
+    cm = hlt.compare_f32_tensors(c_ref.ptr, c_gpu.ptr, mm_m * mm_n)
+
+    # Measure real host-synchronized E2E upload + dispatch + readback latency
+    e2e_runs: U32 = 3
+    e2e_ns: I64 = 0
+    ei: U32 = 0
+    while ei < e2e_runs
+      et0 = time.monotonic_ns()
+      _ = gpu.matmul_f32(a_mat.ptr, b_mat.ptr, c_gpu.ptr, mm_m, mm_n, mm_k)
+      e2e_ns += time.monotonic_ns() - et0
+      ei += 1
+    end
+    e2e_ms = (e2e_ns.to_f64 / e2e_runs.to_f64) / 1000000.0
     bytes_mm = (mm_m * mm_k + mm_k * mm_n + mm_m * mm_n) * 4
     gbs = (bytes_mm.to_f64 / 1000000000.0) / (ms_mm / 1000.0)
+    e2e_gbs: F64 = 0.0
+    if e2e_ms > 0.0
+      e2e_gbs = (bytes_mm.to_f64 / 1000000000.0) / (e2e_ms / 1000.0)
+    end
     gflops = (2.0 * mm_m.to_f64 * mm_n.to_f64 * mm_k.to_f64 / 1000000000.0) / (ms_mm / 1000.0)
-    out.push(GpuBenchRow.new("GPU FP32 GEMM #{mm_m}x#{mm_n}x#{mm_k}", dev_name, bytes_mm, ms_mm, gbs, ms_mm, gbs, gflops, 1.0))
+    out.push(GpuBenchRow.new("GPU FP32 GEMM #{mm_m}x#{mm_n}x#{mm_k}", dev_name, bytes_mm, ms_mm, gbs, e2e_ms, e2e_gbs, gflops, cm.cosine_sim))
   end
 
   out

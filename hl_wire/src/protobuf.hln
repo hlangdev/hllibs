@@ -478,7 +478,6 @@ class PbMessage
         when .varint
           return f.u64_val
         else
-          return nil
         end
       end
     end
@@ -547,7 +546,6 @@ class PbMessage
         when .fixed32
           return f.u32_val
         else
-          return nil
         end
       end
     end
@@ -580,7 +578,6 @@ class PbMessage
         when .fixed64
           return f.u64_val
         else
-          return nil
         end
       end
     end
@@ -613,7 +610,6 @@ class PbMessage
         when .length_delimited
           return f.bytes_val
         else
-          return nil
         end
       end
     end

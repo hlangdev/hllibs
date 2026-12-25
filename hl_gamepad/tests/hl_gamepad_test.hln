@@ -12,6 +12,33 @@ import "lib" as gp
 import "evdev_linux" as evdev
 import "xinput_win" as xinput
 
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def test_posix_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def test_posix_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def test_posix_close(fd: I32) -> I32 = "close"
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def test_posix_pipe(fds: Ptr[I32]) -> I32
+  _ = fds
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def test_posix_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
+  _ = fd
+  _ = buf
+  _ = count
+  -1
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd")))]
+def test_posix_close(fd: I32) -> I32
+  _ = fd
+  -1
+end
+
 def push_evdev_raw(out: Array[U8], ev_type: U16, code: U16, val: I32) -> Void
   ev = evdev.EvdevInputEvent.new(100, 200, ev_type, code, val)
   raw = evdev.evdev_encode_event(ev)
@@ -794,4 +821,161 @@ def test_inputmap_repeat_overflow_nan_thresholds_and_mapping_edge_cases() -> Voi
   t.assert(!gp.decode_dualshock4_usb_report(empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by DS4 USB decoder")
   t.assert(!gp.decode_hid_generic_report(empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by generic HID decoder")
   t.assert(!gp.decode_hid_report(gp.HidReportKind.dualsense_usb, empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by decode_hid_report")
+end
+
+def test_hid_multi_report_edges_triggers_deadzones_mapping_and_evdev_cap() -> Void
+  # 1. Multiple HID reports arriving before poll() must preserve frame-level just_pressed/just_released edges.
+  mgr = gp.GamepadManager.new(4)
+  defer mgr.close()
+  _ = mgr.set_deadzone(0, gp.deadzone_none())
+
+  ds5_press_a = StaticArray[U8, 64].zero()
+  ds5_press_a[0] = 0x01
+  ds5_press_a[1] = 128
+  ds5_press_a[2] = 128
+  ds5_press_a[3] = 128
+  ds5_press_a[4] = 128
+  ds5_press_a[8] = 0x28 # hat neutral (8) + Cross (0x20 -> btn_a)
+
+  ds5_hold_a_plus_b = StaticArray[U8, 64].zero()
+  ds5_hold_a_plus_b[0] = 0x01
+  ds5_hold_a_plus_b[1] = 128
+  ds5_hold_a_plus_b[2] = 128
+  ds5_hold_a_plus_b[3] = 128
+  ds5_hold_a_plus_b[4] = 128
+  ds5_hold_a_plus_b[8] = 0x68 # hat neutral (8) + Cross (0x20) + Circle (0x40 -> btn_b)
+
+  ds5_idle = StaticArray[U8, 64].zero()
+  ds5_idle[0] = 0x01
+  ds5_idle[1] = 128
+  ds5_idle[2] = 128
+  ds5_idle[3] = 128
+  ds5_idle[4] = 128
+  ds5_idle[8] = 0x08
+
+  t.assert(mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5_press_a.as_slice), "feed first HID report (A)")
+  t.assert(mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5_hold_a_plus_b.as_slice), "feed second HID report (A+B) before poll")
+  mgr.poll()
+  st_f1 = mgr.state(0)
+  t.assert(st_f1.just_pressed(gp.btn_a), "multi-report HID preserves btn_a just_pressed")
+  t.assert(st_f1.just_pressed(gp.btn_b), "multi-report HID preserves btn_b just_pressed")
+
+  # Two release reports before next poll() must preserve just_released
+  t.assert(mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5_idle.as_slice), "feed first HID release report")
+  t.assert(mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5_idle.as_slice), "feed second HID release report before poll")
+  mgr.poll()
+  st_f2 = mgr.state(0)
+  t.assert(st_f2.just_released(gp.btn_a), "multi-report HID preserves btn_a just_released")
+  t.assert(st_f2.just_released(gp.btn_b), "multi-report HID preserves btn_b just_released")
+
+  # 2. BTN_TL2 / BTN_TR2 must not overwrite analog ABS_Z / ABS_RZ, while still working on digital-only slots.
+  mgr_trig = gp.GamepadManager.new(2)
+  defer mgr_trig.close()
+  _ = mgr_trig.set_deadzone(0, gp.deadzone_none())
+  _ = mgr_trig.set_deadzone(1, gp.deadzone_none())
+  _ = mgr_trig.set_abs_info(0, evdev.ev_abs_z, gp.make_abs_info(0, 255))
+  _ = mgr_trig.set_abs_info(0, evdev.ev_abs_rz, gp.make_abs_info(0, 255))
+
+  ev_analog = Array[U8].new()
+  push_evdev_raw(ev_analog, evdev.ev_abs, evdev.ev_abs_z, 128)
+  push_evdev_raw(ev_analog, evdev.ev_key, evdev.ev_btn_tl2, 1)
+  push_evdev_raw(ev_analog, evdev.ev_abs, evdev.ev_abs_rz, 64)
+  push_evdev_raw(ev_analog, evdev.ev_key, evdev.ev_btn_tr2, 0)
+  _ = mgr_trig.feed_evdev_bytes(0, ev_analog.as_slice)
+
+  ev_digital = Array[U8].new()
+  push_evdev_raw(ev_digital, evdev.ev_key, evdev.ev_btn_tl2, 1)
+  push_evdev_raw(ev_digital, evdev.ev_key, evdev.ev_btn_tr2, 1)
+  _ = mgr_trig.feed_evdev_bytes(1, ev_digital.as_slice)
+
+  mgr_trig.poll()
+  st_ana = mgr_trig.state(0)
+  t.assert((st_ana.lt - (128.0 / 255.0).to_f32).fabs() < 0.005.to_f32, "BTN_TL2 does not clobber analog ABS_Z trigger")
+  t.assert((st_ana.rt - (64.0 / 255.0).to_f32).fabs() < 0.005.to_f32, "BTN_TR2 does not clobber analog ABS_RZ trigger")
+  st_dig = mgr_trig.state(1)
+  t.assert((st_dig.lt - 1.0.to_f32).fabs() < 0.001.to_f32 and (st_dig.rt - 1.0.to_f32).fabs() < 0.001.to_f32, "digital-only BTN_TL2/TR2 still drive triggers")
+
+  # 3. DeadzoneConfig.apply_stick respects outer_threshold and radial unit-circle clamping when deadzone == 0.
+  dz_rad0 = gp.DeadzoneConfig.new(0.0.to_f32, 0.5.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, true)
+  sv_r = dz_rad0.apply_stick(0.25.to_f32, 0.0.to_f32)
+  t.assert((sv_r.x - 0.5.to_f32).fabs() < 0.001.to_f32, "use_radial with radial_deadzone=0 applies outer_threshold=0.5")
+  sv_diag = dz_rad0.apply_stick(1.0.to_f32, 1.0.to_f32)
+  diag_len = (sv_diag.x * sv_diag.x + sv_diag.y * sv_diag.y).sqrt()
+  t.assert((diag_len - 1.0.to_f32).fabs() < 0.001.to_f32, "use_radial with radial_deadzone=0 clamps diagonal to unit circle")
+
+  dz_ax0 = gp.DeadzoneConfig.new(0.0.to_f32, 0.5.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, false)
+  sv_a = dz_ax0.apply_stick(0.25.to_f32, -0.5.to_f32)
+  t.assert((sv_a.x - 0.5.to_f32).fabs() < 0.001.to_f32 and (sv_a.y + 1.0.to_f32).fabs() < 0.001.to_f32, "axial mode with 0 deadzone applies outer_threshold=0.5")
+
+  # 4. eval_source_digital matches half-axis + invert semantics (+a0~, -a0~) with eval_source_trigger.
+  m_opt = gp.parse_mapping_line("03000000111100002222000000010000,HalfInv,a:+a0~,b:-a1~,x:+a0,y:-a1,lefttrigger:+a0~,righttrigger:-a1~,")
+  t.assert(m_opt != nil, "parse half-axis inverted mapping")
+  if m_opt != nil
+    m = m_opt
+    axes = StaticArray[F32, 2].zero()
+    # Rest (0.0): +a0~ -> 1.0 (pressed), -a1~ -> 1.0 (pressed), +a0 -> false, -a1 -> false
+    axes[0] = 0.0.to_f32
+    axes[1] = 0.0.to_f32
+    st_m = gp.gamepad_state_empty()
+    gp.apply_raw_state(m, 0, axes.as_slice, 0, gp.deadzone_none(), &st_m)
+    t.assert(st_m.is_down(gp.btn_a) and st_m.lt > 0.9.to_f32, "+a0~ at 0.0 is pressed and matches trigger")
+    t.assert(st_m.is_down(gp.btn_b) and st_m.rt > 0.9.to_f32, "-a1~ at 0.0 is pressed and matches trigger")
+    t.assert(!st_m.is_down(gp.btn_x) and !st_m.is_down(gp.btn_y), "+a0/-a1 at 0.0 not pressed")
+
+    # Active half (+0.8 on a0, -0.8 on a1): +a0~ -> 0.2 (released), -a1~ -> 0.2 (released)
+    axes[0] = 0.8.to_f32
+    axes[1] = -0.8.to_f32
+    gp.apply_raw_state(m, 0, axes.as_slice, 0, gp.deadzone_none(), &st_m)
+    t.assert(!st_m.is_down(gp.btn_a) and st_m.lt < 0.3.to_f32, "+a0~ at +0.8 released and matches trigger")
+    t.assert(!st_m.is_down(gp.btn_b) and st_m.rt < 0.3.to_f32, "-a1~ at -0.8 released and matches trigger")
+    t.assert(st_m.is_down(gp.btn_x) and st_m.is_down(gp.btn_y), "+a0 at +0.8 and -a1 at -0.8 pressed")
+
+    # Opposite half (-0.8 on a0, +0.8 on a1): +a0~ -> 1.0 (pressed), -a1~ -> 1.0 (pressed)
+    axes[0] = -0.8.to_f32
+    axes[1] = 0.8.to_f32
+    gp.apply_raw_state(m, 0, axes.as_slice, 0, gp.deadzone_none(), &st_m)
+    t.assert(st_m.is_down(gp.btn_a) and st_m.lt > 0.9.to_f32, "+a0~ at -0.8 remains pressed")
+    t.assert(st_m.is_down(gp.btn_b) and st_m.rt > 0.9.to_f32, "-a1~ at +0.8 remains pressed")
+  end
+
+  # 5. evdev_read_events strictly respects max_events total cap on Linux/FreeBSD.
+  if Target.os == "linux" or Target.os == "freebsd"
+    fds = StaticArray[I32, 2].zero()
+    if test_posix_pipe(&fds[0]) == 0
+      raw_stream = Array[U8].new()
+      ei: I32 = 0
+      while ei < 10
+        push_evdev_raw(raw_stream, evdev.ev_key, evdev.ev_btn_south, ei)
+        ei += 1
+      end
+      _ = test_posix_write(fds[1], &raw_stream.as_slice[0], raw_stream.len)
+      _ = test_posix_close(fds[1])
+
+      match evdev.evdev_read_events(fds[0], 3)
+      when .ok(r1)
+        t.assert_eq_u64(r1.len.to_u64, 3, "evdev_read_events caps first read at max_events=3")
+        t.assert_eq_i64(r1[2].value.to_i64, 2, "evdev_read_events preserves order in first batch")
+      when .err(e)
+        t.fail("evdev_read_events batch 1 failed: #{e}")
+      end
+
+      match evdev.evdev_read_events(fds[0], 4)
+      when .ok(r2)
+        t.assert_eq_u64(r2.len.to_u64, 4, "evdev_read_events caps second read at max_events=4")
+        t.assert_eq_i64(r2[0].value.to_i64, 3, "evdev_read_events resumes at event 3")
+      when .err(e)
+        t.fail("evdev_read_events batch 2 failed: #{e}")
+      end
+
+      match evdev.evdev_read_events(fds[0], 64)
+      when .ok(r3)
+        t.assert_eq_u64(r3.len.to_u64, 3, "evdev_read_events drains remaining 3 events cleanly")
+        t.assert_eq_i64(r3[2].value.to_i64, 9, "evdev_read_events last event value == 9")
+      when .err(e)
+        t.fail("evdev_read_events batch 3 failed: #{e}")
+      end
+
+      _ = test_posix_close(fds[0])
+    end
+  end
 end

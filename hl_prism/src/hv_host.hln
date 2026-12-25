@@ -13,10 +13,36 @@ const hvhm_magic: U32 = 0x4856484D
 @[cfg(not(windows))] extern "C" def hvp_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
 @[cfg(not(windows))] extern "C" def hvp_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
 @[cfg(not(windows))] extern "C" def hvp_close(fd: I32) -> I32 = "close"
+@[cfg(not(windows))] extern "C" def hvp_fcntl(fd: I32, cmd: I32, ...) -> I32 = "fcntl"
+@[cfg(not(windows))] extern "C" def hvp_signal(sig: I32, handler: Usize) -> Usize = "signal"
 @[cfg(not(windows))] extern "C" def hvp_execv(p: Ptr[U8], argv: Ptr[Ptr[U8]]) -> I32 = "execv"
 @[cfg(not(windows))] extern "C" def hvp_setenv(name: Ptr[U8], val: Ptr[U8], ov: I32) -> I32 = "setenv"
 @[cfg(not(windows))] extern "C" def hvp_waitpid(pid: I32, st: Ptr[I32], opts: I32) -> I32 = "waitpid"
 @[cfg(not(windows))] extern "C" def hvp_exit(code: I32) -> Void = "_exit"
+@[cfg(linux)] extern "C" def hvp_errno_loc() -> Ptr[I32] = "__errno_location"
+@[cfg(any(macos, freebsd))] extern "C" def hvp_errno_loc() -> Ptr[I32] = "__error"
+
+const hvp_f_setfd: I32 = 2
+const hvp_fd_cloexec: I32 = 1
+const hvp_sigpipe: I32 = 13
+const hvp_sig_dfl: Usize = 0
+const hvp_sig_ign: Usize = 1
+const hvp_eintr: I32 = 4
+
+@[cfg(linux)]
+priv def hvp_last_errno() -> I32
+  hvp_errno_loc().*
+end
+
+@[cfg(any(macos, freebsd))]
+priv def hvp_last_errno() -> I32
+  hvp_errno_loc().*
+end
+
+@[cfg(not(any(linux, macos, freebsd)))]
+priv def hvp_last_errno() -> I32
+  0
+end
 
 @[repr(C)]
 struct HostConn
@@ -53,7 +79,13 @@ priv def write_all(fd: I32, buf: Ptr[U8], n: Usize) -> Bool
   sent: Usize = 0
   while sent < n
     w = hvp_write(fd, &buf[sent], n - sent)
-    if w <= 0
+    if w < 0
+      if hvp_last_errno() == hvp_eintr
+        next
+      end
+      return false
+    end
+    if w == 0
       return false
     end
     sent += w.to_usize
@@ -66,7 +98,13 @@ priv def read_all(fd: I32, buf: Ptr[U8], n: Usize) -> Bool
   got: Usize = 0
   while got < n
     r = hvp_read(fd, &buf[got], n - got)
-    if r <= 0
+    if r < 0
+      if hvp_last_errno() == hvp_eintr
+        next
+      end
+      return false
+    end
+    if r == 0
       return false
     end
     got += r.to_usize
@@ -76,6 +114,7 @@ end
 
 @[cfg(not(windows))]
 priv def posix_send_frame(conn: HostConn, msg_type: U32, data: Slice[U8]) -> Bool
+  _ = hvp_signal(hvp_sigpipe, hvp_sig_ign)
   hdr = StaticArray[U8, 16].zero()
   wr_u32_le(&hdr[0], 0, hvhm_magic)
   wr_u32_le(&hdr[0], 4, msg_type)
@@ -147,7 +186,13 @@ priv def posix_close_conn(conn: Ptr[HostConn]) -> I32
   end
   if conn.proc_handle > 0
     st: I32 = 0
-    _ = hvp_waitpid(conn.proc_handle.to_i32, &st, 0)
+    while true
+      wp = hvp_waitpid(conn.proc_handle.to_i32, &st, 0)
+      if wp < 0 and hvp_last_errno() == hvp_eintr
+        next
+      end
+      break
+    end
     conn.proc_handle = -1
   end
   0
@@ -194,6 +239,7 @@ end
 
 @[cfg(not(windows))]
 def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String]
+  _ = hvp_signal(hvp_sigpipe, hvp_sig_ign)
   to_child = StaticArray[I32, 2].zero()
   from_child = StaticArray[I32, 2].zero()
   if hvp_pipe(&to_child[0]) != 0
@@ -204,6 +250,13 @@ def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String
     _ = hvp_close(to_child[1])
     return result.Result[HostWorker, String].err("pipe failed")
   end
+  # Mark all pipe ends FD_CLOEXEC so concurrent or subsequent spawned workers
+  # never inherit sibling pipe descriptors across execv.
+  _ = hvp_fcntl(to_child[0], hvp_f_setfd, hvp_fd_cloexec)
+  _ = hvp_fcntl(to_child[1], hvp_f_setfd, hvp_fd_cloexec)
+  _ = hvp_fcntl(from_child[0], hvp_f_setfd, hvp_fd_cloexec)
+  _ = hvp_fcntl(from_child[1], hvp_f_setfd, hvp_fd_cloexec)
+
   rx_s = "#{to_child[0]}"
   tx_s = "#{from_child[1]}"
   wp_c = worker_path.cstr
@@ -221,8 +274,11 @@ def spawn(worker_path: String, arg1: String) -> result.Result[HostWorker, String
     return result.Result[HostWorker, String].err("fork failed")
   end
   if pid == 0
+    _ = hvp_signal(hvp_sigpipe, hvp_sig_dfl)
     _ = hvp_close(to_child[1])
     _ = hvp_close(from_child[0])
+    _ = hvp_fcntl(to_child[0], hvp_f_setfd, 0)
+    _ = hvp_fcntl(from_child[1], hvp_f_setfd, 0)
     _ = hvp_setenv("HV_HOST_RX_FD".cstr, rx_c, 1)
     _ = hvp_setenv("HV_HOST_TX_FD".cstr, tx_c, 1)
     if has_arg

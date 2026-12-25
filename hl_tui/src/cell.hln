@@ -310,11 +310,11 @@ def str_display_width(s: String) -> Usize
   total: Usize = 0
   while i < src.len
     if src[i] < 0x80
-      total += char_display_width(src[i].to_u32).to_usize
+      total += char_display_width(sanitize_cell_cp(src[i].to_u32)).to_usize
       i += 1
     else
       step = uni.decode_utf8_bytes(src.ptr, src.len, i)
-      total += char_display_width(step.cp).to_usize
+      total += char_display_width(sanitize_cell_cp(step.cp)).to_usize
       if step.size == 0
         i += 1
       else
@@ -507,26 +507,34 @@ class Buffer
     if w <= 0 or h <= 0
       return
     end
-    x0 = x
-    y0 = y
-    x1 = x + w
-    y1 = y + h
-    if x0 < 0
-      x0 = 0
+    x0_64 = x.to_i64
+    y0_64 = y.to_i64
+    x1_64 = x0_64 + w.to_i64
+    y1_64 = y0_64 + h.to_i64
+    if x0_64 < 0
+      x0_64 = 0
     end
-    if y0 < 0
-      y0 = 0
+    if y0_64 < 0
+      y0_64 = 0
     end
-    if x1 > @width
-      x1 = @width
+    if x1_64 > @width.to_i64
+      x1_64 = @width.to_i64
     end
-    if y1 > @height
-      y1 = @height
+    if y1_64 > @height.to_i64
+      y1_64 = @height.to_i64
     end
-    if x0 >= x1 or y0 >= y1
+    if x0_64 >= x1_64 or y0_64 >= y1_64
       return
     end
-    is_wide = !cell.wide_cont and char_display_width(sanitize_cell_cp(cell.ch)) == 2
+    x0 = x0_64.to_i32
+    y0 = y0_64.to_i32
+    x1 = x1_64.to_i32
+    y1 = y1_64.to_i32
+    fill_cell = cell
+    if fill_cell.wide_cont
+      fill_cell = cell_blank(fill_cell.style)
+    end
+    is_wide = char_display_width(sanitize_cell_cp(fill_cell.ch)) == 2
     ry = y0
     while ry < y1
       self.clear_orphan_at(x0, ry)
@@ -537,17 +545,17 @@ class Buffer
       if is_wide
         while rx < x1
           if rx + 1 < x1
-            @cells[self.cell_index(rx, ry)] = Cell { ch: cell.ch, style: cell.style, wide_cont: false }
-            @cells[self.cell_index(rx + 1, ry)] = cell_wide_cont(cell.style)
+            @cells[self.cell_index(rx, ry)] = Cell { ch: fill_cell.ch, style: fill_cell.style, wide_cont: false }
+            @cells[self.cell_index(rx + 1, ry)] = cell_wide_cont(fill_cell.style)
             rx += 2
           else
-            @cells[self.cell_index(rx, ry)] = cell_blank(cell.style)
+            @cells[self.cell_index(rx, ry)] = cell_blank(fill_cell.style)
             rx += 1
           end
         end
       else
         while rx < x1
-          @cells[self.cell_index(rx, ry)] = cell
+          @cells[self.cell_index(rx, ry)] = fill_cell
           rx += 1
         end
       end
@@ -818,6 +826,8 @@ def render_diff(prev: Buffer, curr: Buffer) -> String
         emit_codepoint(out, nc.ch)
         if nc_w == 2
           cur_x = x + 2
+        elsif nc_w == 0
+          cur_x = -1
         else
           cur_x = x + 1
         end

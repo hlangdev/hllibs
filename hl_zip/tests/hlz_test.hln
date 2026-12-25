@@ -7,6 +7,13 @@ import "../src/tans" as tans
 import "../src/lz" as lz
 import "../src/codec" as codec
 
+@[cfg(os = "linux")]
+extern "C" def hlz_test_mmap(addr: Ptr[Void]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8] = "mmap"
+@[cfg(os = "linux")]
+extern "C" def hlz_test_mprotect(addr: Ptr[Void], length: Usize, prot: I32) -> I32 = "mprotect"
+@[cfg(os = "linux")]
+extern "C" def hlz_test_munmap(addr: Ptr[Void], length: Usize) -> I32 = "munmap"
+
 def next_rng(state: Ptr[U64]) -> U8
   x = state.*
   x ^= x << 13
@@ -421,4 +428,69 @@ def test_lz_varint_and_overflow_bounds() -> Void
   bad_ext[23] = 0xFF.to_u8
   bad_ext[24] = 0xFF.to_u8
   test.assert(lz.lz_tans_decompress(bad_ext.ptr, 26, out.ptr, 64) != 0, "lz_tans_decompress rejects oversized ext_raw_len")
+
+  # Malformed lz_tans payload with num_seqs > orig_len / 3 and tANS RLE streams must reject before allocating
+  bad_seqs = Heap.alloc_slice[U8](37)
+  defer Heap.free_slice(bad_seqs)
+  i = 0
+  while i < 37
+    bad_seqs[i] = 0
+    i += 1
+  end
+  bad_seqs[0] = 26.to_u8 # tags tANS | off_bits | oc tANS
+  lz.lz_put_u32_le(bad_seqs.ptr, 1, 0x40000000.to_u32)  # num_seqs = 1 GiB
+  lz.lz_put_u32_le(bad_seqs.ptr, 13, 2)                 # tag_comp_len = 2
+  lz.lz_put_u32_le(bad_seqs.ptr, 21, 0x40000000.to_u32) # num_rep0 = 1 GiB
+  lz.lz_put_u32_le(bad_seqs.ptr, 25, 2)                 # oc_comp_len = 2
+  bad_seqs[33] = 1
+  bad_seqs[34] = 0
+  bad_seqs[35] = 1
+  bad_seqs[36] = 0
+  test.assert(lz.lz_tans_decompress(bad_seqs.ptr, 37, out.ptr, 10) != 0, "lz_tans_decompress rejects num_seqs > orig_len / 3")
+end
+
+@[cfg(os = "linux")]
+def check_lz_end_of_buffer_guarded(pat: String, level: I32) -> Void
+  # Place input flush against a PROT_NONE guard page so reading src[n] triggers SIGSEGV.
+  base = hlz_test_mmap(nil, 8192, 3, 0x22, -1, 0)
+  defer hlz_test_munmap(bitcast[Ptr[Void]](base), 8192)
+  _ = hlz_test_mprotect(bitcast[Ptr[Void]](base.offset(4096)), 4096, 0)
+  p = base.offset((4096 - pat.len).to_isize)
+  i: Usize = 0
+  while i < pat.len
+    p[i] = pat[i]
+    i += 1
+  end
+  dst = Heap.alloc_slice[U8](256)
+  dec = Heap.alloc_slice[U8](pat.len)
+  defer Heap.free_slice(dst)
+  defer Heap.free_slice(dec)
+  rc = lz.lz_tans_compress(p, pat.len, level, dst.ptr, dst.len)
+  if rc > 0
+    test.assert_eq_i64(lz.lz_tans_decompress(dst.ptr, rc.to_usize, dec.ptr, pat.len).to_i64, 0, "lz guarded decompress level=#{level}")
+    test.assert(slices_equal(pat.slice(0, pat.len), dec), "lz guarded roundtrip exact level=#{level}")
+  end
+end
+
+@[cfg(not(os = "linux"))]
+def check_lz_end_of_buffer_guarded(pat: String, level: I32) -> Void
+  dst = Heap.alloc_slice[U8](256)
+  dec = Heap.alloc_slice[U8](pat.len)
+  defer Heap.free_slice(dst)
+  defer Heap.free_slice(dec)
+  rc = lz.lz_tans_compress(pat.slice(0, pat.len).ptr, pat.len, level, dst.ptr, dst.len)
+  if rc > 0
+    test.assert_eq_i64(lz.lz_tans_decompress(dst.ptr, rc.to_usize, dec.ptr, pat.len).to_i64, 0, "lz end-of-buffer decompress level=#{level}")
+    test.assert(slices_equal(pat.slice(0, pat.len), dec), "lz end-of-buffer roundtrip exact level=#{level}")
+  end
+end
+
+def test_lz_end_of_buffer_no_overread() -> Void
+  # Repeated suffix at end of buffer exercises match_len == max_l across multiple hash-chain candidates.
+  s1 = "012345ABCDEFGHIJKL_X_ABCDEFGHIJKL_Y_ABCDEFGHIJKL"
+  s2 = "ABCDEFGHIJKLABCDEFGHIJKLABCDEFGHIJKLABCDEFGHIJKLABCDEFGHIJKLABCD"
+  check_lz_end_of_buffer_guarded(s1, 3)
+  check_lz_end_of_buffer_guarded(s1, 5)
+  check_lz_end_of_buffer_guarded(s2, 6)
+  check_lz_end_of_buffer_guarded(s2, 9)
 end

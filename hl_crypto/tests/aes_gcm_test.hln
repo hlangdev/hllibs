@@ -222,3 +222,42 @@ def test_aes_gcm_tamper_and_validation() -> Void
   t.assert(crypto.aes256_gcm_seal(key256.as_slice.slice(0, 16), iv.as_slice, pt.slice(0, pt.len), aad.slice(0, aad.len)).is_err, "16-byte key rejected for AES-256-GCM")
   t.assert(crypto.aes256_gcm_seal(key256.as_slice, iv.as_slice.slice(0, 11), pt.slice(0, pt.len), aad.slice(0, aad.len)).is_err, "11-byte nonce rejected")
 end
+
+def arr_to_static16(a: Array[U8]) -> StaticArray[U8, 16]
+  out = StaticArray[U8, 16].zero()
+  i: Usize = 0
+  while i < 16 and i < a.len
+    out[i] = a[i]
+    i += 1
+  end
+  out
+end
+
+def arr_to_static32(a: Array[U8]) -> StaticArray[U8, 32]
+  out = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32 and i < a.len
+    out[i] = a[i]
+    i += 1
+  end
+  out
+end
+
+def test_aes_block_fips197_ct_sbox() -> Void
+  # FIPS 197 Appendix B (AES-128)
+  k_b = arr_to_static16(gcm_hex("2b7e151628aed2a6abf7158809cf4f3c"))
+  p_b = arr_to_static16(gcm_hex("3243f6a8885a308d313198a2e0370734"))
+  c_b = aes_gcm.aes128_encrypt_block(k_b, p_b)
+  t.assert_eq_str(hex.encode(c_b.as_slice), "3925841d02dc09fbdc118597196a0b32", "FIPS 197 Appendix B AES-128")
+
+  # FIPS 197 Appendix C.1 (AES-128)
+  k_c1 = arr_to_static16(gcm_hex("000102030405060708090a0b0c0d0e0f"))
+  p_c = arr_to_static16(gcm_hex("00112233445566778899aabbccddeeff"))
+  c_c1 = aes_gcm.aes128_encrypt_block(k_c1, p_c)
+  t.assert_eq_str(hex.encode(c_c1.as_slice), "69c4e0d86a7b0430d8cdb78070b4c55a", "FIPS 197 Appendix C.1 AES-128")
+
+  # FIPS 197 Appendix C.3 (AES-256)
+  k_c3 = arr_to_static32(gcm_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+  c_c3 = aes_gcm.aes256_encrypt_block(k_c3, p_c)
+  t.assert_eq_str(hex.encode(c_c3.as_slice), "8ea2b7ca516745bfeafc49904b496089", "FIPS 197 Appendix C.3 AES-256")
+end

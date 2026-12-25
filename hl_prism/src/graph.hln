@@ -317,12 +317,13 @@ def first_dir_group(rel_path: String) -> String
   "(root)"
 end
 
-def parse_worker_result(resp: String) -> analyze.FileMetrics
+def parse_worker_result_ex(resp: String, out_in_block: Ptr[Bool]) -> analyze.FileMetrics
   edges = Array[analyze.RawEdge].new()
   total: I64 = 0
   code: I64 = 0
   comment: I64 = 0
   blank: I64 = 0
+  out_in_block.* = false
 
   lines = str.split(resp, 10)
   if lines.len > 0
@@ -344,6 +345,12 @@ def parse_worker_result(resp: String) -> analyze.FileMetrics
       if v3 != nil
         blank = v3
       end
+      if hdr.len >= 5
+        v4 = str.parse_i64(hdr[4])
+        if v4 != nil and v4 != 0
+          out_in_block.* = true
+        end
+      end
     end
   end
   i: Usize = 1
@@ -360,6 +367,11 @@ def parse_worker_result(resp: String) -> analyze.FileMetrics
   analyze.FileMetrics.new(total, code, comment, blank, edges)
 end
 
+def parse_worker_result(resp: String) -> analyze.FileMetrics
+  ignored_block = false
+  parse_worker_result_ex(resp, &ignored_block)
+end
+
 def analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I32, comment_kind: I32) -> analyze.FileMetrics?
   # Send in chunks of up to 56 KiB to stay safely inside HV's 64 KiB IPC frame cap.
   chunk_cap: Usize = 56000
@@ -367,6 +379,7 @@ def analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I3
   code: I64 = 0
   comment: I64 = 0
   blank: I64 = 0
+  in_block = false
   all_edges = Array[analyze.RawEdge].new()
 
   offset: Usize = 0
@@ -381,7 +394,7 @@ def analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I3
     else
       # Try to break cleanly on a newline to avoid splitting lines across chunks.
       k = end_pos
-      while k > offset + 1024
+      while k > offset
         if content[k - 1] == 10
           end_pos = k
           break
@@ -389,8 +402,18 @@ def analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I3
         k -= 1
       end
     end
-    chunk = content.slice(offset, end_pos).to_string
-    payload = "#{lang_id}|#{comment_kind}\n" + chunk
+    # Strip the single boundary newline when followed by another chunk so
+    # split(chunk_i, '\n') concatenates identically to split(content, '\n').
+    chunk_end = end_pos
+    if end_pos < content.len and chunk_end > offset and content[chunk_end - 1] == 10
+      chunk_end = end_pos - 1
+    end
+    chunk = content.slice(offset, chunk_end).to_string
+    ib_flag: I32 = 0
+    if in_block
+      ib_flag = 1
+    end
+    payload = "#{lang_id}|#{comment_kind}|#{ib_flag}\n" + chunk
     pb = payload.slice(0, payload.len)
     sr = worker.*.send(1, pb)
     match sr
@@ -407,7 +430,7 @@ def analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I3
       if frame.msg_type != 2
         return nil
       end
-      fm = parse_worker_result(frame.data.as_slice.to_string)
+      fm = parse_worker_result_ex(frame.data.as_slice.to_string, &in_block)
       total += fm.total_lines
       code += fm.code_lines
       comment += fm.comment_lines
@@ -670,12 +693,12 @@ def extract_build_targets(b_sys: String, content: String) -> Array[String]
   targets
 end
 
-def analyze_candidate(
+def analyze_candidate_tracked(
   cand: CandidateFile,
   catalog: Array[langs.LangDef],
   license_policy: String,
   worker: Ptr[hv_host.HostWorker],
-  use_hv: Bool
+  worker_alive: Ptr[Bool]
 ) -> WorkResult
   res = WorkResult.new()
   res.size_bytes = cand.size_bytes
@@ -721,11 +744,12 @@ def analyze_candidate(
 
   ldef = catalog[lang_id.to_usize]
   fm = analyze.FileMetrics.new(0, 0, 0, 0, Array[analyze.RawEdge].new())
-  if use_hv
+  if worker_alive.*
     hv_opt = analyze_via_hv(worker, content, lang_id, ldef.comment_kind)
     if hv_opt != nil
       fm = hv_opt
     else
+      worker_alive.* = false
       fm = analyze.analyze_source(content, lang_id, ldef.comment_kind)
     end
   else
@@ -744,7 +768,18 @@ def analyze_candidate(
   res
 end
 
-def run_worker_loop(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> Void
+def analyze_candidate(
+  cand: CandidateFile,
+  catalog: Array[langs.LangDef],
+  license_policy: String,
+  worker: Ptr[hv_host.HostWorker],
+  use_hv: Bool
+) -> WorkResult
+  alive = use_hv
+  analyze_candidate_tracked(cand, catalog, license_policy, worker, &alive)
+end
+
+def run_worker_loop(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], worker_alive: Ptr[Bool]) -> Void
   while true
     ctx.idx_mtx.lock()
     idx = ctx.next_idx
@@ -755,13 +790,13 @@ def run_worker_loop(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: 
     if idx >= ctx.candidates.len
       return
     end
-    ctx.results[idx] = analyze_candidate(ctx.candidates[idx], ctx.catalog, ctx.license_policy, worker, use_hv)
+    ctx.results[idx] = analyze_candidate_tracked(ctx.candidates[idx], ctx.catalog, ctx.license_policy, worker, worker_alive)
   end
 end
 
-def spawn_batch_worker(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> thread.Thread
+def spawn_batch_worker(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], worker_alive: Ptr[Bool]) -> thread.Thread
   thread.spawn(fn() -> Void do
-    run_worker_loop(ctx, worker, use_hv)
+    run_worker_loop(ctx, worker, worker_alive)
   end)
 end
 
@@ -1050,7 +1085,8 @@ def scan_repository_ex(root_path: String, license_policy: String, use_hv_request
   # Pre-spawn HV dual-plane sandbox workers sequentially on the main thread before spawning
   # worker threads so fork() never runs concurrently with other active threads.
   workers = StaticArray[hv_host.HostWorker, 64].zero()
-  worker_ok = StaticArray[Bool, 64].zero()
+  worker_spawned = StaticArray[Bool, 64].zero()
+  worker_alive = StaticArray[Bool, 64].zero()
   spawned_hv: I32 = 0
   if want_hv
     wi: I32 = 0
@@ -1059,10 +1095,12 @@ def scan_repository_ex(root_path: String, license_policy: String, use_hv_request
       match sr
       when .ok(w)
         workers[wi.to_usize] = w
-        worker_ok[wi.to_usize] = true
+        worker_spawned[wi.to_usize] = true
+        worker_alive[wi.to_usize] = true
         spawned_hv += 1
       when .err(_)
-        worker_ok[wi.to_usize] = false
+        worker_spawned[wi.to_usize] = false
+        worker_alive[wi.to_usize] = false
         break
       end
       wi += 1
@@ -1076,7 +1114,7 @@ def scan_repository_ex(root_path: String, license_policy: String, use_hv_request
   if jobs <= 1 or candidates.len == 0
     ci: Usize = 0
     while ci < candidates.len
-      results[ci] = analyze_candidate(candidates[ci], report.catalog, report.license_policy, &workers[0], worker_ok[0])
+      results[ci] = analyze_candidate_tracked(candidates[ci], report.catalog, report.license_policy, &workers[0], &worker_alive[0])
       ci += 1
     end
   else
@@ -1088,7 +1126,7 @@ def scan_repository_ex(root_path: String, license_policy: String, use_hv_request
     threads = Array[thread.Thread].new()
     ti: I32 = 0
     while ti < active_jobs
-      threads.push(spawn_batch_worker(ctx, &workers[ti.to_usize], worker_ok[ti.to_usize]))
+      threads.push(spawn_batch_worker(ctx, &workers[ti.to_usize], &worker_alive[ti.to_usize]))
       ti += 1
     end
     ji: Usize = 0
@@ -1102,12 +1140,15 @@ def scan_repository_ex(root_path: String, license_policy: String, use_hv_request
   # Shut down pre-spawned HV workers cleanly on the main thread.
   wc: I32 = 0
   while wc < 64
-    if worker_ok[wc.to_usize]
-      end_s = "END"
-      _ = workers[wc.to_usize].send(99, end_s.slice(0, end_s.len))
-      _ = workers[wc.to_usize].recv()
+    if worker_spawned[wc.to_usize]
+      if worker_alive[wc.to_usize]
+        end_s = "END"
+        _ = workers[wc.to_usize].send(99, end_s.slice(0, end_s.len))
+        _ = workers[wc.to_usize].recv()
+      end
       _ = workers[wc.to_usize].close()
-      worker_ok[wc.to_usize] = false
+      worker_spawned[wc.to_usize] = false
+      worker_alive[wc.to_usize] = false
     end
     wc += 1
   end

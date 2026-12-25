@@ -156,3 +156,119 @@ def test_ml_dsa_hedged_and_validation() -> Void
     t.assert(!ml_dsa.ml_dsa_87_verify(short.as_slice, msg, short.as_slice, empty_ctx), "reject short pk/sig")
   end
 end
+
+def ref_decompose(r: I32, gamma2: I32) -> ml_dsa.MlDsaSplit
+  alpha = 2 * gamma2
+  rem = r % alpha
+  r0 = rem
+  if rem > gamma2
+    r0 = rem - alpha
+  end
+  if (r - r0) == 8380416
+    ml_dsa.MlDsaSplit { hi: 0, lo: r0 - 1 }
+  else
+    ml_dsa.MlDsaSplit { hi: (r - r0) / alpha, lo: r0 }
+  end
+end
+
+def test_ml_dsa_sk_validation_and_decompose_ct() -> Void
+  seed = make_seed32()
+  empty_ctx = "".slice(0, 0)
+  msg_s = "sk coefficient check"
+  msg = msg_s.slice(0, msg_s.len)
+
+  # Out-of-range s1 and s2 coefficients in ML-DSA-44 (eta=2, max packed=4) and ML-DSA-65 (eta=4, max packed=8)
+  match ml_dsa.ml_dsa_44_keygen_from_seed(seed.as_slice)
+  when .err(e)
+    t.fail("ml_dsa_44_keygen_from_seed failed: " + e)
+  when .ok(kp44)
+    bad_s1 = Array[U8].new()
+    i: Usize = 0
+    while i < kp44.secret_key.len
+      bad_s1.push(kp44.secret_key[i])
+      i += 1
+    end
+    bad_s1[128] = 0xFF
+    s1_err = false
+    match ml_dsa.ml_dsa_44_sign_deterministic(bad_s1.as_slice, msg, empty_ctx)
+    when .err(_)
+      s1_err = true
+    when .ok(_)
+      s1_err = false
+    end
+    t.assert(s1_err, "ML-DSA-44 rejects corrupted s1 coefficient > 2*eta")
+
+    bad_s2 = Array[U8].new()
+    i = 0
+    while i < kp44.secret_key.len
+      bad_s2.push(kp44.secret_key[i])
+      i += 1
+    end
+    bad_s2[128 + 4 * 96] = 0xFF
+    s2_err = false
+    match ml_dsa.ml_dsa_44_sign_deterministic(bad_s2.as_slice, msg, empty_ctx)
+    when .err(_)
+      s2_err = true
+    when .ok(_)
+      s2_err = false
+    end
+    t.assert(s2_err, "ML-DSA-44 rejects corrupted s2 coefficient > 2*eta")
+  end
+
+  match ml_dsa.ml_dsa_65_keygen_from_seed(seed.as_slice)
+  when .err(e)
+    t.fail("ml_dsa_65_keygen_from_seed failed: " + e)
+  when .ok(kp65)
+    bad_s1 = Array[U8].new()
+    i: Usize = 0
+    while i < kp65.secret_key.len
+      bad_s1.push(kp65.secret_key[i])
+      i += 1
+    end
+    bad_s1[128] = 0xFF
+    s1_err = false
+    match ml_dsa.ml_dsa_65_sign_deterministic(bad_s1.as_slice, msg, empty_ctx)
+    when .err(_)
+      s1_err = true
+    when .ok(_)
+      s1_err = false
+    end
+    t.assert(s1_err, "ML-DSA-65 rejects corrupted s1 coefficient > 2*eta")
+  end
+
+  # Verify constant-time decompose matches FIPS 204 reference across boundaries for both gamma2 values
+  gammas = [95232.to_i32, 261888]
+  gi: Usize = 0
+  while gi < gammas.len
+    g2 = gammas[gi]
+    probes = [
+      0.to_i32, 1, 127, 128,
+      g2 - 1, g2, g2 + 1,
+      2 * g2 - 1, 2 * g2, 2 * g2 + 1,
+      4190207, 4190208, 4190209,
+      8380417 - g2 - 2, 8380417 - g2 - 1, 8380417 - g2, 8380417 - g2 + 1,
+      8380415, 8380416
+    ]
+    pi: Usize = 0
+    while pi < probes.len
+      r = probes[pi]
+      got = ml_dsa.decompose(r, g2)
+      exp = ref_decompose(r, g2)
+      t.assert_eq_i64(got.hi.to_i64, exp.hi.to_i64, "decompose hi match")
+      t.assert_eq_i64(got.lo.to_i64, exp.lo.to_i64, "decompose lo match")
+      pi += 1
+    end
+    gi += 1
+  end
+
+  # Verify branchless power2round boundaries
+  p_probes = [0.to_i32, 1, 4095, 4096, 4097, 8191, 8192, 8380415, 8380416]
+  ppi: Usize = 0
+  while ppi < p_probes.len
+    r = p_probes[ppi]
+    sp = ml_dsa.power2round(r)
+    t.assert_eq_i64((sp.hi * 8192 + sp.lo).to_i64, r.to_i64, "power2round reconstruction")
+    t.assert(sp.lo >= -4095 and sp.lo <= 4096, "power2round r0 range")
+    ppi += 1
+  end
+end

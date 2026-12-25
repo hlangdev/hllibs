@@ -272,6 +272,8 @@ struct CocoaWindow
   sel_release: Ptr[U8]?
   sel_close: Ptr[U8]?
   sel_is_visible: Ptr[U8]?
+  sel_is_miniaturized: Ptr[U8]?
+  sel_is_hidden: Ptr[U8]?
   sel_is_key_window: Ptr[U8]?
   sel_bounds: Ptr[U8]?
   sel_backing_scale: Ptr[U8]?
@@ -285,6 +287,7 @@ struct CocoaWindow
   sel_key_code: Ptr[U8]?
   sel_modifier_flags: Ptr[U8]?
   sel_characters: Ptr[U8]?
+  sel_characters_ignoring_mods: Ptr[U8]?
   sel_utf8_string: Ptr[U8]?
   sel_location_in_window: Ptr[U8]?
   sel_delta_x: Ptr[U8]?
@@ -739,6 +742,20 @@ def cocoa_window_get_clipboard(w: Ptr[CocoaWindow], out: Ptr[U8], cap: Usize) ->
               cb[n] = 0
               w.clipboard_len = n
             end
+          else
+            w.clipboard_len = 0
+            cb_clr_opt = w.clipboard_buf
+            if cb_clr_opt != nil
+              cb_clr: Ptr[U8] = cb_clr_opt
+              cb_clr[0] = 0
+            end
+          end
+        else
+          w.clipboard_len = 0
+          cb_clr_opt = w.clipboard_buf
+          if cb_clr_opt != nil
+            cb_clr: Ptr[U8] = cb_clr_opt
+            cb_clr[0] = 0
           end
         end
       end
@@ -827,6 +844,39 @@ end
 
 @[cfg(macos)]
 @[nogc]
+def cocoa_window_really_closed(w: Ptr[CocoaWindow]) -> Bool
+  if cocoa_msg_bool(w, w.ns_window, w.sel_is_visible)
+    return false
+  end
+  if cocoa_msg_bool(w, w.ns_window, w.sel_is_miniaturized)
+    return false
+  end
+  if w.ns_app != nil and cocoa_msg_bool(w, w.ns_app, w.sel_is_hidden)
+    return false
+  end
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_handle_mouse_button(w: Ptr[CocoaWindow], ev_p: Ptr[U8], btn: MouseButton, down: Bool) -> Void
+  if !w.pointer_locked
+    pt = cocoa_msg_point(w, ev_p, w.sel_location_in_window)
+    mx = pt.x.to_i32
+    my = w.height - 1 - pt.y.to_i32
+    inside = (mx >= 0 and mx < w.width and my >= 0 and my < w.height)
+    w.input.mouse_inside = inside
+    if down and !inside
+      return
+    end
+    win_input_set_pos(&w.input, mx, my)
+  end
+  win_input_set_button(&w.input, btn, down)
+  w.needs_redraw = true
+end
+
+@[cfg(macos)]
+@[nogc]
 def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
   app_opt = w.ns_app
   next_sel_opt = w.sel_next_event
@@ -837,8 +887,8 @@ def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
 
   pool = cocoa_pool_push(w)
 
-  # Check whether the user closed the window
-  if !cocoa_msg_bool(w, w.ns_window, w.sel_is_visible)
+  # Check whether the user closed the window (minimized or Cmd+H hidden windows remain open)
+  if cocoa_window_really_closed(w)
     w.closed = true
     cocoa_pool_pop(w, pool)
     return false
@@ -898,14 +948,11 @@ def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
     forward = true
 
     if ev_type == cocoa_ev_left_mouse_down or ev_type == cocoa_ev_left_mouse_up
-      win_input_set_button(&w.input, MouseButton.left, ev_type == cocoa_ev_left_mouse_down)
-      w.needs_redraw = true
+      cocoa_handle_mouse_button(w, ev_p, MouseButton.left, ev_type == cocoa_ev_left_mouse_down)
     elsif ev_type == cocoa_ev_right_mouse_down or ev_type == cocoa_ev_right_mouse_up
-      win_input_set_button(&w.input, MouseButton.right, ev_type == cocoa_ev_right_mouse_down)
-      w.needs_redraw = true
+      cocoa_handle_mouse_button(w, ev_p, MouseButton.right, ev_type == cocoa_ev_right_mouse_down)
     elsif ev_type == cocoa_ev_other_mouse_down or ev_type == cocoa_ev_other_mouse_up
-      win_input_set_button(&w.input, MouseButton.middle, ev_type == cocoa_ev_other_mouse_down)
-      w.needs_redraw = true
+      cocoa_handle_mouse_button(w, ev_p, MouseButton.middle, ev_type == cocoa_ev_other_mouse_down)
     elsif ev_type == cocoa_ev_mouse_moved or ev_type == cocoa_ev_left_mouse_dragged or \
           ev_type == cocoa_ev_right_mouse_dragged or ev_type == cocoa_ev_other_mouse_dragged
       if w.pointer_locked
@@ -954,6 +1001,29 @@ def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
         ek = win_macos_vk_to_edit_key(kc)
         if ek != EditKey.none
           win_input_press_key(&w.input, ek)
+        elsif w.input.ctrl_down or w.input.super_down
+          recorded = false
+          chars_im = cocoa_msg_ptr(w, ev_p, w.sel_characters_ignoring_mods)
+          im_utf8_opt = cocoa_msg_ptr(w, chars_im, w.sel_utf8_string)
+          if im_utf8_opt != nil
+            im_utf8: Ptr[U8] = im_utf8_opt
+            if im_utf8[0] != 0 and im_utf8[1] == 0
+              ch = im_utf8[0]
+              if ch >= 1 and ch <= 26
+                ch = ch + 96
+              end
+              win_input_record_ctrl_key(&w.input, ch)
+              if w.input.ctrl_key != 0
+                recorded = true
+              end
+            end
+          end
+          if !recorded
+            wk = macos_vk_to_win_key(kc)
+            if wk >= 97 and wk <= 122
+              win_input_record_ctrl_key(&w.input, wk)
+            end
+          end
         else
           chars = cocoa_msg_ptr(w, ev_p, w.sel_characters)
           utf8_opt = cocoa_msg_ptr(w, chars, w.sel_utf8_string)
@@ -963,9 +1033,7 @@ def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
             while ulen < 64 and utf8[ulen] != 0
               ulen += 1
             end
-            if (w.input.ctrl_down or w.input.super_down) and ulen == 1
-              win_input_record_ctrl_key(&w.input, utf8[0])
-            elsif !w.input.ctrl_down and !w.input.super_down and ulen > 0
+            if ulen > 0
               # Skip AppKit Private Use Area function-key codes (U+F700..U+F8FF)
               is_pua = (ulen == 3 and utf8[0] == 0xEF and utf8[1] >= 0x9C and utf8[1] <= 0xA3)
               if !is_pua
@@ -1007,7 +1075,7 @@ def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
   end
 
   cocoa_msg_void(w, app_p, w.sel_update_windows)
-  if !cocoa_msg_bool(w, w.ns_window, w.sel_is_visible)
+  if cocoa_window_really_closed(w)
     w.closed = true
   end
 
@@ -1060,6 +1128,10 @@ end
 @[nogc]
 def cocoa_window_open_mode(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
   w.* = cocoa_window_empty()
+  if width <= 0 or height <= 0
+    w.closed = true
+    return false
+  end
   o_opt = ffi.open_cstr("/usr/lib/libobjc.A.dylib", 0)
   if o_opt == nil
     w.closed = true
@@ -1115,6 +1187,8 @@ def cocoa_window_open_mode(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, heig
   w.sel_release = cocoa_sel(w, "release")
   w.sel_close = cocoa_sel(w, "close")
   w.sel_is_visible = cocoa_sel(w, "isVisible")
+  w.sel_is_miniaturized = cocoa_sel(w, "isMiniaturized")
+  w.sel_is_hidden = cocoa_sel(w, "isHidden")
   w.sel_is_key_window = cocoa_sel(w, "isKeyWindow")
   w.sel_bounds = cocoa_sel(w, "bounds")
   w.sel_backing_scale = cocoa_sel(w, "backingScaleFactor")
@@ -1128,6 +1202,7 @@ def cocoa_window_open_mode(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, heig
   w.sel_key_code = cocoa_sel(w, "keyCode")
   w.sel_modifier_flags = cocoa_sel(w, "modifierFlags")
   w.sel_characters = cocoa_sel(w, "characters")
+  w.sel_characters_ignoring_mods = cocoa_sel(w, "charactersIgnoringModifiers")
   w.sel_utf8_string = cocoa_sel(w, "UTF8String")
   w.sel_location_in_window = cocoa_sel(w, "locationInWindow")
   w.sel_delta_x = cocoa_sel(w, "deltaX")

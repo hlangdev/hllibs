@@ -435,8 +435,11 @@ end
 @[nogc]
 def ed25519_public_key(seed: StaticArray[U8, 32]) -> StaticArray[U8, 32]
   sbuf = seed
+  defer hmac.secure_zero(sbuf.as_slice)
   h = sha512.hash_bytes(sbuf.as_slice)
+  defer hmac.secure_zero(h.as_slice)
   a = ed25519_clamp_scalar(h.as_slice)
+  defer hmac.secure_zero(a.as_slice)
   pk_pt = ge_scalarmult_base(a.as_slice)
   ge_pack(&pk_pt)
 end
@@ -446,6 +449,7 @@ def ed25519_public_key_slice(seed: Slice[U8]) -> Result[StaticArray[U8, 32], Str
     return Result[StaticArray[U8, 32], String].err("ed25519: seed must be 32 bytes")
   end
   arr = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(arr.as_slice)
   i: Usize = 0
   while i < 32
     arr[i] = seed[i]
@@ -474,8 +478,11 @@ end
 @[nogc]
 def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 64]
   sbuf = seed
+  defer hmac.secure_zero(sbuf.as_slice)
   h = sha512.hash_bytes(sbuf.as_slice)
+  defer hmac.secure_zero(h.as_slice)
   a = ed25519_clamp_scalar(h.as_slice)
+  defer hmac.secure_zero(a.as_slice)
   pk_pt = ge_scalarmult_base(a.as_slice)
   pk = ge_pack(&pk_pt)
 
@@ -484,7 +491,9 @@ def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 6
   st_r.update(h.as_slice.slice(32, 64))
   st_r.update(msg)
   r_hash = st_r.finish()
+  defer hmac.secure_zero(r_hash.as_slice)
   r = sc_reduce64(r_hash.as_slice)
+  defer hmac.secure_zero(r.as_slice)
 
   r_pt = ge_scalarmult_base(r.as_slice)
   r_bytes = ge_pack(&r_pt)
@@ -495,6 +504,7 @@ def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 6
   st_k.update(pk.as_slice)
   st_k.update(msg)
   k_hash = st_k.finish()
+  defer hmac.secure_zero(k_hash.as_slice)
   k = sc_reduce64(k_hash.as_slice)
 
   # S = (r + k * a) mod L
@@ -515,6 +525,7 @@ def ed25519_sign_slice(seed: Slice[U8], msg: Slice[U8]) -> Result[StaticArray[U8
     return Result[StaticArray[U8, 64], String].err("ed25519: seed must be 32 bytes")
   end
   arr = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(arr.as_slice)
   i: Usize = 0
   while i < 32
     arr[i] = seed[i]
@@ -523,7 +534,16 @@ def ed25519_sign_slice(seed: Slice[U8], msg: Slice[U8]) -> Result[StaticArray[U8
   Result[StaticArray[U8, 64], String].ok(ed25519_sign(arr, msg))
 end
 
-# Verifies an RFC 8032 pure Ed25519 signature.
+# Returns true if P lies in the small-order torsion subgroup ([8]P == identity).
+@[nogc]
+priv def ge_is_small_order(p: Ptr[GePoint]) -> Bool
+  p2 = ge_add(p, p)
+  p4 = ge_add(&p2, &p2)
+  p8 = ge_add(&p4, &p4)
+  fe_is_zero(&p8.x[0]) and fe_eq(&p8.y[0], &p8.z[0])
+end
+
+# Verifies an RFC 8032 pure Ed25519 signature (rejecting small-order public keys).
 @[nogc]
 def ed25519_verify(pubkey: Slice[U8], msg: Slice[U8], sig: Slice[U8]) -> Bool
   if pubkey.len != ed25519_public_key_len or sig.len != ed25519_signature_len
@@ -537,6 +557,9 @@ def ed25519_verify(pubkey: Slice[U8], msg: Slice[U8], sig: Slice[U8]) -> Bool
 
   a_pt = ge_identity()
   if !ge_unpack(&a_pt, pubkey)
+    return false
+  end
+  if ge_is_small_order(&a_pt)
     return false
   end
   r_pt = ge_identity()

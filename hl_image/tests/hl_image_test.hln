@@ -1055,3 +1055,93 @@ def test_bmp_bitfields_and_qoi_stream_validation() -> Void
   q_pad.push(1)
   t.assert(result.is_err(lib.decode_qoi(q_pad.as_slice)), "reject QOI trailing bytes before end marker")
 end
+
+def test_blend_over_precision_qoi_run_index_and_bounds() -> Void
+  # 1. Porter-Duff blend_over must never wrap channel values to 0 on white-over-white
+  sa_vals = [1.to_u8, 2, 7, 15, 64, 127, 128, 192, 254]
+  da_vals = [1.to_u8, 2, 7, 15, 64, 127, 128, 192, 254, 255]
+  si: Usize = 0
+  while si < sa_vals.len
+    di: Usize = 0
+    while di < da_vals.len
+      sa = sa_vals[si]
+      da = da_vals[di]
+      match lib.filled_image(1, 1, 255, 255, 255, da)
+      when .ok(dst)
+        match lib.filled_image(1, 1, 255, 255, 255, sa)
+        when .ok(src)
+          dst.blend_over(src, 0, 0)
+          px = dst.get_pixel(0, 0)
+          t.assert(px != nil and px.r == 255 and px.g == 255 and px.b == 255, "blend_over white-over-white stays 255")
+        when .err(e)
+          t.fail("blend_over src err: #{e}")
+        end
+      when .err(e)
+        t.fail("blend_over dst err: #{e}")
+      end
+      di += 1
+    end
+    si += 1
+  end
+
+  # 2. QOI_OP_RUN must insert the running pixel into the 64-entry hash index
+  # Stream: 3x1 RGBA image with QOI_OP_RUN(1) -> (0,0,0,255) into index[53],
+  #         QOI_OP_RGB(100,100,100) -> (100,100,100,255),
+  #         QOI_OP_INDEX(53) -> must recall (0,0,0,255)
+  q_run = Array[U8].new()
+  q_run.push('q'); q_run.push('o'); q_run.push('i'); q_run.push('f')
+  q_run.push(0); q_run.push(0); q_run.push(0); q_run.push(3)
+  q_run.push(0); q_run.push(0); q_run.push(0); q_run.push(1)
+  q_run.push(4); q_run.push(0)
+  q_run.push(0xC0) # QOI_OP_RUN length 1 -> initial (0, 0, 0, 255), hash = 53
+  q_run.push(0xFE); q_run.push(100); q_run.push(100); q_run.push(100)
+  q_run.push(53) # QOI_OP_INDEX(53)
+  zi: Usize = 0
+  while zi < 7
+    q_run.push(0)
+    zi += 1
+  end
+  q_run.push(1)
+  match lib.decode_qoi(q_run.as_slice)
+  when .ok(qimg)
+    p0 = qimg.get_pixel(0, 0)
+    p1 = qimg.get_pixel(1, 0)
+    p2 = qimg.get_pixel(2, 0)
+    t.assert(p0 != nil and p0 == image.rgba(0, 0, 0, 255), "QOI run pixel 0")
+    t.assert(p1 != nil and p1 == image.rgba(100, 100, 100, 255), "QOI rgb pixel 1")
+    t.assert(p2 != nil and p2 == image.rgba(0, 0, 0, 255), "QOI index(53) recalls run pixel 2")
+  when .err(e)
+    t.fail("QOI run index decode err: #{e}")
+  end
+
+  # 3. Oversized box_blur radius rejected cleanly on both single-thread and parallel paths
+  match lib.filled_image(4, 4, 50, 100, 150, 255)
+  when .ok(bsrc)
+    t.assert(result.is_err(bsrc.box_blur(0x80000000)), "box_blur rejects 0x80000000 radius")
+    t.assert(result.is_err(bsrc.box_blur(image.max_box_blur_radius() + 1)), "box_blur rejects radius > limit")
+    t.assert(result.is_err(bsrc.box_blur_parallel(0x80000000, 2)), "box_blur_parallel rejects 0x80000000 radius")
+  when .err(e)
+    t.fail("box_blur test image err: #{e}")
+  end
+
+  # 4. Tiny truncated 16384x16384 PNG (non-interlaced and Adam7) rejected before allocating 1 GiB image
+  empty = Array[U8].new()
+  tiny_raw = [0.to_u8]
+  bad_png = build_raw_png(16384, 16384, 6, empty.as_slice, empty.as_slice, tiny_raw.as_slice)
+  t.assert(result.is_err(lib.decode_png(bad_png.as_slice)), "truncated 16384x16384 PNG rejected without OOM")
+
+  bad_a7 = Array[U8].new()
+  bad_a7.push(137); bad_a7.push(80); bad_a7.push(78); bad_a7.push(71)
+  bad_a7.push(13); bad_a7.push(10); bad_a7.push(26); bad_a7.push(10)
+  ihdr_a7 = StaticArray[U8, 13].zero()
+  binary.put_u32_be(ihdr_a7.as_slice, 0, 16384)
+  binary.put_u32_be(ihdr_a7.as_slice, 4, 16384)
+  ihdr_a7[8] = 8
+  ihdr_a7[9] = 6
+  ihdr_a7[12] = 1
+  png.append_png_chunk(bad_a7, 'I', 'H', 'D', 'R', ihdr_a7.as_slice)
+  za7 = png.zlib_compress(tiny_raw.as_slice)
+  png.append_png_chunk(bad_a7, 'I', 'D', 'A', 'T', za7.as_slice)
+  png.append_png_chunk(bad_a7, 'I', 'E', 'N', 'D', empty.as_slice)
+  t.assert(result.is_err(lib.decode_png(bad_a7.as_slice)), "truncated 16384x16384 Adam7 PNG rejected without OOM")
+end

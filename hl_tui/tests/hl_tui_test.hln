@@ -9,6 +9,28 @@ import "std/str" as str
 import "std/test" as t
 import "lib" as tui
 
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_posix_openpt(flags: I32) -> I32 = "posix_openpt"
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_grantpt(fd: I32) -> I32 = "grantpt"
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_unlockpt(fd: I32) -> I32 = "unlockpt"
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_ptsname(fd: I32) -> Ptr[U8]? = "ptsname"
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+extern "C" def t_close(fd: I32) -> I32 = "close"
+
+@[cfg(os = "linux")]
+const t_o_rdwr_noctty: I32 = 2 | 256
+@[cfg(any(os = "freebsd", os = "macos"))]
+const t_o_rdwr_noctty: I32 = 2 | 0x20000
+@[cfg(not(any(os = "linux", os = "freebsd", os = "macos")))]
+const t_o_rdwr_noctty: I32 = 2
+
 def make_esc(rest: String) -> String
   b = io.ByteBuf.new()
   b.write_byte(0x1B)
@@ -1201,4 +1223,174 @@ def test_cpr_private_csi_split_ss3_utf8_wrap_width_and_text_input_ctrl() -> Void
   t.assert(!inp.handle_key(tui.key_char(0x1B)), "TextInputState rejects raw ESC")
   t.assert(!inp.handle_key(tui.key_char(0x7F)), "TextInputState rejects raw DEL")
   t.assert_eq_str(inp.text, "ab", "TextInputState text unchanged after rejected control chars")
+end
+
+def test_cell_wide_cont_fill_zw_diff_and_control_width() -> Void
+  st = tui.style_default()
+
+  # 1. Buffer.fill_rect normalizes wide_cont=true to blank cells
+  b1 = tui.Buffer.new(4, 1)
+  b1.fill_rect(0, 0, 4, 1, tui.Cell { ch: 32, style: st, wide_cont: true })
+  t.assert(!b1.get_cell(0, 0).wide_cont and !b1.get_cell(3, 0).wide_cont, "fill_rect normalizes wide_cont=true cells")
+  t.assert_eq_str(b1.line_text(0), "    ", "fill_rect wide_cont produces readable spaces")
+  t.assert(tui.render_full(b1).len > 0, "fill_rect wide_cont renders non-empty output")
+
+  # 2. render_diff emits explicit cursor move after zero-width cell so next cell does not overwrite col 0
+  prev = tui.Buffer.new(4, 1)
+  curr = tui.Buffer.new(4, 1)
+  curr.put_char(0, 0, 0x0301, st)
+  curr.put_char(1, 0, 'X'.to_u32, st)
+  diff = tui.render_diff(prev, curr)
+  t.assert(str.contains(diff, make_esc("[1;2H") + "X"), "render_diff repositions cursor after zero-width cell")
+
+  # 3. str_display_width matches sanitized control char width and prevents hbar label truncation
+  t.assert_eq_i64(tui.str_display_width("\tabc").to_i64, 4, "str_display_width counts sanitized tab as 1 col")
+  hb = tui.Buffer.new(12, 1)
+  items = [tui.HBarItem { label: "\tabc", value: 10.0, detail: "", color: tui.color_cyan() }]
+  tui.draw_hbar_chart(hb, tui.rect_new(0, 0, 12, 1), items, 10.0, 6, -1, 0)
+  t.assert(str.contains(hb.line_text(0), " abc "), "draw_hbar_chart preserves full label containing tab")
+end
+
+def test_csi_overflow_subparams_cpr_row1_and_pty_read_loop() -> Void
+  # 1. Unterminated overflowing CSI (>=64 bytes) is discarded without leaking literal keystrokes
+  long_csi = io.ByteBuf.new()
+  long_csi.write_byte(0x1B)
+  long_csi.write_byte('[')
+  k: I32 = 0
+  while k < 64
+    long_csi.write_byte('1')
+    k += 1
+  end
+  tm = tui.Terminal.new(-1, -1)
+  tm.push_input_bytes(long_csi.as_slice())
+  t.assert(tm.pop_pending_event() == nil, "overflowing unterminated CSI leaks zero events")
+
+  # 2. CSI with ':' subparameter separator (e.g. Kitty keyboard protocol) consumed cleanly
+  kitty = make_esc("[97;1:3u")
+  kevs = tui.parse_all_events(kitty.slice(0, kitty.len))
+  t.assert_eq_i64(kevs.len.to_i64, 0, "CSI with ':' subparameter emits zero leaked chars")
+  kres = tui.parse_key_sequence(kitty.slice(0, kitty.len))
+  t.assert(!kres.ok and kres.consumed == kitty.len, "CSI with ':' fully consumed")
+
+  # 3. Row-1 CPR with col > 16 rejected while valid Shift+F3 (\x1b[1;2R) still works
+  cpr_r1 = make_esc("[1;20R")
+  r_cpr = tui.parse_key_sequence(cpr_r1.slice(0, cpr_r1.len))
+  t.assert(!r_cpr.ok and r_cpr.consumed == cpr_r1.len, "row-1 CPR col 20 rejected as non-key")
+  sf3 = make_esc("[1;2R")
+  r_sf3 = tui.parse_key_sequence(sf3.slice(0, sf3.len))
+  t.assert(r_sf3.ok and r_sf3.event == tui.key_code(tui.KeyCode.f3, false, false, true), "Shift+F3 still decoded")
+
+  # 4. Real POSIX PTY test: >256-byte bracketed paste and ignored CPR followed by key in single read_event()
+  if Target.os == "linux" or Target.os == "freebsd" or Target.os == "macos"
+    mfd = t_posix_openpt(t_o_rdwr_noctty)
+    if mfd >= 0
+      defer t_close(mfd)
+      if t_grantpt(mfd) == 0 and t_unlockpt(mfd) == 0
+        sname_opt = t_ptsname(mfd)
+        if sname_opt != nil
+          sname: Ptr[U8] = sname_opt
+          sfd = t_open(sname, t_o_rdwr_noctty, 0)
+          if sfd >= 0
+            defer t_close(sfd)
+            pty_t = tui.Terminal.new(sfd, sfd)
+            t.assert(pty_t.enter_raw_mode(), "PTY enters raw mode")
+            defer pty_t.close()
+
+            paste = io.ByteBuf.new()
+            paste.write_str(make_esc("[200~"))
+            pi: I32 = 0
+            while pi < 300
+              paste.write_byte('A')
+              pi += 1
+            end
+            paste.write_str(make_esc("[201~"))
+            ps = paste.as_slice()
+            _ = t_write(mfd, ps.ptr, ps.len)
+            ev_p = pty_t.read_event()
+            t.assert(ev_p != nil, "read_event loops across 256B chunks to complete 300B paste")
+            if ev_p != nil
+              match ev_p
+              when .paste(txt)
+                t.assert_eq_i64(txt.len.to_i64, 300, "completed paste preserves all 300 bytes")
+              else
+                t.assert(false, "expected paste event from PTY")
+              end
+            end
+
+            # Ignored CPR followed by 'q' must skip CPR and return 'q' instead of nil
+            seq_q = make_esc("[10;20R") + "q"
+            qs = seq_q.slice(0, seq_q.len)
+            _ = t_write(mfd, qs.ptr, qs.len)
+            ev_q = pty_t.read_event()
+            t.assert(ev_q != nil, "read_event skips ignored CPR and returns following key")
+            if ev_q != nil
+              match ev_q
+              when .key(ke)
+                t.assert(ke == tui.key_char('q'.to_u32), "returned key after CPR is 'q'")
+              else
+                t.assert(false, "expected key 'q' after CPR")
+              end
+            end
+
+            t.assert(pty_t.leave_raw_mode(), "PTY leaves raw mode cleanly")
+            t.assert(!pty_t.raw_active, "raw_active cleared after successful tcsetattr")
+          end
+        end
+      end
+    end
+  end
+end
+
+def test_text_input_zw_cursor_and_narrow_markdown() -> Void
+  st = tui.style_default()
+  cur_st = tui.style_default().with_reverse(true)
+
+  # 1. draw_text_input preserves cursor highlight on zero-width combining codepoint
+  cb = io.ByteBuf.new()
+  cb.write_byte('a')
+  cb.write_byte(0xCC)
+  cb.write_byte(0x81)
+  cb.write_byte('b')
+  ti = tui.TextInputState.new(cb.to_string())
+  ti.cursor = 1
+  tb = tui.Buffer.new(6, 1)
+  tui.draw_text_input(tb, tui.rect_new(0, 0, 6, 1), ti, st, cur_st, true)
+  t.assert(tb.get_cell(1, 0).style == cur_st, "cursor highlight remains visible on combining mark")
+
+  cb2 = io.ByteBuf.new()
+  cb2.write_byte('a')
+  cb2.write_byte(0xCC)
+  cb2.write_byte(0x81)
+  ti2 = tui.TextInputState.new(cb2.to_string())
+  ti2.cursor = 1
+  tb2 = tui.Buffer.new(4, 1)
+  tui.draw_text_input(tb2, tui.rect_new(0, 0, 4, 1), ti2, st, cur_st, true)
+  t.assert(tb2.get_cell(1, 0).style == cur_st, "cursor highlight visible on trailing combining mark")
+
+  # 2. Narrow markdown fenced code blocks preserve wide CJK at width=3 and omit spurious blank at width=2
+  b_f3 = tui.Buffer.new(3, 4)
+  nf3 = tui.draw_markdown(b_f3, tui.rect_new(0, 0, 3, 4), "```\n中文\n```", 0, st, st, st)
+  t.assert_eq_i64(nf3.to_i64, 2, "width-3 fenced CJK wraps onto 2 lines without dropping glyphs")
+  t.assert_eq_i64(b_f3.get_cell(0, 0).ch.to_i64, 0x4E2D, "fenced width-3 row 0 has 中")
+  t.assert_eq_i64(b_f3.get_cell(0, 1).ch.to_i64, 0x6587, "fenced width-3 row 1 has 文")
+
+  b_f2 = tui.Buffer.new(2, 3)
+  nf2 = tui.draw_markdown(b_f2, tui.rect_new(0, 0, 2, 3), "```\nab\n```", 0, st, st, st)
+  t.assert_eq_i64(nf2.to_i64, 1, "width-2 fenced ASCII emits 1 line without leading blank")
+  t.assert_eq_str(b_f2.line_text(0), "ab", "width-2 fenced ASCII renders ab")
+
+  # 3. Narrow markdown bullet lists do not drop first ASCII or CJK glyphs
+  b_b1 = tui.Buffer.new(1, 5)
+  nb1 = tui.draw_markdown(b_b1, tui.rect_new(0, 0, 1, 5), "- abc", 0, st, st, st)
+  t.assert_eq_i64(nb1.to_i64, 4, "width-1 bullet '- abc' produces 4 visual lines")
+  t.assert_eq_str(b_b1.line_text(0), "•", "width-1 bullet row 0")
+  t.assert_eq_str(b_b1.line_text(1), "a", "width-1 bullet row 1 preserves 'a'")
+  t.assert_eq_str(b_b1.line_text(2), "b", "width-1 bullet row 2")
+  t.assert_eq_str(b_b1.line_text(3), "c", "width-1 bullet row 3")
+
+  b_b3 = tui.Buffer.new(3, 4)
+  nb3 = tui.draw_markdown(b_b3, tui.rect_new(0, 0, 3, 4), "- 中文", 0, st, st, st)
+  t.assert_eq_i64(nb3.to_i64, 3, "width-3 bullet '- 中文' produces 3 visual lines")
+  t.assert_eq_i64(b_b3.get_cell(0, 1).ch.to_i64, 0x4E2D, "width-3 bullet row 1 preserves 中")
+  t.assert_eq_i64(b_b3.get_cell(0, 2).ch.to_i64, 0x6587, "width-3 bullet row 2 preserves 文")
 end

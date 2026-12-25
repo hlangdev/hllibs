@@ -28,6 +28,9 @@ const cf_text: U32 = 1
 const cf_unicodetext: U32 = 13
 const gmem_moveable: U32 = 0x0002
 const cw_usedefault: I32 = -2147483648
+const htclient: U32 = 1
+const qs_allinput: U32 = 0x04FF
+const idc_arrow: Usize = 32512
 
 # Win32 messages
 const wm_destroy: U32 = 0x0002
@@ -36,6 +39,7 @@ const wm_setfocus: U32 = 0x0007
 const wm_killfocus: U32 = 0x0008
 const wm_paint: U32 = 0x000F
 const wm_close: U32 = 0x0010
+const wm_setcursor: U32 = 0x0020
 const wm_nccreate: U32 = 0x0081
 const wm_keydown: U32 = 0x0100
 const wm_keyup: U32 = 0x0101
@@ -169,6 +173,7 @@ struct Win32Window
   fn_show_cursor: Ptr[Void]?
   fn_load_cursor: Ptr[Void]?
   fn_set_cursor: Ptr[Void]?
+  fn_msg_wait: Ptr[Void]?
   fn_stretch_dibits: Ptr[Void]?
   fn_get_module_handle: Ptr[Void]?
   fn_global_alloc: Ptr[Void]?
@@ -176,6 +181,7 @@ struct Win32Window
   fn_global_lock: Ptr[Void]?
   fn_global_unlock: Ptr[Void]?
 
+  high_surrogate: U32
   clipboard_buf: Ptr[U8]?
   clipboard_len: Usize
   input: WinInput
@@ -217,22 +223,29 @@ def win32_is_available() -> Bool
 end
 
 @[nogc]
+def win32_cstr_len(s: Ptr[U8]) -> Usize
+  n: Usize = 0
+  while s[n] != 0
+    n += 1
+  end
+  n
+end
+
+@[nogc]
 def win32_recreate_buffer(w: Ptr[Win32Window], width: I32, height: I32) -> Bool
   if width <= 0 or height <= 0
     return false
   end
-  if w.pixels != nil
-    w32_free(w.pixels)
-    w.pixels = nil
+  total = width.to_u64 * height.to_u64
+  if total == 0 or total > 0x1FFFFFFF.to_u64
+    return false
   end
-  if w.clipboard_buf != nil
-    w32_free(w.clipboard_buf)
-    w.clipboard_buf = nil
-  end
-  w.clipboard_len = 0
-  raw = w32_calloc(width.to_usize * height.to_usize, 4)
+  raw = w32_calloc(total.to_usize, 4)
   if raw == nil
     return false
+  end
+  if w.pixels != nil
+    w32_free(w.pixels)
   end
   w.pixels = raw
   w.width = width
@@ -333,6 +346,7 @@ def win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> B
     return false
   elsif msg == wm_killfocus
     w.input.window_focused = false
+    w.high_surrogate = 0
     win_input_clear_keys_down(&w.input)
     w.input.shift_down = false
     w.input.ctrl_down = false
@@ -380,7 +394,22 @@ def win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> B
     end
     return true
   elsif msg == wm_char
-    cp = (wp & 0xFFFFFFFF).to_u32
+    cu = (wp & 0xFFFF).to_u32
+    if cu >= 0xD800 and cu <= 0xDBFF
+      w.high_surrogate = cu
+      return true
+    end
+    cp = cu
+    if cu >= 0xDC00 and cu <= 0xDFFF
+      if w.high_surrogate != 0
+        cp = 0x10000 + (((w.high_surrogate - 0xD800) << 10) | (cu - 0xDC00))
+        w.high_surrogate = 0
+      else
+        return true
+      end
+    else
+      w.high_surrogate = 0
+    end
     if !w.input.ctrl_down and cp >= 32 and cp != 127
       win_input_push_codepoint(&w.input, cp)
       w.needs_redraw = true
@@ -535,6 +564,10 @@ def win32_wnd_proc(hwnd: Ptr[U8]?, msg: U32, wp: U64, lp: I64) -> I64
   end
   if win_opt != nil
     w: Ptr[Win32Window] = win_opt
+    if msg == wm_setcursor and (lp & 0xFFFF) == htclient.to_i64
+      win32_apply_cursor(w, w.current_cursor)
+      return 1
+    end
     if win32_dispatch_message(w, msg, wp, lp)
       return 0
     end
@@ -578,6 +611,10 @@ def win32_apply_cursor(w: Ptr[Win32Window], shape: CursorShape) -> Void
     return
   end
   if shape == CursorShape.hidden or w.pointer_locked
+    if w.fn_set_cursor != nil
+      set_cur = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_set_cursor)
+      _ = set_cur(nil)
+    end
     win32_sync_cursor_visibility(w, true)
     return
   end
@@ -816,6 +853,20 @@ def win32_window_get_clipboard(w: Ptr[Win32Window], out: Ptr[U8], cap: Usize) ->
             w.clipboard_len = n
           end
           _ = gunlock(hmem)
+        else
+          w.clipboard_len = 0
+          cb_clr_opt = w.clipboard_buf
+          if cb_clr_opt != nil
+            cb_clr: Ptr[U8] = cb_clr_opt
+            cb_clr[0] = 0
+          end
+        end
+      else
+        w.clipboard_len = 0
+        cb_clr_opt = w.clipboard_buf
+        if cb_clr_opt != nil
+          cb_clr: Ptr[U8] = cb_clr_opt
+          cb_clr[0] = 0
         end
       end
       _ = close_cb()
@@ -888,6 +939,9 @@ end
 @[nogc]
 def win32_window_open_mode(w: Ptr[Win32Window], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
   w.* = win32_window_empty()
+  if width <= 0 or height <= 0
+    return false
+  end
   u_opt = ffi.open_cstr("user32.dll", 0)
   if u_opt == nil
     return false
@@ -909,22 +963,22 @@ def win32_window_open_mode(w: Ptr[Win32Window], title: Ptr[U8], width: I32, heig
   end
   w.kernel32 = k_opt
 
-  w.fn_register_class = w.user32.sym_cstr("RegisterClassExA")
-  w.fn_create_window = w.user32.sym_cstr("CreateWindowExA")
+  w.fn_register_class = w.user32.sym_cstr("RegisterClassExW")
+  w.fn_create_window = w.user32.sym_cstr("CreateWindowExW")
   w.fn_destroy_window = w.user32.sym_cstr("DestroyWindow")
   w.fn_show_window = w.user32.sym_cstr("ShowWindow")
-  w.fn_peek_message = w.user32.sym_cstr("PeekMessageA")
+  w.fn_peek_message = w.user32.sym_cstr("PeekMessageW")
   w.fn_translate_message = w.user32.sym_cstr("TranslateMessage")
-  w.fn_dispatch_message = w.user32.sym_cstr("DispatchMessageA")
-  w.fn_def_window_proc = w.user32.sym_cstr("DefWindowProcA")
+  w.fn_dispatch_message = w.user32.sym_cstr("DispatchMessageW")
+  w.fn_def_window_proc = w.user32.sym_cstr("DefWindowProcW")
   w.fn_get_dc = w.user32.sym_cstr("GetDC")
   w.fn_release_dc = w.user32.sym_cstr("ReleaseDC")
   w.fn_get_client_rect = w.user32.sym_cstr("GetClientRect")
   w.fn_get_window_rect = w.user32.sym_cstr("GetWindowRect")
   w.fn_adjust_window_rect = w.user32.sym_cstr("AdjustWindowRectEx")
   w.fn_client_to_screen = w.user32.sym_cstr("ClientToScreen")
-  w.fn_get_window_long_ptr = w.user32.sym_cstr("GetWindowLongPtrA")
-  w.fn_set_window_long_ptr = w.user32.sym_cstr("SetWindowLongPtrA")
+  w.fn_get_window_long_ptr = w.user32.sym_cstr("GetWindowLongPtrW")
+  w.fn_set_window_long_ptr = w.user32.sym_cstr("SetWindowLongPtrW")
   w.fn_set_window_pos = w.user32.sym_cstr("SetWindowPos")
   w.fn_get_system_metrics = w.user32.sym_cstr("GetSystemMetrics")
   w.fn_open_clipboard = w.user32.sym_cstr("OpenClipboard")
@@ -935,10 +989,11 @@ def win32_window_open_mode(w: Ptr[Win32Window], title: Ptr[U8], width: I32, heig
   w.fn_clip_cursor = w.user32.sym_cstr("ClipCursor")
   w.fn_set_cursor_pos = w.user32.sym_cstr("SetCursorPos")
   w.fn_show_cursor = w.user32.sym_cstr("ShowCursor")
-  w.fn_load_cursor = w.user32.sym_cstr("LoadCursorA")
+  w.fn_load_cursor = w.user32.sym_cstr("LoadCursorW")
   w.fn_set_cursor = w.user32.sym_cstr("SetCursor")
+  w.fn_msg_wait = w.user32.sym_cstr("MsgWaitForMultipleObjects")
   w.fn_stretch_dibits = w.gdi32.sym_cstr("StretchDIBits")
-  w.fn_get_module_handle = w.kernel32.sym_cstr("GetModuleHandleA")
+  w.fn_get_module_handle = w.kernel32.sym_cstr("GetModuleHandleW")
   w.fn_global_alloc = w.kernel32.sym_cstr("GlobalAlloc")
   w.fn_global_free = w.kernel32.sym_cstr("GlobalFree")
   w.fn_global_lock = w.kernel32.sym_cstr("GlobalLock")
@@ -961,12 +1016,25 @@ def win32_window_open_mode(w: Ptr[Win32Window], title: Ptr[U8], width: I32, heig
     w.hinstance = gmh(nil)
   end
 
+  cls_utf8: Ptr[U8] = "HlWinWindowClass"
+  cls_w = StaticArray[U16, 32].zero()
+  cls_n = win32_utf8_to_utf16(cls_utf8, win32_cstr_len(cls_utf8), &cls_w[0], 31)
+  cls_w[cls_n] = 0
+
+  title_w = StaticArray[U16, 512].zero()
+  title_n = win32_utf8_to_utf16(title, win32_cstr_len(title), &title_w[0], 511)
+  title_w[title_n] = 0
+
   wc = Win32WndClassExA.zero()
   wc.cb_size = 80
   wc.style = cs_owndc
   wc.lpfn_wnd_proc = bitcast[Ptr[U8]](&win32_wnd_proc)
   wc.h_instance = w.hinstance
-  wc.lpsz_class_name = "HlWinWindowClass"
+  if w.fn_load_cursor != nil
+    load_cur = bitcast[@[nogc] Fn(Ptr[U8]?, Usize) -> Ptr[U8]?](w.fn_load_cursor)
+    wc.h_cursor = load_cur(nil, idc_arrow)
+  end
+  wc.lpsz_class_name = bitcast[Ptr[U8]](&cls_w[0])
   reg_cls = bitcast[@[nogc] Fn(Ptr[Win32WndClassExA]) -> U16](w.fn_register_class)
   _ = reg_cls(&wc)
 
@@ -982,7 +1050,7 @@ def win32_window_open_mode(w: Ptr[Win32Window], title: Ptr[U8], width: I32, heig
   end
 
   create_win = bitcast[@[nogc] Fn(U32, Ptr[U8], Ptr[U8], U32, I32, I32, I32, I32, Ptr[U8]?, Ptr[U8]?, Ptr[U8]?, Ptr[U8]?) -> Ptr[U8]?](w.fn_create_window)
-  hwnd_opt = create_win(0, "HlWinWindowClass", title, ws_overlappedwindow | ws_visible, cw_usedefault, cw_usedefault, outer_w, outer_h, nil, nil, w.hinstance, bitcast[Ptr[U8]](w))
+  hwnd_opt = create_win(0, bitcast[Ptr[U8]](&cls_w[0]), bitcast[Ptr[U8]](&title_w[0]), ws_overlappedwindow | ws_visible, cw_usedefault, cw_usedefault, outer_w, outer_h, nil, nil, w.hinstance, bitcast[Ptr[U8]](w))
   if hwnd_opt == nil
     win32_window_close(w)
     return false
@@ -1056,7 +1124,6 @@ end
 
 @[nogc]
 def win32_pump_events(w: Ptr[Win32Window], timeout_ms: I32) -> Bool
-  _ = timeout_ms
   if !w.connected or w.fn_peek_message == nil or w.fn_translate_message == nil or w.fn_dispatch_message == nil
     return false
   end
@@ -1065,9 +1132,16 @@ def win32_pump_events(w: Ptr[Win32Window], timeout_ms: I32) -> Bool
   trans_msg = bitcast[@[nogc] Fn(Ptr[Win32Msg]) -> I32](w.fn_translate_message)
   disp_msg = bitcast[@[nogc] Fn(Ptr[Win32Msg]) -> I64](w.fn_dispatch_message)
   msg = Win32Msg.zero()
-  while peek_msg(&msg, nil, 0, 0, pm_remove) != 0
+  has_msg = peek_msg(&msg, nil, 0, 0, pm_remove) != 0
+  if !has_msg and timeout_ms > 0 and w.fn_msg_wait != nil
+    mw = bitcast[@[nogc] Fn(U32, Ptr[U8]?, I32, U32, U32) -> U32](w.fn_msg_wait)
+    _ = mw(0, nil, 0, timeout_ms.to_u32, qs_allinput)
+    has_msg = peek_msg(&msg, nil, 0, 0, pm_remove) != 0
+  end
+  while has_msg
     _ = trans_msg(&msg)
     _ = disp_msg(&msg)
+    has_msg = peek_msg(&msg, nil, 0, 0, pm_remove) != 0
   end
   !w.closed
 end

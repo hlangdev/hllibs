@@ -713,6 +713,97 @@ def has_crlf_or_nul(s: String) -> Bool
   false
 end
 
+priv def is_http_token_char(c: U8) -> Bool
+  is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+  if is_alnum
+    return true
+  end
+  c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or c == '^' or c == '_' or c == '`' or c == '|' or c == '~'
+end
+
+priv def is_valid_http_header_name(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    if !is_http_token_char(s[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def has_ctl_or_space(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b <= 32 or b >= 127
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def has_ctl_except_tab(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if (b < 32 and b != '\t') or b == 127
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def strip_ctl_and_space(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b > 32 and b < 127
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def split_strict_crlf_lines(raw: String) -> Result[Array[String], String]
+  if raw.len == 0
+    return Result[Array[String], String].err("empty HTTP handshake")
+  end
+  lines = Array[String].new()
+  line_start: Usize = 0
+  i: Usize = 0
+  while i < raw.len
+    c = raw[i]
+    if c == 0
+      return Result[Array[String], String].err("invalid NUL byte in HTTP handshake")
+    end
+    if c == '\n'
+      return Result[Array[String], String].err("bare LF in HTTP handshake")
+    end
+    if c == '\r'
+      if i + 1 < raw.len and raw[i + 1] == '\n'
+        lines.push(raw.slice(line_start, i).to_string)
+        i += 2
+        line_start = i
+        next
+      end
+      return Result[Array[String], String].err("bare CR in HTTP handshake")
+    end
+    i += 1
+  end
+  if line_start < raw.len
+    lines.push(raw.slice(line_start, raw.len).to_string)
+  end
+  Result[Array[String], String].ok(lines)
+end
+
 def format_upgrade_request_with(
   host_header: String,
   path: String,
@@ -721,8 +812,8 @@ def format_upgrade_request_with(
   extra_headers: String = "",
   enable_deflate: Bool = false
 ) -> Result[String, String]
-  if has_crlf_or_nul(host_header) or has_crlf_or_nul(path) or has_crlf_or_nul(client_key) or has_crlf_or_nul(protocol)
-    return Result[String, String].err("invalid control character in WebSocket upgrade request parameter")
+  if has_ctl_or_space(host_header) or has_ctl_or_space(path) or has_ctl_or_space(client_key) or has_ctl_except_tab(protocol)
+    return Result[String, String].err("invalid control or whitespace character in WebSocket upgrade request parameter")
   end
   target = path
   if target.len == 0
@@ -739,16 +830,23 @@ def format_upgrade_request_with(
     lines = str.split(extra_headers, '\n')
     li: Usize = 0
     while li < lines.len
-      hl = str.trim(lines[li])
-      if hl.len > 0
-        if has_crlf_or_nul(hl)
+      raw_ln = lines[li]
+      if raw_ln.len > 0 and raw_ln[raw_ln.len - 1] == '\r'
+        raw_ln = raw_ln.slice(0, raw_ln.len - 1).to_string
+      end
+      if str.trim(raw_ln).len > 0
+        if has_crlf_or_nul(raw_ln) or has_ctl_except_tab(raw_ln)
           return Result[String, String].err("invalid control character in extra header line")
         end
-        cpos = str.index_of(hl, ":")
+        cpos = str.index_of(raw_ln, ":")
         if cpos == nil or cpos == 0
-          return Result[String, String].err("malformed extra header line: '#{hl}'")
+          return Result[String, String].err("malformed extra header line: '#{raw_ln}'")
         end
-        req = req + "#{hl}\r\n"
+        hname = raw_ln.slice(0, cpos).to_string
+        if !is_valid_http_header_name(hname)
+          return Result[String, String].err("invalid extra header name: '#{hname}'")
+        end
+        req = req + "#{raw_ln}\r\n"
       end
       li += 1
     end
@@ -762,13 +860,16 @@ def format_upgrade_request(
   client_key: String,
   protocol: String = ""
 ) -> String
-  target = path
+  target = strip_ctl_and_space(path)
   if target.len == 0
     target = "/"
   end
-  req = "GET #{target} HTTP/1.1\r\nHost: #{host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{client_key}\r\nSec-WebSocket-Version: 13\r\n"
-  if protocol.len > 0
-    req = req + "Sec-WebSocket-Protocol: #{protocol}\r\n"
+  safe_host = strip_ctl_and_space(host_header)
+  safe_key = strip_ctl_and_space(client_key)
+  safe_proto = strip_crlf_or_nul(protocol)
+  req = "GET #{target} HTTP/1.1\r\nHost: #{safe_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{safe_key}\r\nSec-WebSocket-Version: 13\r\n"
+  if safe_proto.len > 0
+    req = req + "Sec-WebSocket-Protocol: #{safe_proto}\r\n"
   end
   req + "\r\n"
 end
@@ -837,19 +938,19 @@ def format_upgrade_response(accept_key: String, protocol: String = "", extension
 end
 
 def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String]
-  lines = str.split(raw_http, '\n')
+  lines = split_strict_crlf_lines(raw_http)?
   if lines.len == 0
     return Result[WsHandshakeRequest, String].err("empty WebSocket upgrade request")
   end
-  req_line = str.trim(lines[0])
-  parts = str.fields(req_line)
-  if parts.len < 3
+  req_line = lines[0]
+  parts = str.split(req_line, ' ')
+  if parts.len != 3 or parts[1].len == 0 or has_ctl_or_space(parts[1])
     return Result[WsHandshakeRequest, String].err("malformed HTTP request line")
   end
   if parts[0] != "GET"
     return Result[WsHandshakeRequest, String].err("WebSocket upgrade must use GET")
   end
-  if !str.starts_with(parts[2], "HTTP/1.1") and !str.starts_with(parts[2], "HTTP/2")
+  if parts[2] != "HTTP/1.1" and parts[2] != "HTTP/2" and parts[2] != "HTTP/2.0"
     return Result[WsHandshakeRequest, String].err("WebSocket upgrade requires HTTP/1.1")
   end
   target = parts[1]
@@ -857,24 +958,33 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
   hdrs = StrMap.new()
   i: Usize = 1
   while i < lines.len
-    line = str.trim(lines[i])
+    line = lines[i]
     if line.len == 0
       break
     end
     cpos = str.index_of(line, ":")
-    if cpos != nil
-      name = str.to_lower(str.trim(line.slice(0, cpos).to_string))
-      val = str.trim(line.slice(cpos + 1, line.len).to_string)
-      prev = hdrs.get(name)
-      if prev != nil
-        hdrs.set(name, prev + ", " + val)
-      else
-        hdrs.set(name, val)
-      end
+    if cpos == nil or cpos == 0
+      return Result[WsHandshakeRequest, String].err("malformed HTTP header line")
+    end
+    raw_name = line.slice(0, cpos).to_string
+    if !is_valid_http_header_name(raw_name)
+      return Result[WsHandshakeRequest, String].err("invalid HTTP header name")
+    end
+    name = str.to_lower(raw_name)
+    val = str.trim(line.slice(cpos + 1, line.len).to_string)
+    prev = hdrs.get(name)
+    if prev != nil
+      hdrs.set(name, prev + ", " + val)
+    else
+      hdrs.set(name, val)
     end
     i += 1
   end
 
+  host = str.trim(hdrs.get("host") ?? "")
+  if host.len == 0
+    return Result[WsHandshakeRequest, String].err("missing Host header")
+  end
   upg = hdrs.get("upgrade") ?? ""
   if str.to_lower(str.trim(upg)) != "websocket"
     return Result[WsHandshakeRequest, String].err("missing or invalid Upgrade: websocket header")
@@ -896,7 +1006,6 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
     return Result[WsHandshakeRequest, String].err("Sec-WebSocket-Key must decode to 16 bytes")
   end
 
-  host = hdrs.get("host") ?? ""
   proto = hdrs.get("sec-websocket-protocol") ?? ""
   ext = hdrs.get("sec-websocket-extensions") ?? ""
   Result[WsHandshakeRequest, String].ok(WsHandshakeRequest.new(target, host, skey, proto, hdrs, ext))
@@ -914,14 +1023,14 @@ def parse_upgrade_response_details(
   enforce_protocol: Bool,
   offered_deflate: Bool
 ) -> Result[WsUpgradeResponse, String]
-  lines = str.split(raw_http, '\n')
+  lines = split_strict_crlf_lines(raw_http)?
   if lines.len == 0
     return Result[WsUpgradeResponse, String].err("empty WebSocket upgrade response")
   end
-  status_line = str.trim(lines[0])
+  status_line = lines[0]
   valid_101 = false
-  if str.starts_with(status_line, "HTTP/1.1 101") or str.starts_with(status_line, "HTTP/1.0 101")
-    if status_line.len == 12 or status_line[12] == ' ' or status_line[12] == '\t'
+  if str.starts_with(status_line, "HTTP/1.1 101")
+    if status_line.len == 12 or status_line[12] == ' '
       valid_101 = true
     end
   end
@@ -932,20 +1041,25 @@ def parse_upgrade_response_details(
   hdrs = StrMap.new()
   i: Usize = 1
   while i < lines.len
-    line = str.trim(lines[i])
+    line = lines[i]
     if line.len == 0
       break
     end
     cpos = str.index_of(line, ":")
-    if cpos != nil
-      name = str.to_lower(str.trim(line.slice(0, cpos).to_string))
-      val = str.trim(line.slice(cpos + 1, line.len).to_string)
-      prev = hdrs.get(name)
-      if prev != nil
-        hdrs.set(name, prev + ", " + val)
-      else
-        hdrs.set(name, val)
-      end
+    if cpos == nil or cpos == 0
+      return Result[WsUpgradeResponse, String].err("malformed HTTP response header line")
+    end
+    raw_name = line.slice(0, cpos).to_string
+    if !is_valid_http_header_name(raw_name)
+      return Result[WsUpgradeResponse, String].err("invalid HTTP response header name")
+    end
+    name = str.to_lower(raw_name)
+    val = str.trim(line.slice(cpos + 1, line.len).to_string)
+    prev = hdrs.get(name)
+    if prev != nil
+      hdrs.set(name, prev + ", " + val)
+    else
+      hdrs.set(name, val)
     end
     i += 1
   end
@@ -1079,6 +1193,14 @@ def parse_ws_port(s: String) -> U16?
   if s.len == 0 or s.len > 5
     return nil
   end
+  pi: Usize = 0
+  while pi < s.len
+    ch = s[pi]
+    if ch < '0' or ch > '9'
+      return nil
+    end
+    pi += 1
+  end
   v = str.parse_u64(s)
   if v == nil
     return nil
@@ -1090,10 +1212,12 @@ def parse_ws_port(s: String) -> U16?
 end
 
 def parse_ws_url(raw: String) -> Result[WsUrl, String]
-  s = str.trim(raw)
+  if raw.len == 0
+    return Result[WsUrl, String].err("empty WebSocket URL")
+  end
   ci: Usize = 0
-  while ci < s.len
-    b = s[ci]
+  while ci < raw.len
+    b = raw[ci]
     if b <= 32 or b == 127
       return Result[WsUrl, String].err("invalid control or whitespace character in WebSocket URL")
     end
@@ -1102,6 +1226,7 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
     end
     ci += 1
   end
+  s = raw
   low = str.to_lower(s)
   use_tls = false
   rest = ""
@@ -1142,6 +1267,9 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
   if auth.len == 0
     return Result[WsUrl, String].err("empty host in WebSocket URL")
   end
+  if str.contains(auth, "@") or str.contains(auth, "\\")
+    return Result[WsUrl, String].err("invalid authority character in WebSocket URL")
+  end
 
   host = ""
   port = default_port
@@ -1151,6 +1279,9 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
       return Result[WsUrl, String].err("unclosed IPv6 bracket in URL")
     end
     host = auth.slice(1, cb).to_string
+    if str.contains(host, "[") or str.contains(host, "]")
+      return Result[WsUrl, String].err("invalid bracket character in IPv6 host in URL")
+    end
     after = auth.slice(cb + 1, auth.len).to_string
     if after.len > 0
       if after[0] != ':'
@@ -1173,6 +1304,9 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
       port = po
     else
       host = auth
+    end
+    if str.contains(host, "[") or str.contains(host, "]")
+      return Result[WsUrl, String].err("invalid bracket character in URL host")
     end
   end
   if host.len == 0
@@ -1226,6 +1360,7 @@ class WsConn
   last_pong_payload: Array[U8]
   pending_frames: Array[WsFrame]
   pending_head: Usize
+  pending_bytes: Usize
 
   def initialize(
     stream: TcpStream,
@@ -1251,6 +1386,7 @@ class WsConn
     @last_pong_payload = Array[U8].new()
     @pending_frames = Array[WsFrame].new()
     @pending_head = 0
+    @pending_bytes = 0
     i: Usize = 0
     while i < initial_rx.len
       @rx_buf.push(initial_rx[i])
@@ -1505,9 +1641,15 @@ class WsConn
     if @pending_head < @pending_frames.len
       f = @pending_frames[@pending_head]
       @pending_head += 1
+      if f.payload.len <= @pending_bytes
+        @pending_bytes -= f.payload.len
+      else
+        @pending_bytes = 0
+      end
       if @pending_head >= @pending_frames.len
         @pending_frames = Array[WsFrame].new()
         @pending_head = 0
+        @pending_bytes = 0
       end
       eff_limit = @max_frame_size
       if max_bytes < eff_limit
@@ -1635,9 +1777,13 @@ class WsConn
         end
         next
       elsif f.opcode == WsOpcode.close
-        @close_received = true
+        _ = self.validate_data_frame(f)?
         return Result[I64, String].err("connection closed during ping_roundtrip")
       else
+        if f.payload.len > @max_message_size or @pending_bytes > @max_message_size - f.payload.len
+          return Result[I64, String].err("buffered frames during ping_roundtrip exceed max_message_size")
+        end
+        @pending_bytes += f.payload.len
         @pending_frames.push(f)
       end
     end
@@ -1679,6 +1825,8 @@ class WsConn
       elsif f.opcode == WsOpcode.pong
         self.record_pong(f.payload)
         next
+      elsif f.opcode == WsOpcode.close
+        return self.validate_data_frame(f)
       end
       return Result[WsFrame, String].ok(f)
     end
@@ -1826,6 +1974,11 @@ class WsConn
   def close() -> Void
     if !@closed
       @closed = true
+      @rx_buf = Array[U8].new()
+      @rx_pos = 0
+      @pending_frames = Array[WsFrame].new()
+      @pending_head = 0
+      @pending_bytes = 0
       ts = @tls_stream
       if ts != nil
         ts.close()

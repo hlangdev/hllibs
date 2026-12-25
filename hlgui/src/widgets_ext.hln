@@ -724,14 +724,30 @@ def compute_stacked_bar_spans(r: Rect, segments: Array[BarSegment]) -> Array[Bar
   if r.w <= 0 or r.h <= 0 or segments.len == 0
     return spans
   end
-  total: F64 = 0.0
-  last_pos: I32 = -1
+  max_v: F64 = 0.0
   i: Usize = 0
   while i < segments.len
     v = segments[i].value
+    if math.is_finite_f64(v) and v > max_v
+      max_v = v
+    end
+    i += 1
+  end
+  if !(max_v > 0.0)
+    return spans
+  end
+
+  total: F64 = 0.0
+  last_pos: I32 = -1
+  i = 0
+  while i < segments.len
+    v = segments[i].value
     if math.is_finite_f64(v) and v > 0.0
-      total = total + v
-      last_pos = i.to_i32
+      nv = v / max_v
+      if math.is_finite_f64(nv) and nv > 0.0
+        total = total + nv
+        last_pos = i.to_i32
+      end
     end
     i += 1
   end
@@ -745,21 +761,24 @@ def compute_stacked_bar_spans(r: Rect, segments: Array[BarSegment]) -> Array[Bar
   while i < segments.len
     v = segments[i].value
     if math.is_finite_f64(v) and v > 0.0
-      px0 = prev_end
-      acc = acc + v
-      px1 = r.x + ((acc / total) * r.w.to_f64 + 0.5).to_i32
-      if i.to_i32 == last_pos
-        px1 = r.x + r.w
-      end
-      if px1 <= px0 and px0 < r.x + r.w
-        px1 = px0 + 1
-      end
-      if px1 > r.x + r.w
-        px1 = r.x + r.w
-      end
-      if px1 > px0
-        spans.push(BarSpan.new(i.to_i32, px0, px1, segments[i].col))
-        prev_end = px1
+      nv = v / max_v
+      if math.is_finite_f64(nv) and nv > 0.0
+        px0 = prev_end
+        acc = acc + nv
+        px1 = r.x + ((acc / total) * r.w.to_f64 + 0.5).to_i32
+        if i.to_i32 == last_pos
+          px1 = r.x + r.w
+        end
+        if px1 <= px0 and px0 < r.x + r.w
+          px1 = px0 + 1
+        end
+        if px1 > r.x + r.w
+          px1 = r.x + r.w
+        end
+        if px1 > px0
+          spans.push(BarSpan.new(i.to_i32, px0, px1, segments[i].col))
+          prev_end = px1
+        end
       end
     end
     i += 1
@@ -880,14 +899,29 @@ def compute_donut_arcs(segments: Array[BarSegment]) -> Array[ArcSpan]
   if segments.len == 0
     return arcs
   end
-  total: F64 = 0.0
-  last_pos: I32 = -1
+  max_v: F64 = 0.0
   i: Usize = 0
   while i < segments.len
     v = segments[i].value
+    if math.is_finite_f64(v) and v > max_v
+      max_v = v
+    end
+    i += 1
+  end
+  if !(max_v > 0.0)
+    return arcs
+  end
+  total: F64 = 0.0
+  last_pos: I32 = -1
+  i = 0
+  while i < segments.len
+    v = segments[i].value
     if math.is_finite_f64(v) and v > 0.0
-      total = total + v
-      last_pos = i.to_i32
+      nv = v / max_v
+      if math.is_finite_f64(nv) and nv > 0.0
+        total = total + nv
+        last_pos = i.to_i32
+      end
     end
     i += 1
   end
@@ -900,14 +934,17 @@ def compute_donut_arcs(segments: Array[BarSegment]) -> Array[ArcSpan]
   while i < segments.len
     v = segments[i].value
     if math.is_finite_f64(v) and v > 0.0
-      acc = acc + v
-      next_a = (acc / total) * wx_tau
-      if i.to_i32 == last_pos
-        next_a = wx_tau
-      end
-      if next_a > prev_a
-        arcs.push(ArcSpan.new(i.to_i32, prev_a, next_a, segments[i].col))
-        prev_a = next_a
+      nv = v / max_v
+      if math.is_finite_f64(nv) and nv > 0.0
+        acc = acc + nv
+        next_a = (acc / total) * wx_tau
+        if i.to_i32 == last_pos
+          next_a = wx_tau
+        end
+        if next_a > prev_a
+          arcs.push(ArcSpan.new(i.to_i32, prev_a, next_a, segments[i].col))
+          prev_a = next_a
+        end
       end
     end
     i += 1
@@ -1156,16 +1193,31 @@ def compute_treemap_tiles(inner: Rect, items: Array[TreemapItem]) -> Array[Treem
   if inner.w <= 0 or inner.h <= 0 or items.len == 0
     return tiles
   end
-  idxs = Array[I32].new()
-  vals = Array[F64].new()
-  total: F64 = 0.0
+  max_v: F64 = 0.0
   i: Usize = 0
   while i < items.len
     v = items[i].value
+    if math.is_finite_f64(v) and v > max_v
+      max_v = v
+    end
+    i += 1
+  end
+  if !(max_v > 0.0)
+    return tiles
+  end
+  idxs = Array[I32].new()
+  vals = Array[F64].new()
+  total: F64 = 0.0
+  i = 0
+  while i < items.len
+    v = items[i].value
     if math.is_finite_f64(v) and v > 0.0
-      idxs.push(i.to_i32)
-      vals.push(v)
-      total = total + v
+      nv = v / max_v
+      if math.is_finite_f64(nv) and nv > 0.0
+        idxs.push(i.to_i32)
+        vals.push(nv)
+        total = total + nv
+      end
     end
     i += 1
   end

@@ -9,6 +9,23 @@ import "../src/lib" as lib
 import "../src/lz4" as lz4
 import "../src/zstd" as zstd
 
+@[cfg(os = "linux")]
+extern "C" def zt_mmap(addr: Ptr[Void]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8] = "mmap"
+@[cfg(os = "linux")]
+extern "C" def zt_mprotect(addr: Ptr[Void], length: Usize, prot: I32) -> I32 = "mprotect"
+@[cfg(os = "linux")]
+extern "C" def zt_munmap(addr: Ptr[Void], length: Usize) -> I32 = "munmap"
+
+@[repr(C)]
+struct ZtRawSliceU8
+  ptr: Ptr[U8]
+  len: Usize
+end
+
+def zt_mk_slice(p: Ptr[U8], n: Usize) -> Slice[U8]
+  bitcast[Slice[U8]](ZtRawSliceU8.new(p, n))
+end
+
 def next_rng_u8(state: Ptr[U64]) -> U8
   x = state.*
   x ^= x << 13
@@ -1052,5 +1069,91 @@ def test_cli_formats() -> Void
       test.assert(ok_eq, "cli roundtrip exact #{fmt}")
     end
     fi += 1
+  end
+end
+
+@[cfg(os = "linux")]
+def check_zstd_end_of_buffer_guarded(pat: String, level: I32) -> Void
+  base = zt_mmap(nil, 8192, 3, 0x22, -1, 0)
+  defer zt_munmap(bitcast[Ptr[Void]](base), 8192)
+  _ = zt_mprotect(bitcast[Ptr[Void]](base.offset(4096)), 4096, 0)
+  p = base.offset((4096 - pat.len).to_isize)
+  i: Usize = 0
+  while i < pat.len
+    p[i] = pat[i]
+    i += 1
+  end
+  sl = zt_mk_slice(p, pat.len)
+  match zstd.compress_frame(sl, level, true)
+  when .err(e)
+    test.fail("zstd guarded compress level=#{level}: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    match zstd.decompress_frame(cb.as_slice())
+    when .err(de)
+      test.fail("zstd guarded decompress level=#{level}: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert(buf_equal(sl, db.as_slice()), "zstd guarded roundtrip exact level=#{level}")
+    end
+  end
+end
+
+@[cfg(not(os = "linux"))]
+def check_zstd_end_of_buffer_guarded(pat: String, level: I32) -> Void
+  sl = pat.slice(0, pat.len)
+  match zstd.compress_frame(sl, level, true)
+  when .err(e)
+    test.fail("zstd end-of-buffer compress level=#{level}: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    match zstd.decompress_frame(cb.as_slice())
+    when .err(de)
+      test.fail("zstd end-of-buffer decompress level=#{level}: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert(buf_equal(sl, db.as_slice()), "zstd end-of-buffer roundtrip exact level=#{level}")
+    end
+  end
+end
+
+def test_zstd_lz4_bounds_and_truncated_prealloc() -> Void
+  # 1. Zstd end-of-buffer compression (main hash chain & level >= 5 lazy lookahead) must not read src[len].
+  s1 = "012345ABCDEFGHIJKL_X_ABCDEFGHIJKL_Y_ABCDEFGHIJKL"
+  s2 = "XBCDEFGHIJKLYBCDEFGHIJKLZBCDEFGHIJKLABCDEFGHIJKLQBCDEFGHIJKLABCDE"
+  check_zstd_end_of_buffer_guarded(s1, 3)
+  check_zstd_end_of_buffer_guarded(s1, 5)
+  check_zstd_end_of_buffer_guarded(s2, 5)
+  check_zstd_end_of_buffer_guarded(s2, 9)
+
+  # 2. Truncated 10-byte Zstd header declaring 256 MiB content_size must fail without pre-allocating 256 MiB.
+  z_bad = Heap.alloc_slice[U8](10)
+  defer Heap.free_slice(z_bad)
+  zstd.zstd_put_u32_le(z_bad.ptr, 0, zstd.zstd_frame_magic)
+  z_bad[4] = 0x80 # single_seg=0, fcs=4 bytes
+  z_bad[5] = 0x00 # window_size=1024
+  zstd.zstd_put_u32_le(z_bad.ptr, 6, 268435456)
+  match zstd.decompress_frame(z_bad)
+  when .ok(db)
+    db.free_buf()
+    test.fail("zstd accepted truncated 256MiB header")
+  when .err(_)
+    test.assert(true, "zstd rejected truncated 256MiB header cleanly")
+  end
+
+  # 3. Truncated 15-byte LZ4 header declaring 256 MiB content_size must fail without pre-allocating 256 MiB.
+  l_bad = Heap.alloc_slice[U8](15)
+  defer Heap.free_slice(l_bad)
+  lz4.lz4_put_u32_le(l_bad.ptr, 0, lz4.lz4_frame_magic)
+  l_bad[4] = 0x68 # version=1, indep=1, has_content_size=1
+  l_bad[5] = 0x40 # block_max=64KiB
+  lz4.lz4_put_u64_le(l_bad.ptr, 6, 268435456)
+  l_bad[14] = ((lz4.xxh32_ptr(l_bad.ptr.offset(4), 10, 0) >> 8) & 0xFF).to_u8
+  match lz4.decompress_frame(l_bad)
+  when .ok(db)
+    db.free_buf()
+    test.fail("lz4 accepted truncated 256MiB header")
+  when .err(_)
+    test.assert(true, "lz4 rejected truncated 256MiB header cleanly")
   end
 end

@@ -1089,3 +1089,108 @@ def test_entity_hierarchy() -> Void
   t.assert(!h2.set_parent(unparented, stale_parent), "set_parent rejects stale parent for unparented child")
   t.assert(h2.parent_of(unparented) == nil, "unparented child has no leaked parent entry after rollback")
 end
+
+def test_query_mutation_safety_and_resource_slot_reuse() -> Void
+  world = ecs.EcsWorld.new()
+  sa = ecs.Store[Pos].new()
+  sb = ecs.Store[Vel].new()
+  sc = ecs.Store[Health].new()
+  sd = ecs.Store[Armor].new()
+  excl = ecs.TagSet.new()
+  ecs.register_store[Pos](world, sa)
+  ecs.register_store[Vel](world, sb)
+  ecs.register_store[Health](world, sc)
+  ecs.register_store[Armor](world, sd)
+
+  # Populate 4 entities and remove every visited entity inside query2
+  i: Usize = 0
+  while i < 4
+    e = world.spawn()
+    _ = sa.insert(e, Pos.new(i.to_f32, 0.0.to_f32))
+    _ = sb.insert(e, Vel.new(1.0.to_f32, 0.0.to_f32))
+    i += 1
+  end
+  visited2: Usize = 0
+  v2_p = &visited2
+  ecs.query2[Pos, Vel](sa, sb, fn(e: Entity, _p: Pos, _v: Vel) -> Void do
+      v2_p.* += 1
+      _ = sa.remove(e)
+    end)
+  t.assert_eq_i64(visited2.to_i64, 4, "query2 visits all 4 entities when removing during callback")
+  t.assert_eq_i64(sa.len().to_i64, 0, "sa empty after removing all inside query2")
+
+  # Same safety for query3, query4, query2_without, query3_without, and Store.each_mut
+  sa.clear()
+  sb.clear()
+  i = 0
+  while i < 3
+    e = world.spawn()
+    _ = sa.insert(e, Pos.new(i.to_f32, 0.0.to_f32))
+    _ = sb.insert(e, Vel.new(1.0.to_f32, 0.0.to_f32))
+    _ = sc.insert(e, Health.new(10, 10))
+    _ = sd.insert(e, Armor.new(5))
+    i += 1
+  end
+  visited4: Usize = 0
+  v4_p = &visited4
+  ecs.query4[Pos, Vel, Health, Armor](sa, sb, sc, sd, fn(e: Entity, _p: Pos, _v: Vel, _h: Health, _a: Armor) -> Void do
+      v4_p.* += 1
+      _ = sa.remove(e)
+    end)
+  t.assert_eq_i64(visited4.to_i64, 3, "query4 visits all 3 entities when removing during callback")
+
+  sa.clear()
+  sb.clear()
+  sc.clear()
+  i = 0
+  while i < 3
+    e = world.spawn()
+    _ = sa.insert(e, Pos.new(i.to_f32, 0.0.to_f32))
+    _ = sb.insert(e, Vel.new(1.0.to_f32, 0.0.to_f32))
+    _ = sc.insert(e, Health.new(10, 10))
+    i += 1
+  end
+  visited3w: Usize = 0
+  v3w_p = &visited3w
+  ecs.query3_without[Pos, Vel, Health](sa, sb, sc, excl, fn(e: Entity, _p: Pos, _v: Vel, _h: Health) -> Void do
+      v3w_p.* += 1
+      _ = sa.remove(e)
+    end)
+  t.assert_eq_i64(visited3w.to_i64, 3, "query3_without visits all 3 entities when removing during callback")
+
+  # Store.each_mut removing last dense element must not panic OOB
+  em_store = ecs.Store[Pos].new()
+  e_em0 = world.spawn()
+  e_em1 = world.spawn()
+  _ = em_store.insert(e_em0, Pos.new(1.0.to_f32, 0.0.to_f32))
+  _ = em_store.insert(e_em1, Pos.new(2.0.to_f32, 0.0.to_f32))
+  em_store.each_mut(fn(e: Entity, p: Pos) -> Pos do
+      if e == e_em1
+        _ = em_store.remove(e)
+      end
+      Pos.new(p.x + 10.0.to_f32, p.y)
+    end)
+  t.assert_eq_i64(em_store.len().to_i64, 1, "each_mut safely handles removing last element")
+  g_em0 = em_store.get(e_em0)
+  t.assert(g_em0 != nil and g_em0.x == 11.0.to_f32, "remaining element updated by each_mut")
+
+  # Resource set/remove recycles backing array slots without unbounded growth
+  k: Usize = 0
+  while k < 200
+    world.set_i64("k_i", k.to_i64)
+    t.assert(world.remove_i64("k_i"), "remove_i64 succeeds")
+    world.set_f64("k_f", k.to_f64)
+    t.assert(world.remove_f64("k_f"), "remove_f64 succeeds")
+    world.set_str("k_s", "val_#{k}")
+    t.assert(world.remove_str("k_s"), "remove_str succeeds")
+    k += 1
+  end
+  t.assert(!world.has_i64("k_i") and !world.has_f64("k_f") and !world.has_str("k_s"), "removed resources absent")
+  t.assert_eq_i64(world.i64_vals.len.to_i64, 1, "i64_vals reuses freed slot")
+  t.assert_eq_i64(world.f64_vals.len.to_i64, 1, "f64_vals reuses freed slot")
+  t.assert_eq_i64(world.str_vals.len.to_i64, 1, "str_vals reuses freed slot")
+  t.assert_eq_str(world.str_vals[0], "", "removed string slot cleared for GC")
+  world.set_str("k_s", "reused")
+  rs = world.get_str("k_s")
+  t.assert(rs != nil and rs == "reused", "reused string slot returns latest value")
+end

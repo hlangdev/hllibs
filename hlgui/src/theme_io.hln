@@ -75,13 +75,55 @@ def theme_format_hex_color(c: color.Color) -> String
   buf.as_slice.to_string
 end
 
-priv def clamp_i32(v: I32, lo: I32, hi: I32) -> I32
-  if v < lo
+priv def clamp_i64_to_i32(v: I64, lo: I32, hi: I32) -> I32
+  lo64 = lo.to_i64
+  hi64 = hi.to_i64
+  if v < lo64
     return lo
-  elsif v > hi
+  elsif v > hi64
     return hi
   end
-  v
+  v.to_i32
+end
+
+priv def escape_quoted_str(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == '\\'
+      buf.push('\\')
+      buf.push('\\')
+    elsif b == '"'
+      buf.push('\\')
+      buf.push('"')
+    elsif b == '\n'
+      buf.push('\\')
+      buf.push('n')
+    elsif b == '\r'
+      buf.push('\\')
+      buf.push('r')
+    elsif b == '\t'
+      buf.push('\\')
+      buf.push('t')
+    elsif b < 0x20
+      buf.push('\\')
+      buf.push('u')
+      buf.push('0')
+      buf.push('0')
+      push_hex_byte(buf, b)
+    else
+      buf.push(b)
+    end
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+priv struct ParsedThemeMeta
+  pack: th.ThemePack
+  has_name: Bool
+  has_slug: Bool
 end
 
 priv def apply_color_field(t: color.Theme, key: String, c: color.Color) -> color.Theme
@@ -208,7 +250,7 @@ priv def apply_toml_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, tbl: t
 
   cr = toml.get_i64(tbl, "corner_radius")
   if cr != nil
-    t.corner_radius = clamp_i32(cr.to_i32, 0, 24)
+    t.corner_radius = clamp_i64_to_i32(cr, 0, 24)
   end
 
   dk = toml.get_bool(tbl, "is_dark")
@@ -218,22 +260,22 @@ priv def apply_toml_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, tbl: t
 
   bw = toml.get_i64(tbl, "border_width")
   if bw != nil
-    st.border_width = clamp_i32(bw.to_i32, 0, 4)
+    st.border_width = clamp_i64_to_i32(bw, 0, 4)
   end
 
   pp = toml.get_i64(tbl, "panel_padding")
   if pp != nil
-    st.panel_padding = clamp_i32(pp.to_i32, 6, 32)
+    st.panel_padding = clamp_i64_to_i32(pp, 6, 32)
   end
 
   ig = toml.get_i64(tbl, "item_gap")
   if ig != nil
-    st.item_gap = clamp_i32(ig.to_i32, 2, 24)
+    st.item_gap = clamp_i64_to_i32(ig, 2, 24)
   end
 
   sb = toml.get_i64(tbl, "shadow_blur")
   if sb != nil
-    st.shadow_blur = clamp_i32(sb.to_i32, 0, 24)
+    st.shadow_blur = clamp_i64_to_i32(sb, 0, 24)
   end
 
   # Single "font" sets both heading and body unless overridden individually
@@ -270,11 +312,11 @@ priv def apply_toml_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, tbl: t
   th.ThemePack.new("", "", t, st)
 end
 
-def theme_parse_toml(text: String) -> res.Result[th.ThemePack, String]
+priv def parse_toml_meta(text: String) -> res.Result[ParsedThemeMeta, String]
   parsed = toml.parse(text)
   match parsed
   when .err(e)
-    return res.Result[th.ThemePack, String].err("invalid theme TOML: #{e}")
+    return res.Result[ParsedThemeMeta, String].err("invalid theme TOML: #{e}")
   when .ok(root)
     base_idx: I32 = 0
     base_opt = toml.get_str(root, "base")
@@ -286,24 +328,22 @@ def theme_parse_toml(text: String) -> res.Result[th.ThemePack, String]
     end
 
     pack = th.theme_pack_by_index(base_idx)
+    has_name = false
+    has_slug = false
     name_opt = toml.get_str(root, "name")
     if name_opt != nil and str.trim(name_opt).len > 0
       pack.name = str.trim(name_opt)
       pack.slug = sanitize_slug(pack.name)
+      has_name = true
     end
     slug_opt = toml.get_str(root, "slug")
     if slug_opt != nil and str.trim(slug_opt).len > 0
       pack.slug = sanitize_slug(slug_opt)
+      has_slug = true
     end
 
-    # Support flat top-level overrides as well as [colors] and [style] tables
-    t = apply_toml_color_table(pack.theme, root)
-    ctbl = toml.get(root, "colors")
-    if ctbl != nil
-      t = apply_toml_color_table(t, ctbl)
-    end
-
-    p1 = apply_toml_style_fields(t, pack.style, root)
+    # Apply style fields (including is_dark) before color overrides so accent derivation matches is_dark.
+    p1 = apply_toml_style_fields(pack.theme, pack.style, root)
     t = p1.theme
     st = p1.style
     stbl = toml.get(root, "style")
@@ -313,9 +353,25 @@ def theme_parse_toml(text: String) -> res.Result[th.ThemePack, String]
       st = p2.style
     end
 
+    # Support flat top-level overrides as well as [colors] table
+    t = apply_toml_color_table(t, root)
+    ctbl = toml.get(root, "colors")
+    if ctbl != nil
+      t = apply_toml_color_table(t, ctbl)
+    end
+
     pack.theme = t
     pack.style = st
-    return res.Result[th.ThemePack, String].ok(pack)
+    return res.Result[ParsedThemeMeta, String].ok(ParsedThemeMeta { pack: pack, has_name: has_name, has_slug: has_slug })
+  end
+end
+
+def theme_parse_toml(text: String) -> res.Result[th.ThemePack, String]
+  match parse_toml_meta(text)
+  when .err(e)
+    return res.Result[th.ThemePack, String].err(e)
+  when .ok(m)
+    return res.Result[th.ThemePack, String].ok(m.pack)
   end
 end
 
@@ -356,7 +412,7 @@ priv def apply_json_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, obj: j
 
   cr = json.obj_get_i64(obj, "corner_radius")
   if cr != nil
-    t.corner_radius = clamp_i32(cr.to_i32, 0, 24)
+    t.corner_radius = clamp_i64_to_i32(cr, 0, 24)
   end
 
   dk = json.obj_get_bool(obj, "is_dark")
@@ -366,22 +422,22 @@ priv def apply_json_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, obj: j
 
   bw = json.obj_get_i64(obj, "border_width")
   if bw != nil
-    st.border_width = clamp_i32(bw.to_i32, 0, 4)
+    st.border_width = clamp_i64_to_i32(bw, 0, 4)
   end
 
   pp = json.obj_get_i64(obj, "panel_padding")
   if pp != nil
-    st.panel_padding = clamp_i32(pp.to_i32, 6, 32)
+    st.panel_padding = clamp_i64_to_i32(pp, 6, 32)
   end
 
   ig = json.obj_get_i64(obj, "item_gap")
   if ig != nil
-    st.item_gap = clamp_i32(ig.to_i32, 2, 24)
+    st.item_gap = clamp_i64_to_i32(ig, 2, 24)
   end
 
   sb = json.obj_get_i64(obj, "shadow_blur")
   if sb != nil
-    st.shadow_blur = clamp_i32(sb.to_i32, 0, 24)
+    st.shadow_blur = clamp_i64_to_i32(sb, 0, 24)
   end
 
   f_all = json.obj_get_str(obj, "font")
@@ -417,11 +473,11 @@ priv def apply_json_style_fields(t_in: color.Theme, st_in: th.ThemeStyle, obj: j
   th.ThemePack.new("", "", t, st)
 end
 
-def theme_parse_json(text: String) -> res.Result[th.ThemePack, String]
+priv def parse_json_meta(text: String) -> res.Result[ParsedThemeMeta, String]
   parsed = json.parse(text)
   match parsed
   when .err(e)
-    return res.Result[th.ThemePack, String].err("invalid theme JSON: #{e}")
+    return res.Result[ParsedThemeMeta, String].err("invalid theme JSON: #{e}")
   when .ok(root)
     base_idx: I32 = 0
     base_opt = json.obj_get_str(root, "base")
@@ -433,23 +489,21 @@ def theme_parse_json(text: String) -> res.Result[th.ThemePack, String]
     end
 
     pack = th.theme_pack_by_index(base_idx)
+    has_name = false
+    has_slug = false
     name_opt = json.obj_get_str(root, "name")
     if name_opt != nil and str.trim(name_opt).len > 0
       pack.name = str.trim(name_opt)
       pack.slug = sanitize_slug(pack.name)
+      has_name = true
     end
     slug_opt = json.obj_get_str(root, "slug")
     if slug_opt != nil and str.trim(slug_opt).len > 0
       pack.slug = sanitize_slug(slug_opt)
+      has_slug = true
     end
 
-    t = apply_json_color_obj(pack.theme, root)
-    cobj = json.obj_get(root, "colors")
-    if cobj != nil
-      t = apply_json_color_obj(t, cobj)
-    end
-
-    p1 = apply_json_style_fields(t, pack.style, root)
+    p1 = apply_json_style_fields(pack.theme, pack.style, root)
     t = p1.theme
     st = p1.style
     sobj = json.obj_get(root, "style")
@@ -459,9 +513,24 @@ def theme_parse_json(text: String) -> res.Result[th.ThemePack, String]
       st = p2.style
     end
 
+    t = apply_json_color_obj(t, root)
+    cobj = json.obj_get(root, "colors")
+    if cobj != nil
+      t = apply_json_color_obj(t, cobj)
+    end
+
     pack.theme = t
     pack.style = st
-    return res.Result[th.ThemePack, String].ok(pack)
+    return res.Result[ParsedThemeMeta, String].ok(ParsedThemeMeta { pack: pack, has_name: has_name, has_slug: has_slug })
+  end
+end
+
+def theme_parse_json(text: String) -> res.Result[th.ThemePack, String]
+  match parse_json_meta(text)
+  when .err(e)
+    return res.Result[th.ThemePack, String].err(e)
+  when .ok(m)
+    return res.Result[th.ThemePack, String].ok(m.pack)
   end
 end
 
@@ -472,17 +541,17 @@ def theme_load_file(file_path: String) -> res.Result[th.ThemePack, String]
   end
   trimmed = str.trim(txt)
   is_json = str.ends_with(str.to_lower(file_path), ".json") or (trimmed.len > 0 and trimmed[0] == '{')
-  parsed = res.Result[th.ThemePack, String].err("unparsed")
+  parsed = res.Result[ParsedThemeMeta, String].err("unparsed")
   if is_json
-    parsed = theme_parse_json(txt)
+    parsed = parse_json_meta(txt)
   else
-    parsed = theme_parse_toml(txt)
+    parsed = parse_toml_meta(txt)
   end
   match parsed
   when .err(e)
     return res.Result[th.ThemePack, String].err(e)
-  when .ok(pack)
-    out = pack
+  when .ok(meta)
+    out = meta.pack
     # If theme file omitted a name, derive one cleanly from the filename stem
     stem = path.basename(file_path)
     if str.ends_with(str.to_lower(stem), ".toml")
@@ -490,9 +559,9 @@ def theme_load_file(file_path: String) -> res.Result[th.ThemePack, String]
     elsif str.ends_with(str.to_lower(stem), ".json")
       stem = stem.slice(0, stem.len - 5).to_string
     end
-    if out.name.len == 0 or out.slug == th.theme_preset_slug(0)
-      if stem.len > 0 and !str.contains(txt, "name")
-        out.name = stem
+    if !meta.has_name and stem.len > 0
+      out.name = stem
+      if !meta.has_slug
         out.slug = sanitize_slug(stem)
       end
     end
@@ -511,8 +580,8 @@ def theme_to_toml(pack: th.ThemePack) -> String
   if st.show_accent_bar
     ab_s = "true"
   end
-  out = "name = \"#{pack.name}\"\n"
-  out = out + "slug = \"#{pack.slug}\"\n\n"
+  out = "name = \"#{escape_quoted_str(pack.name)}\"\n"
+  out = out + "slug = \"#{escape_quoted_str(pack.slug)}\"\n\n"
   out = out + "[colors]\n"
   out = out + "bg = \"#{theme_format_hex_color(t.bg)}\"\n"
   out = out + "bg_bottom = \"#{theme_format_hex_color(t.bg_bottom)}\"\n"
@@ -561,8 +630,8 @@ def theme_to_json(pack: th.ThemePack) -> String
     ab_s = "true"
   end
   out = "{\n"
-  out = out + "  \"name\": \"#{pack.name}\",\n"
-  out = out + "  \"slug\": \"#{pack.slug}\",\n"
+  out = out + "  \"name\": \"#{escape_quoted_str(pack.name)}\",\n"
+  out = out + "  \"slug\": \"#{escape_quoted_str(pack.slug)}\",\n"
   out = out + "  \"colors\": {\n"
   out = out + "    \"bg\": \"#{theme_format_hex_color(t.bg)}\",\n"
   out = out + "    \"bg_bottom\": \"#{theme_format_hex_color(t.bg_bottom)}\",\n"

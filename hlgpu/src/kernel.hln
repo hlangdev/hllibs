@@ -26,6 +26,7 @@ const spv_cap_group_non_uniform_ballot: U32 = 64
 const spv_cap_group_non_uniform_shuffle: U32 = 65
 const spv_cap_group_non_uniform_shuffle_rel: U32 = 66
 const spv_cap_storage_buffer_16bit: U32 = 4433
+priv const spv_cap_storage_push_constant_16: U32 = 4435
 
 # Storage classes
 const spv_sc_input: U32 = 1
@@ -391,12 +392,14 @@ class KernelBuilder
   ptr_pc_f64_t: U32
   ptr_pc_i64_t: U32
   ptr_pc_u64_t: U32
+  ptr_pc_f16_t: U32
   ptr_wg_f32_t: U32
   ptr_wg_i32_t: U32
   ptr_wg_u32_t: U32
   ptr_wg_f64_t: U32
   ptr_wg_i64_t: U32
   ptr_wg_u64_t: U32
+  ptr_wg_f16_t: U32
   rt_arr_f32_t: U32
   rt_arr_i32_t: U32
   rt_arr_u32_t: U32
@@ -497,12 +500,14 @@ class KernelBuilder
     @ptr_pc_f64_t = 0
     @ptr_pc_i64_t = 0
     @ptr_pc_u64_t = 0
+    @ptr_pc_f16_t = 0
     @ptr_wg_f32_t = 0
     @ptr_wg_i32_t = 0
     @ptr_wg_u32_t = 0
     @ptr_wg_f64_t = 0
     @ptr_wg_i64_t = 0
     @ptr_wg_u64_t = 0
+    @ptr_wg_f16_t = 0
     @rt_arr_f32_t = 0
     @rt_arr_i32_t = 0
     @rt_arr_u32_t = 0
@@ -956,6 +961,12 @@ class KernelBuilder
         self.emit3(@types, spv_op_type_pointer, @ptr_pc_u64_t, spv_sc_push_constant, t_id)
       end
       @ptr_pc_u64_t
+    when .f16
+      if @ptr_pc_f16_t == 0
+        @ptr_pc_f16_t = self.fresh()
+        self.emit3(@types, spv_op_type_pointer, @ptr_pc_f16_t, spv_sc_push_constant, t_id)
+      end
+      @ptr_pc_f16_t
     else
       self.ptr_type_pc(ScalarType.u32)
     end
@@ -1000,6 +1011,12 @@ class KernelBuilder
         self.emit3(@types, spv_op_type_pointer, @ptr_wg_u64_t, spv_sc_workgroup, t_id)
       end
       @ptr_wg_u64_t
+    when .f16
+      if @ptr_wg_f16_t == 0
+        @ptr_wg_f16_t = self.fresh()
+        self.emit3(@types, spv_op_type_pointer, @ptr_wg_f16_t, spv_sc_workgroup, t_id)
+      end
+      @ptr_wg_f16_t
     else
       self.ptr_type_wg(ScalarType.u32)
     end
@@ -1137,9 +1154,20 @@ class KernelBuilder
     VecBufferHandle.new(binding, var_id, 4)
   end
 
+  priv def storage_scalar_type(ty: ScalarType) -> ScalarType
+    if ty == ScalarType.bool_t
+      return ScalarType.u32
+    end
+    ty
+  end
+
   def push_field(ty: ScalarType) -> PushField
     if @pc_var_id == 0
       @pc_var_id = self.fresh()
+    end
+    if ty == ScalarType.f16
+      self.require_ext_16bit_storage()
+      self.require_cap(spv_cap_storage_push_constant_16)
     end
     sz = self.scalar_size_bytes(ty)
     align = sz
@@ -1183,7 +1211,8 @@ class KernelBuilder
   end
 
   def push_constant_bytes() -> U32
-    @pc_bytes
+    # Vulkan requires VkPushConstantRange.size to be a multiple of 4 bytes.
+    (@pc_bytes + 3) & 0xFFFFFFFC.to_u32
   end
 
   def storage_buffer_count() -> U32
@@ -1196,8 +1225,9 @@ class KernelBuilder
       eff_count = 1
     end
     len_id = self.get_u32_const(eff_count)
+    elem_t = self.type_id(self.storage_scalar_type(elem_ty))
     arr_t = self.fresh()
-    self.emit3(@types, spv_op_type_array, arr_t, self.type_id(elem_ty), len_id)
+    self.emit3(@types, spv_op_type_array, arr_t, elem_t, len_id)
     ptr_arr = self.fresh()
     self.emit3(@types, spv_op_type_pointer, ptr_arr, spv_sc_workgroup, arr_t)
     var_id = self.fresh()
@@ -1528,6 +1558,11 @@ class KernelBuilder
 
   def load_buffer(buf: BufferHandle, idx: KernelVal) -> KernelVal
     ptr_id = self.buffer_ptr(buf, idx)
+    if buf.elem_ty == ScalarType.bool_t
+      raw = self.fresh()
+      self.emit3(@fn_body, spv_op_load, @u32_t, raw, ptr_id)
+      return self.ne(KernelVal.new(raw, ScalarType.u32), self.const_u32(0))
+    end
     res = self.fresh()
     self.emit3(@fn_body, spv_op_load, self.type_id(buf.elem_ty), res, ptr_id)
     KernelVal.new(res, buf.elem_ty)
@@ -1535,6 +1570,11 @@ class KernelBuilder
 
   def store_buffer(buf: BufferHandle, idx: KernelVal, val: KernelVal) -> Void
     ptr_id = self.buffer_ptr(buf, idx)
+    if buf.elem_ty == ScalarType.bool_t
+      u_val = self.select(val, self.const_u32(1), self.const_u32(0))
+      self.emit2(@fn_body, spv_op_store, ptr_id, u_val.id)
+      return
+    end
     self.emit2(@fn_body, spv_op_store, ptr_id, val.id)
   end
 
@@ -1571,6 +1611,11 @@ class KernelBuilder
     idx_c = self.const_i32(f.index.to_i32)
     ptr_id = self.fresh()
     self.emit4(@fn_body, spv_op_access_chain, ptr_t, ptr_id, @pc_var_id, idx_c.id)
+    if f.ty == ScalarType.bool_t
+      raw = self.fresh()
+      self.emit3(@fn_body, spv_op_load, @u32_t, raw, ptr_id)
+      return self.ne(KernelVal.new(raw, ScalarType.u32), self.const_u32(0))
+    end
     res = self.fresh()
     self.emit3(@fn_body, spv_op_load, self.type_id(f.ty), res, ptr_id)
     KernelVal.new(res, f.ty)
@@ -1585,6 +1630,11 @@ class KernelBuilder
 
   def load_shared(arr: SharedArrayHandle, idx: KernelVal) -> KernelVal
     ptr_id = self.shared_ptr(arr, idx)
+    if arr.elem_ty == ScalarType.bool_t
+      raw = self.fresh()
+      self.emit3(@fn_body, spv_op_load, @u32_t, raw, ptr_id)
+      return self.ne(KernelVal.new(raw, ScalarType.u32), self.const_u32(0))
+    end
     res = self.fresh()
     self.emit3(@fn_body, spv_op_load, self.type_id(arr.elem_ty), res, ptr_id)
     KernelVal.new(res, arr.elem_ty)
@@ -1592,6 +1642,11 @@ class KernelBuilder
 
   def store_shared(arr: SharedArrayHandle, idx: KernelVal, val: KernelVal) -> Void
     ptr_id = self.shared_ptr(arr, idx)
+    if arr.elem_ty == ScalarType.bool_t
+      u_val = self.select(val, self.const_u32(1), self.const_u32(0))
+      self.emit2(@fn_body, spv_op_store, ptr_id, u_val.id)
+      return
+    end
     self.emit2(@fn_body, spv_op_store, ptr_id, val.id)
   end
 
@@ -2048,23 +2103,23 @@ class KernelBuilder
   end
 
   def asin(x: KernelVal) -> KernelVal
-    self.ext1(ScalarType.f32, glsl_asin, x)
+    self.ext1(x.ty, glsl_asin, x)
   end
 
   def acos(x: KernelVal) -> KernelVal
-    self.ext1(ScalarType.f32, glsl_acos, x)
+    self.ext1(x.ty, glsl_acos, x)
   end
 
   def atan(x: KernelVal) -> KernelVal
-    self.ext1(ScalarType.f32, glsl_atan, x)
+    self.ext1(x.ty, glsl_atan, x)
   end
 
   def sinh(x: KernelVal) -> KernelVal
-    self.ext1(ScalarType.f32, glsl_sinh, x)
+    self.ext1(x.ty, glsl_sinh, x)
   end
 
   def cosh(x: KernelVal) -> KernelVal
-    self.ext1(ScalarType.f32, glsl_cosh, x)
+    self.ext1(x.ty, glsl_cosh, x)
   end
 
   def umin(a: KernelVal, b: KernelVal) -> KernelVal
@@ -2553,14 +2608,22 @@ class KernelBuilder
     end
     @finalized = true
 
-    # Emit deferred push-constant struct & global variable if any push fields were declared
+    # Emit deferred push-constant struct & global variable if any push fields were declared.
+    # Resolve all member types before appending OpTypeStruct so lazy scalar types are
+    # emitted prior to the struct instruction rather than mid-instruction.
     if @pc_fields.len > 0
+      pc_field_types = Array[U32].new()
+      i: Usize = 0
+      while i < @pc_fields.len
+        pc_field_types.push(self.type_id(self.storage_scalar_type(@pc_fields[i])))
+        i += 1
+      end
       pc_st_id = self.fresh()
       @types.push(((2 + @pc_fields.len).to_u32 << 16) | spv_op_type_struct)
       @types.push(pc_st_id)
-      i: Usize = 0
-      while i < @pc_fields.len
-        @types.push(self.type_id(@pc_fields[i]))
+      i = 0
+      while i < pc_field_types.len
+        @types.push(pc_field_types[i])
         i += 1
       end
       self.emit2(@decos, spv_op_decorate, pc_st_id, spv_dec_block)
@@ -2673,13 +2736,13 @@ def spv_section_rank(op: U32) -> U32
     return 5
   elsif op == spv_op_execution_mode or op == 331
     return 6
-  elsif op == 1 or op == 2 or op == 3 or op == 4 or op == 5 or op == 6 or op == 7 or op == 8
+  elsif op == 2 or op == 3 or op == 4 or op == 5 or op == 6 or op == 7 or op == 8
     return 7
   elsif op == spv_op_decorate or op == spv_op_member_decorate or op == 73 or op == 74 or op == 75
     return 8
   elsif op == spv_op_function
     return 10
-  elsif (op >= 19 and op <= 52) or op == spv_op_variable
+  elsif op == 1 or (op >= 19 and op <= 52) or op == spv_op_variable
     return 9
   end
   0

@@ -2192,3 +2192,445 @@ def test_wayland_xdg_decoration_app_id_and_mutter_cursor_guard() -> Void
   _ = wl_close(sv[1])
   wl_window_close(&mw)
 end
+
+g_mock_x11_sel_owner: U64 = 0
+
+@[nogc]
+def mock_x11_get_sel_owner(dpy: Ptr[U8], atom: U64) -> U64
+  _ = dpy
+  _ = atom
+  g_mock_x11_sel_owner
+end
+
+@[nogc]
+def mock_x11_conv_sel(dpy: Ptr[U8], sel: U64, target: U64, prop: U64, req: U64, time: U64) -> I32
+  _ = dpy
+  _ = sel
+  _ = target
+  _ = prop
+  _ = req
+  _ = time
+  0
+end
+
+g_mock_w32_get_cb_ret: Ptr[U8]? = nil
+g_mock_w32_wait_calls: I32 = 0
+g_mock_w32_last_wait_ms: U32 = 0
+
+@[nogc]
+def mock_w32_get_cb_data(fmt: U32) -> Ptr[U8]?
+  _ = fmt
+  g_mock_w32_get_cb_ret
+end
+
+@[nogc]
+def mock_w32_peek_empty(msg: Ptr[Win32Msg], hwnd: Ptr[U8]?, fmin: U32, fmax: U32, rem: U32) -> I32
+  _ = msg
+  _ = hwnd
+  _ = fmin
+  _ = fmax
+  _ = rem
+  0
+end
+
+@[nogc]
+def mock_w32_trans_noop(msg: Ptr[Win32Msg]) -> I32
+  _ = msg
+  0
+end
+
+@[nogc]
+def mock_w32_disp_noop(msg: Ptr[Win32Msg]) -> I64
+  _ = msg
+  0
+end
+
+@[nogc]
+def mock_w32_msg_wait(cnt: U32, handles: Ptr[U8]?, wait_all: I32, ms: U32, mask: U32) -> U32
+  _ = cnt
+  _ = handles
+  _ = wait_all
+  _ = mask
+  g_mock_w32_wait_calls = g_mock_w32_wait_calls + 1
+  g_mock_w32_last_wait_ms = ms
+  0x00000102 # WAIT_TIMEOUT
+end
+
+def test_wayland_double_buffer_sigpipe_framing_and_clipboard_fixes() -> Void
+  base_fd = next_unused_fd()
+
+  # 1. Double-buffer release switches back_idx to released free slot
+  shm_dummy = StaticArray[U8, 128].zero()
+  w = wl_window_empty()
+  w.shm_ptr = &shm_dummy[0]
+  w.shm_slot_bytes = 64
+  w.width = 4
+  w.height = 4
+  w.buf_ids[0] = 20
+  w.buf_ids[1] = 21
+  w.buf_busy[0] = true
+  w.buf_busy[1] = true
+  w.back_idx = 1
+
+  empty_pl = StaticArray[U8, 8].zero()
+  wl_handle_event(&w, 20, 0, &empty_pl[0], 0) # wl_buffer.release for slot 0
+  t.assert(!w.buf_busy[0], "slot 0 marked free on release")
+  t.assert_eq(w.back_idx, 0.to_usize, "back_idx switched to released free slot 0")
+  pb0 = wl_window_pixel_buffer(&w)
+  t.assert_eq(bitcast[Usize](pb0.pixels), bitcast[Usize](&shm_dummy[0]), "pixel_buffer returns slot 0")
+
+  w.buf_busy[0] = true
+  w.buf_busy[1] = false
+  w.back_idx = 0
+  pb1 = wl_window_pixel_buffer(&w)
+  t.assert_eq(w.back_idx, 1.to_usize, "pixel_buffer switches away from busy slot 0 to free slot 1")
+  t.assert_eq(bitcast[Usize](pb1.pixels), bitcast[Usize](&shm_dummy[64]), "pixel_buffer returns slot 1")
+  w.shm_ptr = nil
+
+  # 2. SIGPIPE survival on wl_data_source.send with closed peer pipe
+  pfds = StaticArray[I32, 2].zero()
+  t.assert_eq(wl_pipe(&pfds[0]), 0, "pipe for sigpipe test")
+  _ = wl_close(pfds[0]) # Close read end so write(pfds[1]) triggers EPIPE/SIGPIPE
+  ws = wl_window_empty()
+  ws.data_source_id = 55
+  cs = "sigpipe-safe-payload"
+  t.assert(wl_window_set_clipboard(&ws, cs.cstr, cs.len), "set clipboard for sigpipe test")
+  wl_push_recv_fd(&ws, pfds[1])
+  wl_handle_event(&ws, 55, 1, &empty_pl[0], 0)
+  t.assert_eq(ws.recv_fd_count, 0.to_usize, "send fd popped and closed cleanly after EPIPE")
+  wl_window_close(&ws)
+  t.assert_eq(next_unused_fd(), base_fd, "zero fd leak after EPIPE send")
+
+  # 3. wl_send_raw complete transfer and fast fail on closed peer
+  sv_tx = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv_tx[0]), 0, "socketpair for wl_send_raw")
+  big = StaticArray[U8, 2048].zero()
+  bi: Usize = 0
+  while bi < 2048
+    big[bi] = (bi & 0xFF).to_u8
+    bi += 1
+  end
+  t.assert(wl_send_raw(sv_tx[0], &big[0], 2048, -1), "wl_send_raw sends 2048 bytes")
+  got_big = StaticArray[U8, 2048].zero()
+  rn = t_recv(sv_tx[1], &got_big[0], 2048, wl_msg_dontwait())
+  t.assert_eq(rn, 2048.to_isize, "peer received all 2048 bytes")
+  t.assert_eq(got_big[2047], 0xFF.to_u8, "last byte intact")
+  _ = wl_close(sv_tx[1])
+  t.assert(!wl_send_raw(sv_tx[0], &big[0], 64, -1), "wl_send_raw returns false on closed peer")
+  _ = wl_close(sv_tx[0])
+
+  # 4. wl_pump_events closes cleanly on malformed wire framing (size < 8, misaligned, > cap)
+  bad_sizes = [0.to_u32, 10.to_u32, 20000.to_u32]
+  si: Usize = 0
+  while si < 3
+    sv_m = StaticArray[I32, 2].zero()
+    t.assert_eq(t_socketpair(1, 1, 0, &sv_m[0]), 0, "socketpair for framing test")
+    wm = wl_window_empty()
+    wm.fd = sv_m[0]
+    wm.connected = true
+    hdr = StaticArray[U8, 8].zero()
+    wl_put_u32(&hdr[0], 0, 1)
+    wl_put_u32(&hdr[0], 4, (bad_sizes[si] << 16) | 0)
+    t.assert(wl_send_raw(sv_m[1], &hdr[0], 8, -1), "send corrupt header")
+    ok_pump = wl_pump_events(&wm, 50)
+    t.assert(!ok_pump and wm.closed, "corrupt framing closes connection cleanly")
+    t.assert_eq(wm.recv_len, 0.to_usize, "corrupt framing clears recv_len")
+    _ = wl_close(sv_m[1])
+    wl_window_close(&wm)
+    si += 1
+  end
+
+  # 5. Wayland clipboard: unattached pending offer destroy + selection(0) clears stale clipboard
+  sv_cb = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv_cb[0]), 0, "socketpair for offer lifecycle")
+  wc = wl_window_empty()
+  wc.fd = sv_cb[0]
+  wc.connected = true
+  wc.data_device_id = 30
+  old_s = "stale-wl-clip"
+  t.assert(wl_window_set_clipboard(&wc, old_s.cstr, old_s.len), "seed stale clipboard")
+  wc.data_source_id = 0
+
+  opl = StaticArray[U8, 8].zero()
+  wl_put_u32(&opl[0], 0, 801)
+  wl_handle_event(&wc, 30, 0, &opl[0], 4) # data_offer(801)
+  wl_put_u32(&opl[0], 0, 802)
+  wl_handle_event(&wc, 30, 0, &opl[0], 4) # data_offer(802) supersedes 801
+  dwire = StaticArray[U8, 64].zero()
+  dg = t_recv(sv_cb[1], &dwire[0], 64, wl_msg_dontwait())
+  t.assert_eq(dg, 8.to_isize, "superseded unattached offer destroyed")
+  t.assert_eq(wl_get_u32(&dwire[0], 0), 801.to_u32, "destroy targets superseded offer 801")
+  t.assert_eq((wl_get_u32(&dwire[0], 4) & 0xFFFF).to_i32, 2, "wl_data_offer.destroy opcode 2")
+
+  wl_put_u32(&opl[0], 0, 0)
+  wl_handle_event(&wc, 30, 5, &opl[0], 4) # selection(0)
+  t.assert_eq(wc.clipboard_len, 0.to_usize, "selection(0) clears stale clipboard_len")
+  cb_out = StaticArray[U8, 32].zero()
+  t.assert_eq(wl_window_get_clipboard(&wc, &cb_out[0], 32), 0.to_usize, "get_clipboard returns 0 after selection(0)")
+  _ = wl_close(sv_cb[1])
+  wl_window_close(&wc)
+
+  # 6. Zero/negative dimensions rejected & absolute WAYLAND_DISPLAY works without XDG_RUNTIME_DIR
+  wd = wl_window_empty()
+  t.assert(!wl_window_open_mode(&wd, "bad", 0, 64, false), "wl rejects width == 0")
+  t.assert(!wl_window_open_mode(&wd, "bad", 64, -1, false), "wl rejects height < 0")
+  t.assert_eq(next_unused_fd(), base_fd, "zero fd leak before abs wayland test")
+
+  pid = t_getpid()
+  abs_path = "/tmp/hlwin_abs_wl_#{pid}"
+  _ = t_unlink(abs_path.cstr)
+  srv = wl_socket(wl_af_unix(), wl_sock_stream() | wl_sock_cloexec(), 0)
+  t.assert(srv >= 0, "abs wayland mock socket")
+  sa = SockAddrUn.zero()
+  pi: Usize = 0
+  while pi < abs_path.len and pi < wl_sun_path_max() - 1
+    sa.sun_path[pi] = abs_path[pi]
+    pi += 1
+  end
+  sa.sun_path[pi] = 0
+  addr_len = (2 + pi + 1).to_u32
+  wl_set_sun_addr(&sa, addr_len)
+  t.assert_eq(t_bind(srv, &sa, addr_len), 0, "abs mock bind")
+  t.assert_eq(t_listen(srv, 2), 0, "abs mock listen")
+  defer cleanup_mock_srv(srv, abs_path)
+
+  fd_before_abs = next_unused_fd()
+
+  old_xdg = env.get("XDG_RUNTIME_DIR")
+  old_wl = env.get("WAYLAND_DISPLAY")
+  _ = env.unset("XDG_RUNTIME_DIR")
+  _ = env.set("WAYLAND_DISPLAY", abs_path)
+  defer restore_env_var("XDG_RUNTIME_DIR", old_xdg)
+  defer restore_env_var("WAYLAND_DISPLAY", old_wl)
+
+  t.assert(win_has_wayland_env(), "win_has_wayland_env accepts absolute WAYLAND_DISPLAY without XDG_RUNTIME_DIR")
+  srv_th = thread.spawn(fn() -> Void do
+      cfd = t_accept(srv, nil, nil)
+      if cfd >= 0
+        rbuf = StaticArray[U8, 2048].zero()
+        _ = wl_recv(cfd, &rbuf[0], 2048, 0)
+        gmsg = WlMsgBuf.zero()
+        push_wl_global(&gmsg, 2, 1, "wl_compositor", 4)
+        push_wl_global(&gmsg, 2, 2, "wl_shm", 1)
+        push_wl_global(&gmsg, 2, 3, "xdg_wm_base", 2)
+        _ = wl_send_msg(cfd, &gmsg, -1)
+        # Wait for xdg_wm_base.get_xdg_surface (obj=6, op=2) then send configure
+        sent_cfg = false
+        polls: I32 = 0
+        while polls < 30 and !sent_cfg
+          pfd = Pollfd.new(cfd, 1, 0)
+          if wl_poll(&pfd, 1, 25) > 0
+            nr = wl_recv(cfd, &rbuf[0], 2048, wl_msg_dontwait())
+            if nr <= 0
+              break
+            end
+            off: Usize = 0
+            while off + 8 <= nr.to_usize
+              oid = wl_get_u32(&rbuf[0], off)
+              sop = wl_get_u32(&rbuf[0], off + 4)
+              msz = (sop >> 16).to_usize
+              op = (sop & 0xFFFF).to_u16
+              if msz < 8 or off + msz > nr.to_usize
+                break
+              end
+              if oid == 6 and op == 2 and msz >= 16
+                xsid = wl_get_u32(&rbuf[0], off + 8)
+                cmsg = WlMsgBuf.zero()
+                sc = wl_msg_begin(&cmsg, xsid, 0)
+                wl_msg_u32(&cmsg, 1)
+                wl_msg_end(&cmsg, sc, 0)
+                _ = wl_send_msg(cfd, &cmsg, -1)
+                sent_cfg = true
+              end
+              off = off + msz
+            end
+          end
+          polls += 1
+        end
+        pfd2 = Pollfd.new(cfd, 1, 0)
+        _ = wl_poll(&pfd2, 1, 50)
+        _ = wl_close(cfd)
+      end
+    end)
+
+  w_abs = wl_window_empty()
+  t.assert(wl_window_open(&w_abs, "abs-wl", 64, 64), "wl_window_open succeeds via absolute WAYLAND_DISPLAY")
+  wl_window_close(&w_abs)
+  t.assert(srv_th.join(), "abs mock server joined")
+  t.assert_eq(next_unused_fd(), fd_before_abs, "zero fd leak after abs wayland open/close")
+end
+
+def test_x11_mods_locked_click_shift_tab_clipboard_and_dims() -> Void
+  # 1. Shift+Tab (XK_ISO_Left_Tab = 0xFE20) maps to EditKey.tab
+  t.assert(win_x11_keysym_to_edit_key(0xFE20) == EditKey.tab, "XK_ISO_Left_Tab maps to EditKey.tab")
+
+  xw = x11_window_empty()
+  xw.fn_lookup_string = bitcast[Ptr[U8]](&mock_x11_lookup)
+  xev = StaticArray[U8, 192].zero()
+
+  g_mock_x11_ksym = 0xFE20
+  x11_write_i32(&xev[0], 0, 2) # KeyPress
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(xw.input.tab_pressed and xw.input.key_tab, "X11 ISO_Left_Tab sets tab_pressed and key_tab")
+
+  # 2. Modifier press/release updates ctrl_down/shift_down immediately despite pre-event ev.state
+  x11_write_i32(&xev[0], 80, 0) # ev.state == 0 before Ctrl press
+  g_mock_x11_ksym = 0xFFE3 # XK_Control_L
+  x11_write_i32(&xev[0], 0, 2) # KeyPress
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(xw.input.ctrl_down, "X11 Control_L KeyPress sets ctrl_down immediately")
+
+  x11_write_i32(&xev[0], 80, 4) # ev.state == ControlMask before Ctrl release
+  x11_write_i32(&xev[0], 0, 3) # KeyRelease
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(!xw.input.ctrl_down, "X11 Control_L KeyRelease clears ctrl_down immediately")
+
+  # Holding both LShift and RShift: releasing one keeps shift_down true until both released
+  x11_write_i32(&xev[0], 80, 0)
+  g_mock_x11_ksym = 0xFFE1 # XK_Shift_L
+  x11_write_i32(&xev[0], 0, 2)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  g_mock_x11_ksym = 0xFFE2 # XK_Shift_R
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(xw.input.shift_down, "both shifts held -> shift_down true")
+  x11_write_i32(&xev[0], 80, 1)
+  g_mock_x11_ksym = 0xFFE1
+  x11_write_i32(&xev[0], 0, 3)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(xw.input.shift_down, "releasing LShift while RShift held keeps shift_down true")
+  g_mock_x11_ksym = 0xFFE2
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(!xw.input.shift_down, "releasing final RShift clears shift_down")
+
+  # 3. ButtonPress while pointer_locked must not spike mouse_dx/mouse_dy
+  xw.pointer_locked = true
+  xw.input.mouse_x = 200
+  xw.input.mouse_y = 150
+  x11_begin_frame_input(&xw)
+  bev = StaticArray[U8, 192].zero()
+  x11_write_i32(&bev[0], 0, 4)   # ButtonPress
+  x11_write_i32(&bev[0], 64, 12) # x = 12
+  x11_write_i32(&bev[0], 68, 34) # y = 34
+  x11_write_i32(&bev[0], 84, 1)  # left button
+  x11_dispatch_event(&xw, nil, &bev[0])
+  t.assert(xw.input.mouse_down and xw.input.mouse_pressed, "locked ButtonPress registers button")
+  t.assert_eq(xw.input.mouse_dx, 0, "locked ButtonPress causes zero mouse_dx spike")
+  t.assert_eq(xw.input.mouse_dy, 0, "locked ButtonPress causes zero mouse_dy spike")
+  t.assert_eq(xw.input.mouse_x, 200, "locked ButtonPress preserves mouse_x")
+  xw.pointer_locked = false
+
+  # 4. Stale clipboard cleared on SelectionNotify(prop == 0) and on owner == 0
+  s1 = "stale-x11-1"
+  t.assert(x11_window_set_clipboard(&xw, s1.cstr, s1.len), "seed x11 clipboard 1")
+  xw.owns_clipboard = false
+  snev = StaticArray[U8, 192].zero()
+  x11_write_i32(&snev[0], 0, 31) # SelectionNotify
+  x11_write_u64(&snev[0], 56, 0) # prop == None
+  x11_handle_selection_notify(&xw, &g_mock_alloc_buf[0], &snev[0])
+  t.assert_eq(xw.clipboard_len, 0.to_usize, "SelectionNotify(prop==0) clears stale clipboard")
+
+  s2 = "stale-x11-2"
+  t.assert(x11_window_set_clipboard(&xw, s2.cstr, s2.len), "seed x11 clipboard 2")
+  xw.connected = true
+  xw.owns_clipboard = false
+  xw.display = &g_mock_alloc_buf[0]
+  xw.clipboard_atom = 10
+  xw.utf8_string_atom = 11
+  xw.hlwin_sel_atom = 12
+  xw.fn_get_selection_owner = bitcast[Ptr[U8]](&mock_x11_get_sel_owner)
+  xw.fn_convert_selection = bitcast[Ptr[U8]](&mock_x11_conv_sel)
+  g_mock_x11_sel_owner = 0
+  out = StaticArray[U8, 32].zero()
+  t.assert_eq(x11_window_get_clipboard(&xw, &out[0], 32), 0.to_usize, "owner==0 returns 0 bytes")
+  t.assert_eq(xw.clipboard_len, 0.to_usize, "owner==0 clears stale clipboard_len")
+  xw.display = nil
+  x11_window_close(&xw)
+
+  # 5. Zero/negative dimensions rejected
+  xw2 = x11_window_empty()
+  t.assert(!x11_window_open_mode(&xw2, "bad", 0, 100, false), "x11 rejects width == 0")
+  t.assert(!x11_window_open_mode(&xw2, "bad", 100, -5, false), "x11 rejects height < 0")
+end
+
+def test_win32_resize_clipboard_surrogates_setcursor_and_dims() -> Void
+  # 1. WM_SIZE resize preserves clipboard buffer
+  w = win32_window_empty()
+  t.assert(win32_recreate_buffer(&w, 64, 64), "initial win32 buffer")
+  cs = "keep-across-resize"
+  t.assert(win32_window_set_clipboard(&w, cs.cstr, cs.len), "set clipboard before resize")
+  _ = win32_dispatch_message(&w, 0x0005, 0, (96 << 16) | 128) # WM_SIZE 128x96
+  t.assert_eq(w.width, 128, "WM_SIZE updated width")
+  t.assert_eq(w.height, 96, "WM_SIZE updated height")
+  t.assert(w.pixels != nil, "WM_SIZE kept valid pixels")
+  cout = StaticArray[U8, 32].zero()
+  cn = win32_window_get_clipboard(&w, &cout[0], 32)
+  t.assert_eq(cn, 18.to_usize, "WM_SIZE preserved clipboard_len")
+  t.assert(wl_bytes_eq_cstr(&cout[0], 18, "keep-across-resize"), "WM_SIZE preserved clipboard bytes")
+
+  # 2. UTF-16 surrogate pair recombination in WM_CHAR (U+1F600 = D83D + DE00 -> F0 9F 98 80)
+  win32_begin_frame_input(&w)
+  _ = win32_dispatch_message(&w, 0x0102, 0xD83D, 0)
+  t.assert_eq(w.input.text_len, 0.to_usize, "high surrogate buffers without emitting")
+  t.assert_eq(w.high_surrogate, 0xD83D.to_u32, "high surrogate saved")
+  _ = win32_dispatch_message(&w, 0x0102, 0xDE00, 0)
+  t.assert_eq(w.high_surrogate, 0.to_u32, "surrogate cleared after pair")
+  t.assert_eq(w.input.text_len, 4.to_usize, "recombined surrogate emitted 4-byte UTF-8")
+  t.assert_eq(w.input.text_utf8[0], 0xF0.to_u8, "emoji byte 0")
+  t.assert_eq(w.input.text_utf8[1], 0x9F.to_u8, "emoji byte 1")
+  t.assert_eq(w.input.text_utf8[2], 0x98.to_u8, "emoji byte 2")
+  t.assert_eq(w.input.text_utf8[3], 0x80.to_u8, "emoji byte 3")
+
+  # Orphan low surrogate ignored, and WM_KILLFOCUS clears pending high surrogate
+  _ = win32_dispatch_message(&w, 0x0102, 0xDE00, 0)
+  t.assert_eq(w.input.text_len, 4.to_usize, "orphan low surrogate ignored")
+  _ = win32_dispatch_message(&w, 0x0102, 0xD83D, 0)
+  _ = win32_dispatch_message(&w, 0x0008, 0, 0) # WM_KILLFOCUS
+  t.assert_eq(w.high_surrogate, 0.to_u32, "WM_KILLFOCUS clears pending high surrogate")
+
+  # 3. GetClipboardData == nil clears stale clipboard
+  w.connected = true
+  w.hwnd = &g_mock_alloc_buf[0]
+  w.fn_open_clipboard = bitcast[Ptr[Void]](&mock_open_cb)
+  w.fn_close_clipboard = bitcast[Ptr[Void]](&mock_close_cb)
+  w.fn_get_clipboard_data = bitcast[Ptr[Void]](&mock_w32_get_cb_data)
+  w.fn_global_lock = bitcast[Ptr[Void]](&mock_glock)
+  w.fn_global_unlock = bitcast[Ptr[Void]](&mock_gunlock)
+  g_mock_open_ok = 1
+  g_mock_w32_get_cb_ret = nil
+  t.assert_eq(win32_window_get_clipboard(&w, &cout[0], 32), 0.to_usize, "GetClipboardData==nil returns 0")
+  t.assert_eq(w.clipboard_len, 0.to_usize, "GetClipboardData==nil clears stale clipboard_len")
+
+  # 4. WM_SETCURSOR (HTCLIENT) returns 1 and applies current cursor; non-HTCLIENT returns 0
+  g_mock_w32_last_cursor_id = 0
+  w.current_cursor = CursorShape.text
+  w.fn_load_cursor = bitcast[Ptr[Void]](&mock_w32_load_cursor)
+  w.fn_set_cursor = bitcast[Ptr[Void]](&mock_w32_set_cursor)
+  win32_set_wnd_proc_hooks(&w, nil, nil)
+  r_client = win32_wnd_proc(&g_mock_alloc_buf[0], 0x0020, 0, 1) # HTCLIENT
+  r_caption = win32_wnd_proc(&g_mock_alloc_buf[0], 0x0020, 0, 2) # HTCAPTION
+  win32_set_wnd_proc_hooks(nil, nil, nil)
+  t.assert_eq(r_client, 1.to_i64, "WM_SETCURSOR HTCLIENT returns 1")
+  t.assert_eq(g_mock_w32_last_cursor_id, 32513.to_usize, "WM_SETCURSOR applied IDC_IBEAM")
+  t.assert_eq(r_caption, 0.to_i64, "WM_SETCURSOR non-client falls through")
+
+  # 5. win32_pump_events honors timeout_ms via MsgWaitForMultipleObjects when queue is empty
+  g_mock_w32_wait_calls = 0
+  g_mock_w32_last_wait_ms = 0
+  w.fn_peek_message = bitcast[Ptr[Void]](&mock_w32_peek_empty)
+  w.fn_translate_message = bitcast[Ptr[Void]](&mock_w32_trans_noop)
+  w.fn_dispatch_message = bitcast[Ptr[Void]](&mock_w32_disp_noop)
+  w.fn_msg_wait = bitcast[Ptr[Void]](&mock_w32_msg_wait)
+  t.assert(win32_pump_events(&w, 17), "win32_pump_events with timeout succeeds")
+  t.assert_eq(g_mock_w32_wait_calls, 1, "MsgWaitForMultipleObjects called once")
+  t.assert_eq(g_mock_w32_last_wait_ms, 17.to_u32, "MsgWaitForMultipleObjects received timeout_ms=17")
+
+  w.hwnd = nil
+  win32_window_close(&w)
+
+  # 6. Zero/negative dimensions rejected on Win32 and Cocoa
+  w_bad = win32_window_empty()
+  t.assert(!win32_window_open_mode(&w_bad, "bad", 0, 100, false), "win32 rejects width == 0")
+  t.assert(!win32_window_open_mode(&w_bad, "bad", 100, -1, false), "win32 rejects height < 0")
+  cw_bad = cocoa_window_empty()
+  t.assert(!cocoa_window_open_mode(&cw_bad, "bad", 0, 100, false), "cocoa rejects width == 0")
+end

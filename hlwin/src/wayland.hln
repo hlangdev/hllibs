@@ -22,6 +22,8 @@ const prot_read_write: I32 = 3
 const map_shared: I32 = 1
 const mfd_cloexec: U32 = 1
 const pollin: I16 = 1
+const pollout: I16 = 4
+const pollerr_mask: I16 = 0x0038
 
 const wl_display_id: U32 = 1
 
@@ -41,6 +43,14 @@ const wl_sun_path_cap: Usize = 108
 const cmsg_level_off: Usize = 8
 @[cfg(any(os = "linux", os = "windows"))]
 const cmsg_type_off: Usize = 12
+@[cfg(any(os = "linux", os = "windows"))]
+const cmsg_data_off: Usize = 16
+@[cfg(any(os = "linux", os = "windows"))]
+const cmsg_align_mask: Usize = 7
+@[cfg(any(os = "linux", os = "windows"))]
+const cmsg_fd_len: Usize = 20
+@[cfg(any(os = "linux", os = "windows"))]
+const cmsg_fd_space: Usize = 24
 
 @[cfg(os = "freebsd")]
 const sock_cloexec: I32 = 0x10000000
@@ -58,6 +68,14 @@ const wl_sun_path_cap: Usize = 104
 const cmsg_level_off: Usize = 4
 @[cfg(os = "freebsd")]
 const cmsg_type_off: Usize = 8
+@[cfg(os = "freebsd")]
+const cmsg_data_off: Usize = 16
+@[cfg(os = "freebsd")]
+const cmsg_align_mask: Usize = 7
+@[cfg(os = "freebsd")]
+const cmsg_fd_len: Usize = 20
+@[cfg(os = "freebsd")]
+const cmsg_fd_space: Usize = 24
 
 @[cfg(os = "macos")]
 const sock_cloexec: I32 = 0
@@ -75,6 +93,14 @@ const wl_sun_path_cap: Usize = 104
 const cmsg_level_off: Usize = 4
 @[cfg(os = "macos")]
 const cmsg_type_off: Usize = 8
+@[cfg(os = "macos")]
+const cmsg_data_off: Usize = 12
+@[cfg(os = "macos")]
+const cmsg_align_mask: Usize = 3
+@[cfg(os = "macos")]
+const cmsg_fd_len: Usize = 16
+@[cfg(os = "macos")]
+const cmsg_fd_space: Usize = 16
 
 @[cfg(any(os = "linux", os = "windows"))]
 @[repr(C)]
@@ -164,6 +190,20 @@ struct Msghdr
   msg_flags: I32
 end
 
+@[cfg(any(os = "linux", os = "windows"))]
+@[nogc]
+def wl_set_msg_control(msg: Ptr[Msghdr], ctrl: Ptr[U8]?, clen: Usize) -> Void
+  msg.msg_control = ctrl
+  msg.msg_controllen = clen
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def wl_set_msg_control(msg: Ptr[Msghdr], ctrl: Ptr[U8]?, clen: Usize) -> Void
+  msg.msg_control = ctrl
+  msg.msg_controllen = clen.to_u32
+end
+
 @[repr(C)]
 struct Pollfd
   fd: I32
@@ -171,24 +211,182 @@ struct Pollfd
   revents: I16
 end
 
-extern "C" def wl_socket(domain: I32, kind: I32, proto: I32) -> I32 = "socket"
-extern "C" def wl_connect(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "connect"
-extern "C" def wl_sendmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize = "sendmsg"
-extern "C" def wl_recvmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize = "recvmsg"
-extern "C" def wl_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
-extern "C" def wl_poll(fds: Ptr[Pollfd], nfds: Usize, timeout_ms: I32) -> I32 = "poll"
-extern "C" def wl_close(fd: I32) -> I32 = "close"
-extern "C" def wl_pipe(fds: Ptr[I32]) -> I32 = "pipe"
-extern "C" def wl_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
-extern "C" def wl_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
 extern "C" def wl_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
-extern "C" def wl_memfd_create(name: Ptr[U8], flags: U32) -> I32 = "memfd_create"
-extern "C" def wl_ftruncate(fd: I32, length: I64) -> I32 = "ftruncate"
-extern "C" def wl_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8]? = "mmap"
-extern "C" def wl_munmap(addr: Ptr[U8], length: Usize) -> I32 = "munmap"
 extern "C" def wl_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
 extern "C" def wl_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def wl_free(ptr: Ptr[U8]) -> Void = "free"
+
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_socket(domain: I32, kind: I32, proto: I32) -> I32 = "socket"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_connect(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "connect"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_sendmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize = "sendmsg"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_recvmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize = "recvmsg"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_poll(fds: Ptr[Pollfd], nfds: Usize, timeout_ms: I32) -> I32 = "poll"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_close(fd: I32) -> I32 = "close"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_memfd_create(name: Ptr[U8], flags: U32) -> I32 = "memfd_create"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_ftruncate(fd: I32, length: I64) -> I32 = "ftruncate"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8]? = "mmap"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_munmap(addr: Ptr[U8], length: Usize) -> I32 = "munmap"
+@[cfg(any(os = "linux", os = "freebsd"))]
+extern "C" def wl_signal(sig: I32, handler: Usize) -> Usize = "signal"
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_socket(domain: I32, kind: I32, proto: I32) -> I32
+  _ = domain
+  _ = kind
+  _ = proto
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_connect(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32
+  _ = fd
+  _ = addr
+  _ = addrlen
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_sendmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize
+  _ = fd
+  _ = msg
+  _ = flags
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_recvmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize
+  _ = fd
+  _ = msg
+  _ = flags
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize
+  _ = fd
+  _ = buf
+  _ = len
+  _ = flags
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_poll(fds: Ptr[Pollfd], nfds: Usize, timeout_ms: I32) -> I32
+  _ = fds
+  _ = nfds
+  _ = timeout_ms
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_close(fd: I32) -> I32
+  _ = fd
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_pipe(fds: Ptr[I32]) -> I32
+  _ = fds
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
+  _ = fd
+  _ = buf
+  _ = count
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
+  _ = fd
+  _ = buf
+  _ = count
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_memfd_create(name: Ptr[U8], flags: U32) -> I32
+  _ = name
+  _ = flags
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_ftruncate(fd: I32, length: I64) -> I32
+  _ = fd
+  _ = length
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8]?
+  _ = addr
+  _ = length
+  _ = prot
+  _ = flags
+  _ = fd
+  _ = offset
+  nil
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_munmap(addr: Ptr[U8], length: Usize) -> I32
+  _ = addr
+  _ = length
+  -1
+end
+
+@[cfg(any(os = "windows", os = "macos"))]
+@[nogc]
+def wl_signal(sig: I32, handler: Usize) -> Usize
+  _ = sig
+  _ = handler
+  0
+end
+
+g_wl_sigpipe_ignored: Bool = false
+
+@[nogc]
+def wl_ignore_sigpipe() -> Void
+  if !g_wl_sigpipe_ignored
+    _ = wl_signal(13, 1) # SIGPIPE = 13, SIG_IGN = 1 on Linux and FreeBSD
+    g_wl_sigpipe_ignored = true
+  end
+end
 
 @[nogc]
 def wl_cstr_len(p: Ptr[U8]) -> Usize
@@ -328,24 +526,49 @@ def wl_send_raw(fd: I32, data: Ptr[U8], len: Usize, attach_fd: I32) -> Bool
   if len == 0
     return true
   end
-  iov = Iovec.new(data, len)
+  if fd < 0
+    return false
+  end
   ctrl = StaticArray[U8, 32].zero()
-  msg = Msghdr.zero()
-  msg.msg_iov = &iov
-  msg.msg_iovlen = 1
-
-  if attach_fd >= 0
-    cmsg_len: Usize = 20
-    wl_put_u32(&ctrl[0], 0, cmsg_len.to_u32)
+  has_fd = attach_fd >= 0
+  if has_fd
+    wl_put_u32(&ctrl[0], 0, cmsg_fd_len.to_u32)
     wl_put_u32(&ctrl[0], cmsg_level_off, sol_socket.to_u32)
     wl_put_u32(&ctrl[0], cmsg_type_off, scm_rights.to_u32)
-    wl_put_u32(&ctrl[0], 16, attach_fd.to_u32)
-    msg.msg_control = &ctrl[0]
-    msg.msg_controllen = 24
+    wl_put_u32(&ctrl[0], cmsg_data_off, attach_fd.to_u32)
   end
 
-  sent = wl_sendmsg(fd, &msg, msg_nosignal)
-  sent > 0
+  sent_total: Usize = 0
+  retries: I32 = 0
+  while sent_total < len
+    iov = Iovec.new(&data[sent_total], len - sent_total)
+    msg = Msghdr.zero()
+    msg.msg_iov = &iov
+    msg.msg_iovlen = 1
+    if has_fd
+      wl_set_msg_control(&msg, &ctrl[0], cmsg_fd_space)
+    end
+
+    sent = wl_sendmsg(fd, &msg, msg_nosignal)
+    if sent > 0
+      sent_total = sent_total + sent.to_usize
+      has_fd = false
+      retries = 0
+    elsif sent == 0
+      return false
+    else
+      if retries >= 8
+        return false
+      end
+      pfd = Pollfd.new(fd, pollout, 0)
+      pr = wl_poll(&pfd, 1, 25)
+      if pr <= 0 or (pfd.revents & pollerr_mask) != 0
+        return false
+      end
+      retries += 1
+    end
+  end
+  true
 end
 
 struct WlWindow
@@ -766,9 +989,13 @@ def wl_window_get_clipboard(w: Ptr[WlWindow], out: Ptr[U8], cap: Usize) -> Usize
           got: Usize = 0
           polls: I32 = 0
           eof = false
-          while got < 4095 and polls < 5
+          while got < 4095 and polls < 64
+            wait_ms: I32 = 10
+            if got == 0
+              wait_ms = 20
+            end
             pfd = Pollfd.new(pfds[0], pollin, 0)
-            pr = wl_poll(&pfd, 1, 15)
+            pr = wl_poll(&pfd, 1, wait_ms)
             if pr <= 0
               break
             end
@@ -1057,9 +1284,15 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
   if opcode == 0
     if w.buf_ids[0] != 0 and obj_id == w.buf_ids[0]
       w.buf_busy[0] = false
+      if w.buf_busy[w.back_idx]
+        w.back_idx = 0
+      end
       return
     elsif w.buf_ids[1] != 0 and obj_id == w.buf_ids[1]
       w.buf_busy[1] = false
+      if w.buf_busy[w.back_idx]
+        w.back_idx = 1
+      end
       return
     end
   end
@@ -1256,7 +1489,14 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
   # wl_data_device events: data_offer (0), selection (5)
   if w.data_device_id != 0 and obj_id == w.data_device_id
     if opcode == 0 and plen >= 4
-      w.pending_offer_id = wl_get_u32(payload, 0)
+      new_offer = wl_get_u32(payload, 0)
+      if w.pending_offer_id != 0 and w.pending_offer_id != w.sel_offer_id and w.pending_offer_id != new_offer and w.connected and w.fd >= 0
+        md = WlMsgBuf.zero()
+        sd = wl_msg_begin(&md, w.pending_offer_id, 2)
+        wl_msg_end(&md, sd, 2)
+        _ = wl_send_msg(w.fd, &md, -1)
+      end
+      w.pending_offer_id = new_offer
       w.pending_offer_has_utf8 = false
       w.pending_offer_mime = 0
     elsif opcode == 5 and plen >= 4
@@ -1271,9 +1511,25 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       if offer_id != 0 and offer_id == w.pending_offer_id and w.pending_offer_mime > 0
         w.sel_offer_mime = w.pending_offer_mime
         w.sel_offer_has_utf8 = true
+        w.pending_offer_id = 0
+        w.pending_offer_has_utf8 = false
+        w.pending_offer_mime = 0
       else
+        if offer_id != 0 and offer_id == w.pending_offer_id
+          w.pending_offer_id = 0
+          w.pending_offer_has_utf8 = false
+          w.pending_offer_mime = 0
+        end
         w.sel_offer_mime = 0
         w.sel_offer_has_utf8 = false
+        if w.data_source_id == 0
+          w.clipboard_len = 0
+          cb_clr_opt = w.clipboard_buf
+          if cb_clr_opt != nil
+            cb_clr: Ptr[U8] = cb_clr_opt
+            cb_clr[0] = 0
+          end
+        end
       end
     end
     return
@@ -1306,6 +1562,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     if opcode == 1
       send_fd = wl_pop_recv_fd(w)
       if send_fd >= 0
+        wl_ignore_sigpipe()
         cb_send_opt = w.clipboard_buf
         if cb_send_opt != nil
           cb_send: Ptr[U8] = cb_send_opt
@@ -1434,34 +1691,33 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
     rmsg = Msghdr.zero()
     rmsg.msg_iov = &iov
     rmsg.msg_iovlen = 1
-    rmsg.msg_control = &ctrl[0]
-    rmsg.msg_controllen = 256
+    wl_set_msg_control(&rmsg, &ctrl[0], 256)
     n = wl_recvmsg(w.fd, &rmsg, msg_dontwait | msg_cmsg_cloexec)
-    if n == 0 or (n < 0 and (pfd.revents & 0x0038) != 0)
+    if n == 0 or (n < 0 and (pfd.revents & pollerr_mask) != 0)
       w.closed = true
       return false
     end
     if n > 0
       w.recv_len = w.recv_len + n.to_usize
       ctrl_len = rmsg.msg_controllen.to_usize
-      if ctrl_len >= 16
+      if ctrl_len >= cmsg_data_off
         coff: Usize = 0
-        while coff + 16 <= ctrl_len
+        while coff + cmsg_data_off <= ctrl_len
           cmsg_len = wl_get_u32(&ctrl[0], coff).to_usize
           cmsg_level = bitcast[I32](wl_get_u32(&ctrl[0], coff + cmsg_level_off))
           cmsg_type = bitcast[I32](wl_get_u32(&ctrl[0], coff + cmsg_type_off))
-          if cmsg_len < 16 or coff + cmsg_len > ctrl_len
+          if cmsg_len < cmsg_data_off or coff + cmsg_len > ctrl_len
             break
           end
           if cmsg_level == sol_socket and cmsg_type == scm_rights
-            foff = coff + 16
+            foff = coff + cmsg_data_off
             while foff + 4 <= coff + cmsg_len
               rfd = bitcast[I32](wl_get_u32(&ctrl[0], foff))
               wl_push_recv_fd(w, rfd)
               foff += 4
             end
           end
-          step = (cmsg_len + 7) & (0xFFFFFFFFFFFFFFF8.to_usize)
+          step = (cmsg_len + cmsg_align_mask) & (0xFFFFFFFFFFFFFFFF.to_usize - cmsg_align_mask)
           if step == 0
             break
           end
@@ -1477,7 +1733,12 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
     size_op = wl_get_u32(rb, off + 4)
     msg_size = (size_op >> 16).to_usize
     opcode = (size_op & 0xFFFF).to_u16
-    if msg_size < 8 or off + msg_size > w.recv_len
+    if msg_size < 8 or (msg_size & 3) != 0 or msg_size > wl_recv_buf_cap
+      w.closed = true
+      w.recv_len = 0
+      return false
+    end
+    if off + msg_size > w.recv_len
       break
     end
     wl_handle_event(w, obj_id, opcode, &rb[off + 8], msg_size - 8)
@@ -1535,11 +1796,9 @@ end
 @[nogc]
 def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
   w.* = wl_window_empty()
-  xdg_opt = wl_getenv("XDG_RUNTIME_DIR")
-  if xdg_opt == nil
+  if width <= 0 or height <= 0
     return false
   end
-  xdg: Ptr[U8] = xdg_opt
   disp_opt = wl_getenv("WAYLAND_DISPLAY")
   if disp_opt == nil
     return false
@@ -1548,21 +1807,40 @@ def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I3
   if disp[0] == 0
     return false
   end
-
-  xdg_len = wl_cstr_len(xdg)
   disp_len = wl_cstr_len(disp)
-  if xdg_len + 1 + disp_len + 1 > wl_sun_path_cap
-    return false
+
+  sa = SockAddrUn.zero()
+  addr_len: U32 = 0
+  if disp[0] == 47
+    if disp_len + 1 > wl_sun_path_cap
+      return false
+    end
+    addr_len = (2 + disp_len + 1).to_u32
+    wl_set_sun_addr(&sa, addr_len)
+    _ = wl_memcpy(&sa.sun_path[0], disp, disp_len)
+    sa.sun_path[disp_len] = 0
+  else
+    xdg_opt = wl_getenv("XDG_RUNTIME_DIR")
+    if xdg_opt == nil
+      return false
+    end
+    xdg: Ptr[U8] = xdg_opt
+    if xdg[0] == 0
+      return false
+    end
+    xdg_len = wl_cstr_len(xdg)
+    if xdg_len + 1 + disp_len + 1 > wl_sun_path_cap
+      return false
+    end
+    addr_len = (2 + xdg_len + 1 + disp_len + 1).to_u32
+    wl_set_sun_addr(&sa, addr_len)
+    _ = wl_memcpy(&sa.sun_path[0], xdg, xdg_len)
+    sa.sun_path[xdg_len] = 47
+    _ = wl_memcpy(&sa.sun_path[xdg_len + 1], disp, disp_len)
+    sa.sun_path[xdg_len + 1 + disp_len] = 0
   end
 
-  addr_len = (2 + xdg_len + 1 + disp_len + 1).to_u32
-  sa = SockAddrUn.zero()
-  wl_set_sun_addr(&sa, addr_len)
-  _ = wl_memcpy(&sa.sun_path[0], xdg, xdg_len)
-  sa.sun_path[xdg_len] = 47
-  _ = wl_memcpy(&sa.sun_path[xdg_len + 1], disp, disp_len)
-  sa.sun_path[xdg_len + 1 + disp_len] = 0
-
+  wl_ignore_sigpipe()
   fd = wl_socket(af_unix, sock_stream | sock_cloexec, 0)
   if fd < 0
     return false
@@ -1700,6 +1978,12 @@ def wl_window_pixel_buffer(w: Ptr[WlWindow]) -> WinPixelBuffer
   p_opt = w.shm_ptr
   if p_opt == nil
     return WinPixelBuffer.new(nil, 0, 0, w.scale_x120)
+  end
+  if w.buf_busy[w.back_idx]
+    other: Usize = 1 - w.back_idx
+    if !w.buf_busy[other]
+      w.back_idx = other
+    end
   end
   base: Ptr[U8] = p_opt
   slot_off = w.back_idx * w.shm_slot_bytes

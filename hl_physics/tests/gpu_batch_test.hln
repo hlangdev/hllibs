@@ -59,4 +59,25 @@ def test_hlgpu_batched_ray_sphere_parity() -> Void
     end
     ri += 1
   end
+
+  # Edge cases: interior ray origin (t == 0.0), exact max_t hit, and negative sphere radius clamped to 0.0.
+  edge_spheres = Array[phys.Sphere].new()
+  edge_spheres.push(phys.Sphere.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 2.0.to_f32))
+  edge_spheres.push(phys.Sphere.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.25.to_f32))
+  edge_spheres.push(phys.Sphere.new(la.Vec3.new(10.0.to_f32, 0.0.to_f32, 5.0.to_f32), 1.0.to_f32))
+  edge_spheres.push(phys.Sphere.new(la.Vec3.new(20.0.to_f32, 0.0.to_f32, 5.0.to_f32), -2.0.to_f32))
+
+  edge_rays = Array[phys.Ray].new()
+  # Inside sphere 0 (also aimed through sphere 1 at t=0.75): must hit sphere 0 at t=0.0.
+  edge_rays.push(phys.Ray.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+  # Exact boundary hit on sphere 2 at t == 4.0 == max_t.
+  edge_rays.push(phys.Ray.new(la.Vec3.new(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+  # Grazing sphere 3 (negative radius -2.0 clamped to 0.0) at offset x=21.0: must miss.
+  edge_rays.push(phys.Ray.new(la.Vec3.new(21.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+
+  edge_hits = gpu.raycast_spheres_batch(edge_rays.as_slice, edge_spheres.as_slice, 4.0.to_f32)
+  t.assert_eq_u64(edge_hits.len.to_u64, 3, "edge batch returned 3 results")
+  t.assert(edge_hits[0].hit and edge_hits[0].sphere_index == 0 and edge_hits[0].t == 0.0.to_f32, "GPU interior ray hits enclosing sphere at t == 0.0")
+  t.assert(edge_hits[1].hit and edge_hits[1].sphere_index == 2 and (edge_hits[1].t - 4.0.to_f32).fabs() < 0.002.to_f32, "GPU exact t == max_t hit accepted")
+  t.assert(!edge_hits[2].hit and edge_hits[2].sphere_index == -1, "GPU negative sphere radius clamped to 0.0")
 end

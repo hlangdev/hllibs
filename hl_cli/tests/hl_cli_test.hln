@@ -870,14 +870,14 @@ def test_typed_accessors_and_config_precedence() -> Void
   # Precedence Level 3: config_defaults overrides built-in defaults
   cfg = map.Map[String, String].new()
   cfg.set("port", "7000")
-  cfg.set("host", "10.0.0.5")
+  cfg.set("host", "192.0.2.5")
   cfg.set("debug", "true")
   cfg.set("run.workers", "16")
 
   match app.parse_with_defaults([], cfg)
   when .ok(m_cfg)
     t.assert_eq_i64(m_cfg.get_i64("port") ?? 0, 7000, "config overrides default port")
-    t.assert_eq_str(m_cfg.get_str("host") ?? "", "10.0.0.5", "config overrides default host")
+    t.assert_eq_str(m_cfg.get_str("host") ?? "", "192.0.2.5", "config overrides default host")
     t.assert_eq_bool(m_cfg.get_flag("debug"), true, "config sets debug flag true")
     t.assert_eq_bool(m_cfg.get_bool_or("debug", false), true, "get_bool_or sees config true")
     t.assert(!m_cfg.is_present("port"), "config port is_present == false")
@@ -902,7 +902,7 @@ def test_typed_accessors_and_config_precedence() -> Void
   when .ok(m_env)
     t.assert_eq_i64(m_env.get_i64("port") ?? 0, 9000, "env overrides config port")
     t.assert_eq_bool(m_env.get_flag("debug"), false, "env overrides config debug")
-    t.assert_eq_str(m_env.get_str("host") ?? "", "10.0.0.5", "unset env still falls back to config host")
+    t.assert_eq_str(m_env.get_str("host") ?? "", "192.0.2.5", "unset env still falls back to config host")
     t.assert(!m_env.is_present("port"), "env port is_present == false")
     t.assert(!m_env.is_present("debug"), "env debug is_present == false")
   when .err(e)
@@ -914,7 +914,7 @@ def test_typed_accessors_and_config_precedence() -> Void
   when .ok(m_cli)
     t.assert_eq_i64(m_cli.get_i64("port") ?? 0, 5050, "CLI overrides env+config port")
     t.assert_eq_bool(m_cli.get_flag("debug"), true, "CLI overrides env+config debug")
-    t.assert_eq_str(m_cli.get_str("host") ?? "", "10.0.0.5", "omitted CLI falls back to config host")
+    t.assert_eq_str(m_cli.get_str("host") ?? "", "192.0.2.5", "omitted CLI falls back to config host")
     t.assert(m_cli.is_present("port"), "CLI port is_present == true")
     t.assert(m_cli.is_present("debug"), "CLI debug is_present == true")
     t.assert(!m_cli.is_present("host"), "config host is_present == false")
@@ -1120,5 +1120,147 @@ def test_completions_escaping_alias_help_and_multi_positional_defaults() -> Void
     t.assert_eq(mm.get_strs("targets").len.to_i64, 2, "multiple positional default split by delimiter")
   when .err(e)
     t.fail("mpos parse err: #{e}")
+  end
+end
+
+def test_neg_pos_short_bundles_scope_isolation_false_constraints_bash_fish_f64() -> Void
+  # 1. Negative numbers accepted as positional arguments; short flag+option bundles work attached or separated
+  napp = CliApp.new("calc", "1.0.0")
+  napp.flag("verbose", "v", "verbose", "Verbose")
+  napp.opt("output", "o", "output", "Output path")
+  napp.positional("a", "First number")
+  napp.positional("b", "Second number")
+  match napp.parse(["-5", "-3.14"])
+  when .ok(mn)
+    t.assert_eq_str(mn.get_str("a") ?? "", "-5", "negative int parsed as positional")
+    t.assert_eq_str(mn.get_str("b") ?? "", "-3.14", "negative float parsed as positional")
+  when .err(e)
+    t.fail("negative positional parse failed: #{e}")
+  end
+
+  match napp.parse(["-voout.txt", "1"])
+  when .ok(mb1)
+    t.assert_eq_bool(mb1.get_flag("verbose"), true, "short bundle -voout.txt sets verbose")
+    t.assert_eq_str(mb1.get_str("output") ?? "", "out.txt", "short bundle -voout.txt attaches remaining chars as option value")
+    t.assert_eq_str(mb1.get_str("a") ?? "", "1", "positional after attached bundle")
+  when .err(e)
+    t.fail("attached short bundle parse failed: #{e}")
+  end
+
+  match napp.parse(["-vo", "out2.txt", "2"])
+  when .ok(mb2)
+    t.assert_eq_bool(mb2.get_flag("verbose"), true, "short bundle -vo out2.txt sets verbose")
+    t.assert_eq_str(mb2.get_str("output") ?? "", "out2.txt", "short bundle -vo consumes next argv as option value")
+  when .err(e)
+    t.fail("separated short bundle parse failed: #{e}")
+  end
+  t.assert(result.is_err(napp.parse(["-vo"])), "short bundle -vo missing value errors")
+
+  # 2. Non-global options with same name stay isolated between parent and subcommand; 3-level global count reset
+  gapp = CliApp.new("mygit", "1.0.0")
+  gapp.add_arg(cli.count_arg("verbose", "v", "verbose", "Verbosity").with_global(true))
+  gapp.opt("mode", "m", "mode", "Root mode", "root-default")
+  remote = Subcommand.new("remote", "Remote ops")
+  remote.opt("mode", "m", "mode", "Remote mode", "remote-default")
+  add_cmd = Subcommand.new("add", "Add remote")
+  remote.add_subcommand(add_cmd)
+  gapp.add_subcommand(remote)
+
+  match gapp.parse(["--mode", "parent-val", "remote"])
+  when .ok(mi1)
+    t.assert_eq_str(mi1.get_str("mode") ?? "", "parent-val", "parent keeps its non-global --mode")
+    sub1 = mi1.subcommand_matches()
+    t.assert(sub1 != nil, "remote subcommand matched")
+    if sub1 != nil
+      t.assert_eq_str(sub1.get_str("mode") ?? "", "remote-default", "child does not inherit parent non-global --mode")
+    end
+  when .err(e)
+    t.fail("non-global isolation parent->child failed: #{e}")
+  end
+
+  match gapp.parse(["remote", "--mode", "child-val"])
+  when .ok(mi2)
+    t.assert_eq_str(mi2.get_str("mode") ?? "", "root-default", "parent is not overwritten by child non-global --mode")
+    sub2 = mi2.subcommand_matches()
+    t.assert(sub2 != nil, "remote subcommand matched 2")
+    if sub2 != nil
+      t.assert_eq_str(sub2.get_str("mode") ?? "", "child-val", "child receives its own non-global --mode")
+    end
+  when .err(e)
+    t.fail("non-global isolation child->parent failed: #{e}")
+  end
+
+  match gapp.parse(["-v", "remote", "--verbose=false", "add", "-v"])
+  when .ok(mc3)
+    t.assert_eq_i64(mc3.get_count("verbose"), 1, "3-level count reset root == 1")
+    r3 = mc3.subcommand_matches()
+    t.assert(r3 != nil, "remote matched in 3-level reset")
+    if r3 != nil
+      t.assert_eq_i64(r3.get_count("verbose"), 1, "3-level count reset mid == 1")
+      a3 = r3.subcommand_matches()
+      t.assert(a3 != nil, "add matched in 3-level reset")
+      if a3 != nil
+        t.assert_eq_i64(a3.get_count("verbose"), 1, "3-level count reset leaf == 1")
+      end
+    end
+  when .err(e)
+    t.fail("3-level count reset parse failed: #{e}")
+  end
+
+  # 3. --flag=false does not trigger conflicts_with, requires_arg, or satisfy ArgGroup
+  capp = CliApp.new("ctool", "1.0.0")
+  capp.flag("json", "", "json", "JSON output")
+  capp.flag("yaml", "", "yaml", "YAML output")
+  capp.opt("out", "o", "out", "Out file")
+  capp.conflicts_with("json", "yaml")
+  capp.requires_arg("json", "out")
+  capp.add_group("fmt", ["json", "yaml"], true, false)
+
+  match capp.parse(["--json=false", "--yaml"])
+  when .ok(mc_ok)
+    t.assert(mc_ok.is_present("json"), "--json=false keeps is_present == true")
+    t.assert_eq_bool(mc_ok.get_flag("json"), false, "--json=false sets flag false")
+    t.assert_eq_bool(mc_ok.get_flag("yaml"), true, "--yaml sets flag true")
+  when .err(e)
+    t.fail("--json=false with --yaml should not conflict or trigger requires_arg: #{e}")
+  end
+  t.assert(result.is_err(capp.parse(["--json=false"])), "--json=false must not satisfy required ArgGroup")
+
+  # 4. Bash single-quote escaping and Fish omitting positional args
+  shapp = CliApp.new("tool'x", "1.0.0")
+  shapp.add_arg(cli.choice_arg("fmt", ["json", "yaml"], "", "fmt", "Format"))
+  shapp.add_subcommand(Subcommand.new("sub\"$x", "Sub"))
+  shapp.positional("input_file", "Input file")
+  match shapp.render_completions("bash")
+  when .ok(bs)
+    t.assert(str.contains(bs, "'tool'\\''x'"), "bash complete command quotes app name with POSIX single-quote escaping")
+    t.assert(str.contains(bs, "sub\\\"\\$x"), "bash compgen -W escapes double quotes and dollar signs")
+  when .err(e)
+    t.fail("bash completion escaping err: #{e}")
+  end
+  match shapp.render_completions("fish")
+  when .ok(fs)
+    t.assert(!str.contains(fs, "Input file"), "fish completion skips positional arguments")
+    t.assert(str.contains(fs, "-l fmt"), "fish completion emits real option -l fmt")
+  when .err(e)
+    t.fail("fish completion positional check err: #{e}")
+  end
+
+  # 5. f64_opt handles >308 mantissa digits with negative exponent without intermediate Inf overflow
+  fapp = CliApp.new("fnum", "1.0.0")
+  fapp.f64_opt("val", "", "val", "Float value")
+  big_dec = "1"
+  zi: Usize = 0
+  while zi < 310
+    big_dec = big_dec + "0"
+    zi += 1
+  end
+  big_dec = big_dec + "e-300"
+  match fapp.parse(["--val", big_dec])
+  when .ok(mf)
+    fv = mf.get_f64("val") ?? 0.0
+    t.assert(fv > 9999999999.0 and fv < 10000000001.0, "311-digit mantissa with e-300 parses as 1e10 without Inf")
+  when .err(e)
+    t.fail("huge mantissa f64 parse failed: #{e}")
   end
 end

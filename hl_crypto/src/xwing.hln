@@ -7,6 +7,7 @@
 import "std/rand" as rand
 import "std/result" as result
 import "sha3" as sha3
+import "hmac" as hmac
 import "x25519" as x25519
 import "ml_kem" as ml_kem
 
@@ -48,6 +49,7 @@ def xwing_keygen_from_seed(seed: Slice[U8]) -> Result[XWingKeypair, String]
   st = sha3.new_shake256_state()
   st.update(seed)
   expanded = StaticArray[U8, 96].zero()
+  defer hmac.secure_zero(expanded.as_slice)
   st.squeeze(expanded.as_slice)
 
   d = expanded.as_slice.slice(0, 32)
@@ -55,6 +57,8 @@ def xwing_keygen_from_seed(seed: Slice[U8]) -> Result[XWingKeypair, String]
   sk_x = expanded.as_slice.slice(64, 96)
 
   mk = ml_kem.ml_kem_768_keygen_from_seed(d, z)?
+  defer hmac.secure_zero(mk.decaps_key.as_slice)
+  defer hmac.secure_zero(mk.seed.as_slice)
   pk_x = x25519.x25519_public_key(sk_x)?
 
   pk = Array[U8].new()
@@ -84,6 +88,7 @@ end
 
 def xwing_keygen() -> Result[XWingKeypair, String]
   seed = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(seed.as_slice)
   if !rand.fill_bytes(seed.as_slice)
     return Result[XWingKeypair, String].err("xwing: OS CSPRNG failed")
   end
@@ -105,9 +110,11 @@ def xwing_encaps_deterministic(pk: Slice[U8], eseed: Slice[U8]) -> Result[XWingE
 
   ct_x = x25519.x25519_public_key(ek_x)?
   ss_x = x25519.x25519(ek_x, pk_x)?
+  defer hmac.secure_zero(ss_x.as_slice)
   m_enc = ml_kem.ml_kem_768_encaps_deterministic(ek_m, m)?
 
   ss_m = m_enc.shared_secret
+  defer hmac.secure_zero(ss_m.as_slice)
   ss = xwing_combiner(ss_m.as_slice, ss_x.as_slice, ct_x.as_slice, pk_x)
 
   ct = Array[U8].new()
@@ -130,6 +137,7 @@ end
 
 def xwing_encaps(pk: Slice[U8]) -> Result[XWingEncapsResult, String]
   eseed = StaticArray[U8, 64].zero()
+  defer hmac.secure_zero(eseed.as_slice)
   if !rand.fill_bytes(eseed.as_slice)
     return Result[XWingEncapsResult, String].err("xwing: OS CSPRNG failed")
   end
@@ -147,6 +155,7 @@ def xwing_decaps(sk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], St
   st = sha3.new_shake256_state()
   st.update(sk)
   expanded = StaticArray[U8, 96].zero()
+  defer hmac.secure_zero(expanded.as_slice)
   st.squeeze(expanded.as_slice)
 
   d = expanded.as_slice.slice(0, 32)
@@ -154,13 +163,17 @@ def xwing_decaps(sk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], St
   sk_x = expanded.as_slice.slice(64, 96)
 
   mk = ml_kem.ml_kem_768_keygen_from_seed(d, z)?
+  defer hmac.secure_zero(mk.decaps_key.as_slice)
+  defer hmac.secure_zero(mk.seed.as_slice)
   pk_x = x25519.x25519_public_key(sk_x)?
 
   ct_m = ct.slice(0, 1088)
   ct_x = ct.slice(1088, 1120)
 
   ss_m = ml_kem.ml_kem_768_decaps(mk.decaps_key.as_slice, ct_m)?
+  defer hmac.secure_zero(ss_m.as_slice)
   ss_x = x25519.x25519(sk_x, ct_x)?
+  defer hmac.secure_zero(ss_x.as_slice)
 
   ss = xwing_combiner(ss_m.as_slice, ss_x.as_slice, ct_x, pk_x.as_slice)
   Result[StaticArray[U8, 32], String].ok(ss)

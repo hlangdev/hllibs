@@ -737,3 +737,31 @@ def test_protobuf_error_cases() -> Void
   top_v = wire.w_arr(top_arr)
   t.assert_eq_i64(wire.as_i64(wire.arr_get(top_v, 0) ?? wire.w_nil()) ?? 0, 7, "w_arr_empty top-level")
 end
+
+def test_protobuf_mismatched_wire_type_skipped() -> Void
+  # Same field number carrying different wire types: mismatched entries must be skipped as unknown fields.
+  msg = wire.pb_new()
+  msg.add_varint(1, 42)
+  msg.add_string(1, "later")
+  msg.add_fixed32(2, 0x11223344.to_u32)
+  msg.add_fixed64(2, 0x0102030405060708.to_u64)
+  msg.add_varint(2, 99)
+  msg.add_string(3, "first")
+  msg.add_varint(3, 7)
+  msg.add_varint(4, 10)
+  msg.add_string(4, "mid")
+  msg.add_varint(4, 20)
+  msg.add_fixed32(4, 0x55667788.to_u32)
+
+  enc = must_ok_bytes(msg.encode(), "mixed wire-type encode")
+  dec = must_ok_pb(wire.pb_decode_array(enc), "mixed wire-type decode")
+
+  t.assert_eq_u64(dec.get_varint(1) ?? 0, 42, "get_varint skips trailing length-delimited mismatch")
+  t.assert_eq_str(dec.get_string(1) ?? "", "later", "get_string finds length-delimited field")
+  t.assert_eq_u64((dec.get_fixed32(2) ?? 0).to_u64, 0x11223344.to_u64, "get_fixed32 skips trailing fixed64/varint mismatches")
+  t.assert_eq_u64(dec.get_fixed64(2) ?? 0, 0x0102030405060708.to_u64, "get_fixed64 skips trailing varint mismatch")
+  t.assert_eq_u64(dec.get_varint(2) ?? 0, 99, "get_varint finds trailing varint")
+  t.assert_eq_str(dec.get_string(3) ?? "", "first", "get_bytes/get_string skips trailing varint mismatch")
+  t.assert_eq_u64(dec.get_varint(3) ?? 0, 7, "get_varint finds trailing varint on field 3")
+  t.assert_eq_u64(dec.get_varint(4) ?? 0, 20, "last-wins still applies across matching varint entries")
+end

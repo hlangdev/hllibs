@@ -5,6 +5,7 @@
 
 import "std/binary" as binary
 import "std/result" as result
+import "hmac" as hmac
 
 const argon2_version: U32 = 0x13
 const argon2_type_id: U32 = 2
@@ -84,6 +85,8 @@ priv def b2b_compress(h: Ptr[U64], block: Slice[U8], t0: U64, t1: U64, last: Boo
     h[i] ^= v[i] ^ v[i + 8]
     i += 1
   end
+  hmac.secure_zero_u64(m.as_slice)
+  hmac.secure_zero_u64(v.as_slice)
 end
 
 struct Blake2bState
@@ -167,6 +170,9 @@ struct Blake2bState
       out[j] = full[j]
       j += 1
     end
+    hmac.secure_zero(full.as_slice)
+    hmac.secure_zero(@buf.as_slice)
+    hmac.secure_zero_u64(@h.as_slice)
   end
 end
 
@@ -219,6 +225,7 @@ priv def blake2b_long(out: Slice[U8], input: Slice[U8]) -> Void
   st_last.init(rem)
   st_last.update(v.as_slice)
   st_last.finish(out.slice(written, out_len))
+  hmac.secure_zero(v.as_slice)
 end
 
 @[nogc]
@@ -309,12 +316,15 @@ priv def argon2_compress_block(
     end
     i += 1
   end
+  hmac.secure_zero_u64(r.as_slice)
+  hmac.secure_zero_u64(z.as_slice)
 end
 
 @[nogc]
 priv def argon2_next_addresses(addr_block: Ptr[U64], input_block: Ptr[U64]) -> Void
   zero_block = StaticArray[U64, 128].zero()
   tmp_block = StaticArray[U64, 128].zero()
+  defer hmac.secure_zero_u64(tmp_block.as_slice)
   input_block[6] += 1
   argon2_compress_block(&zero_block[0], input_block, &tmp_block[0], false)
   argon2_compress_block(&zero_block[0], &tmp_block[0], addr_block, false)
@@ -399,6 +409,7 @@ def argon2id_hash_with_ad(
 
   # Compute initial 64-byte hash H_0.
   h0 = StaticArray[U8, 64].zero()
+  defer hmac.secure_zero(h0.as_slice)
   st0 = Blake2bState.zero()
   st0.init(64)
   st0.update_u32_le(parallelism)
@@ -424,16 +435,18 @@ def argon2id_hash_with_ad(
 
   total_qwords: Usize = m_prime.to_usize * argon2_block_qwords
   blocks = Heap.alloc_slice[U64](total_qwords)
-  defer Heap.free_slice(blocks)
+  defer hmac.free_zeroed_u64(blocks)
 
   # Initialize first two blocks of each lane: B[lane][0] and B[lane][1].
   h0_ext = StaticArray[U8, 72].zero()
+  defer hmac.secure_zero(h0_ext.as_slice)
   i: Usize = 0
   while i < 64
     h0_ext[i] = h0[i]
     i += 1
   end
   blk_bytes = StaticArray[U8, 1024].zero()
+  defer hmac.secure_zero(blk_bytes.as_slice)
 
   lane: U32 = 0
   while lane < parallelism
@@ -464,7 +477,9 @@ def argon2id_hash_with_ad(
 
   # Fill memory across passes, slices, and lanes.
   addr_block = StaticArray[U64, 128].zero()
+  defer hmac.secure_zero_u64(addr_block.as_slice)
   input_block = StaticArray[U64, 128].zero()
+  defer hmac.secure_zero_u64(input_block.as_slice)
 
   pass: U32 = 0
   while pass < time_cost
@@ -547,6 +562,7 @@ def argon2id_hash_with_ad(
 
   # Finalization: XOR last block of every lane.
   final_block = StaticArray[U64, 128].zero()
+  defer hmac.secure_zero_u64(final_block.as_slice)
   lane = 0
   while lane < parallelism
     last_off = (lane * q + q - 1).to_usize * argon2_block_qwords
@@ -559,6 +575,7 @@ def argon2id_hash_with_ad(
   end
 
   final_bytes = StaticArray[U8, 1024].zero()
+  defer hmac.secure_zero(final_bytes.as_slice)
   w: Usize = 0
   while w < argon2_block_qwords
     binary.put_u64_le(final_bytes.as_slice, w * 8, final_block[w])
@@ -566,7 +583,7 @@ def argon2id_hash_with_ad(
   end
 
   out_buf = Heap.alloc_slice[U8](out_len)
-  defer Heap.free_slice(out_buf)
+  defer hmac.free_zeroed_u8(out_buf)
   blake2b_long(out_buf, final_bytes.as_slice)
 
   out = Array[U8].new()

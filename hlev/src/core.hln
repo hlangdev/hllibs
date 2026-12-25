@@ -447,13 +447,16 @@ def core_timer_again(t_opt: Ptr[HlevTimer]?) -> I32
     return types.hlev_err_inval
   end
   t: Ptr[HlevTimer] = t_opt
+  if t.hdr.loop_ptr == nil or hdr_is_closing(&t.hdr)
+    return types.hlev_err_closed
+  end
   if t.cb.to_usize == 0
     return types.hlev_err_inval
   end
   if t.repeat_ms > 0
     return core_timer_start(t, t.cb, t.hdr.user_data, t.repeat_ms, t.repeat_ms)
   end
-  types.hlev_ok
+  core_timer_stop(t)
 end
 
 @[nogc]
@@ -883,7 +886,12 @@ def core_drain_closing(lp: Ptr[HlevLoop]) -> Void
     end
     hdr.flags = (hdr.flags & (~types.hlev_flag_closing)) | types.hlev_flag_closed
     if (hdr.flags & types.hlev_flag_free_pending) != 0
-      hlev_os_free(hdr.as_ptr[Void]())
+      if lp.dispatch_depth <= 1
+        hlev_os_free(hdr.as_ptr[Void]())
+      else
+        hdr.close_next = lp.free_head
+        lp.free_head = hdr
+      end
     else
       cb = hdr.close_cb
       ud = hdr.user_data
@@ -903,7 +911,7 @@ end
 
 @[nogc]
 def core_backend_timeout(lp: Ptr[HlevLoop]) -> I32
-  if lp.stop_flag != 0 or !core_loop_alive(lp) or core_has_active_idle(lp) or core_has_pending_async(lp)
+  if lp.stop_flag != 0 or !core_loop_alive(lp) or lp.close_head != nil or core_has_active_idle(lp) or core_has_pending_async(lp)
     return 0
   end
   has_due = false
@@ -1011,6 +1019,9 @@ def core_loop_run(lp_opt: Ptr[HlevLoop]?, mode: I32) -> I32
     return types.hlev_err_inval
   end
   lp: Ptr[HlevLoop] = lp_opt
+  if lp.in_tick != 0 or lp.dispatch_depth > 0
+    return types.hlev_err_busy
+  end
   lp.stop_flag = 0
   lp.time_ms = os.hlev_os_now_ms()
   if !core_loop_alive(lp)

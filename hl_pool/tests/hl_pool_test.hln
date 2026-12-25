@@ -1553,3 +1553,130 @@ def test_semaphore_broadcast_canceltoken_reset_and_future_any_neg_timeout() -> V
   t.assert_eq_i64(ran.load_acquire().to_i64, 1, "TaskScope task executed")
   t.assert(!sc.spawn(fn(_tok: pool.CancelToken) -> Void do end), "TaskScope.spawn rejected after close")
 end
+
+def test_concurrent_destroy_and_shutdown_quiescence() -> Void
+  # 1. WaitGroup concurrent destroy vs add/done/wait/count_value
+  i: I64 = 0
+  while i < 100
+    wg = pool.WaitGroup.new()
+    _ = wg.add(1)
+    t1 = thread.spawn(fn() -> Void do
+        _ = wg.add(1)
+        _ = wg.count_value()
+        _ = wg.done()
+        wg.wait()
+      end)
+    t2 = thread.spawn(fn() -> Void do
+        _ = wg.done()
+        _ = wg.wait_timeout_ms(20)
+      end)
+    wg.destroy()
+    t.assert(t1.join(), "WaitGroup race worker 1 joined")
+    t.assert(t2.join(), "WaitGroup race worker 2 joined")
+    i += 1
+  end
+
+  # 2. Channel concurrent destroy vs send/recv/try_send/try_recv
+  j: I64 = 0
+  while j < 100
+    ch = pool.Channel[I64].new(2)
+    s1 = thread.spawn(fn() -> Void do
+        _ = ch.send(1)
+        _ = ch.send(2)
+        _ = ch.send(3)
+        _ = ch.try_send(4)
+      end)
+    r1 = thread.spawn(fn() -> Void do
+        _ = ch.recv()
+        _ = ch.try_recv()
+        _ = ch.len()
+        _ = ch.try_recv_timeout_ms(20)
+      end)
+    ch.destroy()
+    t.assert(s1.join(), "Channel race sender joined")
+    t.assert(r1.join(), "Channel race receiver joined")
+    j += 1
+  end
+
+  # 3. Semaphore, Latch, RwLock, and Future concurrent destroy vs active callers
+  k: I64 = 0
+  while k < 60
+    sem = pool.Semaphore.new(0)
+    sa = thread.spawn(fn() -> Void do
+        _ = sem.acquire()
+        _ = sem.available()
+      end)
+    sr = thread.spawn(fn() -> Void do
+        sem.release()
+        _ = sem.try_acquire_timeout_ms(10)
+      end)
+    sem.destroy()
+    t.assert(sa.join() and sr.join(), "Semaphore race workers joined")
+
+    lat = pool.Latch.new(2)
+    la = thread.spawn(fn() -> Void do
+        lat.wait()
+      end)
+    lb = thread.spawn(fn() -> Void do
+        lat.count_down()
+        _ = lat.remaining()
+      end)
+    lat.destroy()
+    t.assert(la.join() and lb.join(), "Latch race workers joined")
+
+    rw = pool.RwLock.new()
+    rwa = thread.spawn(fn() -> Void do
+        rw.read_lock()
+        rw.read_unlock()
+      end)
+    rwb = thread.spawn(fn() -> Void do
+        rw.write_lock()
+        rw.write_unlock()
+      end)
+    rw.destroy()
+    t.assert(rwa.join() and rwb.join(), "RwLock race workers joined")
+
+    fut = pool.Future[I64].new()
+    fa = thread.spawn(fn() -> Void do
+        _ = fut.await_opt()
+        _ = fut.try_get()
+      end)
+    fb = thread.spawn(fn() -> Void do
+        fut.complete(42)
+        _ = fut.is_done()
+      end)
+    fut.destroy()
+    t.assert(fa.join() and fb.join(), "Future race workers joined")
+    k += 1
+  end
+
+  # 4. ThreadPool and ScheduledExecutor concurrent shutdown vs active callers
+  m: I64 = 0
+  while m < 20
+    tp = pool.ThreadPool.new(2, 2)
+    pa = thread.spawn(fn() -> Void do
+        _ = tp.submit(fn() -> Void do end)
+        _ = tp.try_submit(fn() -> Void do end)
+        _ = tp.queued_count()
+        tp.wait_idle()
+      end)
+    pb = thread.spawn(fn() -> Void do
+        tp.shutdown()
+      end)
+    tp.shutdown()
+    t.assert(pa.join() and pb.join(), "ThreadPool shutdown race workers joined")
+
+    ex = pool.ScheduledExecutor.new()
+    ea = thread.spawn(fn() -> Void do
+        id = ex.schedule_after_ms(50, fn() -> Void do end)
+        _ = ex.pending_count()
+        _ = ex.cancel_task(id)
+      end)
+    eb = thread.spawn(fn() -> Void do
+        ex.shutdown()
+      end)
+    ex.shutdown()
+    t.assert(ea.join() and eb.join(), "ScheduledExecutor shutdown race workers joined")
+    m += 1
+  end
+end

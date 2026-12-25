@@ -884,8 +884,19 @@ def decompress_frame(src: Slice[U8]) -> Result[DecodedBuffer, String]
     frame_start = out_len
     saw_frame = true
 
-    if meta.has_content_size and meta.content_size <= 268435456
-      want_cap = frame_start + meta.content_size.to_usize
+    if meta.has_content_size and ip + 4 <= src.len
+      hint_max: Usize = 67108864
+      if src.len < 4194304
+        hint_max = src.len * 16
+      end
+      if hint_max < 65536
+        hint_max = 65536
+      end
+      pre_sz = hint_max
+      if meta.content_size < hint_max.to_u64
+        pre_sz = meta.content_size.to_usize
+      end
+      want_cap = frame_start + pre_sz
       if !ensure_out_cap(&out_sl, &out_cap, out_len, want_cap)
         Heap.free_slice(out_sl)
         return Result[DecodedBuffer, String].err("lz4 output allocation failed")

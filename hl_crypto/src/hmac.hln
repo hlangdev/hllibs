@@ -22,6 +22,70 @@ def constant_time_eq(a: Slice[U8], b: Slice[U8]) -> Bool
   diff == 0
 end
 
+# Overwrites slices with zeros via volatile stores to prevent dead-store elimination.
+@[nogc]
+def secure_zero(buf: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    (&buf[i]).volatile_store(0.to_u8)
+    i += 1
+  end
+end
+
+@[nogc]
+def secure_zero_u32(buf: Slice[U32]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    (&buf[i]).volatile_store(0.to_u32)
+    i += 1
+  end
+end
+
+@[nogc]
+def secure_zero_u64(buf: Slice[U64]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    (&buf[i]).volatile_store(0.to_u64)
+    i += 1
+  end
+end
+
+@[nogc]
+def secure_zero_i32(buf: Slice[I32]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    (&buf[i]).volatile_store(0.to_i32)
+    i += 1
+  end
+end
+
+@[nogc]
+def secure_zero_i64(buf: Slice[I64]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    (&buf[i]).volatile_store(0.to_i64)
+    i += 1
+  end
+end
+
+@[nogc]
+def free_zeroed_u8(buf: Slice[U8]) -> Void
+  secure_zero(buf)
+  Heap.free_slice(buf)
+end
+
+@[nogc]
+def free_zeroed_u64(buf: Slice[U64]) -> Void
+  secure_zero_u64(buf)
+  Heap.free_slice(buf)
+end
+
+@[nogc]
+def free_zeroed_i32(buf: Slice[I32]) -> Void
+  secure_zero_i32(buf)
+  Heap.free_slice(buf)
+end
+
 struct HmacSha256State
   h: StaticArray[U32, 8]
   k_pad: StaticArray[U8, 64]
@@ -63,6 +127,7 @@ struct HmacSha256State
       j += 1
     end
     sha256.sha256_block_nogc(&@h[0], ipad.as_slice)
+    secure_zero(ipad.as_slice)
     @buf = StaticArray[U8, 64].zero()
     @buf_len = 0
     @total_len = 64
@@ -155,6 +220,12 @@ struct HmacSha256State
       binary.put_u32_be(out.as_slice, i * 4, oh[i])
       i += 1
     end
+    secure_zero(opad.as_slice)
+    secure_zero(obuf.as_slice)
+    secure_zero_u32(oh.as_slice)
+    secure_zero(@k_pad.as_slice)
+    secure_zero(@buf.as_slice)
+    secure_zero_u32(@h.as_slice)
     out
   end
 end
@@ -206,6 +277,8 @@ struct HmacSha512State
 
     @inner = sha512.new_state()
     @inner.update(ipad.as_slice)
+    secure_zero(k0.as_slice)
+    secure_zero(ipad.as_slice)
   end
 
   @[nogc]
@@ -219,7 +292,10 @@ struct HmacSha512State
     outer = sha512.new_state()
     outer.update(@opad.as_slice)
     outer.update(inner_sum.as_slice)
-    outer.finish()
+    out = outer.finish()
+    secure_zero(@opad.as_slice)
+    secure_zero(inner_sum.as_slice)
+    out
   end
 end
 

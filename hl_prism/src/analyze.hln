@@ -331,11 +331,11 @@ def extract_line_edges(t: String, lang_id: I32, edges: Array[RawEdge]) -> Void
   if lang_id == 9
     if str.starts_with(t, "import \"")
       q = first_quoted(t)
-      if q != ""
+      if q == "C"
+        push_edge(edges, "ffi", "cgo (C ABI)")
+      elsif q != ""
         push_edge(edges, "import", q)
       end
-    elsif str.starts_with(t, "import \"C\"")
-      push_edge(edges, "ffi", "cgo (C ABI)")
     end
     if str.contains(t, "exec.Command(")
       q = first_quoted(t)

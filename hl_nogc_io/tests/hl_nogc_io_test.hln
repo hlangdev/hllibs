@@ -5,6 +5,10 @@ import "std/fs" as fs
 import "std/env" as env
 import "std/process" as process
 import "std/str" as str
+import "std/thread" as thread
+import "std/time" as time
+
+extern "C" def test_nogc_hl_gc_collect() -> Void = "hl_gc_collect"
 
 @[nogc]
 def is_lower_vowel(b: U8) -> Bool
@@ -711,4 +715,180 @@ def test_standalone_no_gc_binary_and_zero_gc_symbols() -> Void
   _ = fs.remove(dat_path)
   _ = fs.remove(src_path)
   _ = fs.remove(bin_path)
+end
+
+def test_slice_line_reader_exact_fit_and_overlong() -> Void
+  td = fs.temp_dir()
+  pid = process.pid()
+  p1 = "#{td}/hl_nogc_exact_1_#{pid}.txt"
+  p2 = "#{td}/hl_nogc_exact_2_#{pid}.txt"
+  p3 = "#{td}/hl_nogc_exact_3_#{pid}.txt"
+  p4 = "#{td}/hl_nogc_exact_4_#{pid}.txt"
+
+  # 1. Exact buffer-sized single line with no trailing newline
+  t.assert(io_ng.write_file_slice(p1.cstr, pn.str_slice("hello")), "write exact 5B file")
+  f1_opt = io_ng.open_read(p1.cstr)
+  t.assert(f1_opt != nil, "open exact 5B file")
+  if f1_opt != nil
+    f1: NogcFile = f1_opt
+    b1: StaticArray[U8, 5] = [0, 0, 0, 0, 0]
+    lr1 = io_ng.line_reader(f1, b1.as_slice)
+    l1 = lr1.next_line_in_buf()
+    t.assert(l1 != nil and pn.slice_eq(l1, pn.str_slice("hello")), "exact 5B EOF line returned")
+    t.assert(lr1.next_line_in_buf() == nil, "exact 5B EOF terminates")
+    f1.close()
+  end
+
+  # 2. Exact buffer-sized lines separated by '\n'
+  t.assert(io_ng.write_file_slice(p2.cstr, pn.str_slice("hello\nworld")), "write exact 5B+LF+5B file")
+  f2_opt = io_ng.open_read(p2.cstr)
+  t.assert(f2_opt != nil, "open exact 5B+LF+5B file")
+  if f2_opt != nil
+    f2: NogcFile = f2_opt
+    b2: StaticArray[U8, 5] = [0, 0, 0, 0, 0]
+    lr2 = io_ng.line_reader(f2, b2.as_slice)
+    a1 = lr2.next_line_in_buf()
+    t.assert(a1 != nil and pn.slice_eq(a1, pn.str_slice("hello")), "exact 5B line before LF returned")
+    a2 = lr2.next_line_in_buf()
+    t.assert(a2 != nil and pn.slice_eq(a2, pn.str_slice("world")), "exact 5B final line after LF returned")
+    a3 = lr2.next_line_in_buf()
+    t.assert(a3 == nil, "exact 5B+LF+5B terminates")
+    f2.close()
+  end
+
+  # 3. Short line followed by exact buffer-sized EOF line
+  t.assert(io_ng.write_file_slice(p3.cstr, pn.str_slice("ab\ncdefg")), "write short+exact 5B file")
+  f3_opt = io_ng.open_read(p3.cstr)
+  t.assert(f3_opt != nil, "open short+exact 5B file")
+  if f3_opt != nil
+    f3: NogcFile = f3_opt
+    b3: StaticArray[U8, 5] = [0, 0, 0, 0, 0]
+    lr3 = io_ng.line_reader(f3, b3.as_slice)
+    c1 = lr3.next_line_in_buf()
+    t.assert(c1 != nil and pn.slice_eq(c1, pn.str_slice("ab")), "short first line returned")
+    c2 = lr3.next_line_in_buf()
+    t.assert(c2 != nil and pn.slice_eq(c2, pn.str_slice("cdefg")), "exact 5B second line returned")
+    c3 = lr3.next_line_in_buf()
+    t.assert(c3 == nil, "short+exact terminates")
+    f3.close()
+  end
+
+  # 4. Truly overlong line (6 bytes > 5-byte buffer) still returns nil
+  t.assert(io_ng.write_file_slice(p4.cstr, pn.str_slice("abcdef\nok")), "write overlong 6B file")
+  f4_opt = io_ng.open_read(p4.cstr)
+  t.assert(f4_opt != nil, "open overlong 6B file")
+  if f4_opt != nil
+    f4: NogcFile = f4_opt
+    b4: StaticArray[U8, 5] = [0, 0, 0, 0, 0]
+    lr4 = io_ng.line_reader(f4, b4.as_slice)
+    t.assert(lr4.next_line_in_buf() == nil, "overlong 6B line rejected with nil")
+    f4.close()
+  end
+
+  _ = fs.remove(p1)
+  _ = fs.remove(p2)
+  _ = fs.remove(p3)
+  _ = fs.remove(p4)
+end
+
+def test_parse_f64_extreme_exponents_and_subnormals() -> Void
+  f_max = pn.parse_f64(pn.str_slice("1.7976931348623157e308"))
+  t.assert(f_max != nil, "parse_f64 accepts DBL_MAX")
+  if f_max != nil
+    t.assert_eq_u64(bitcast[U64](f_max), 0x7FEFFFFFFFFFFFFF.to_u64, "DBL_MAX exact IEEE-754 bits")
+  end
+
+  f_near_max = pn.parse_f64(pn.str_slice("1.7976931348623155e308"))
+  t.assert(f_near_max != nil, "parse_f64 accepts DBL_MAX - 1 ULP")
+  if f_near_max != nil
+    t.assert_eq_u64(bitcast[U64](f_near_max), 0x7FEFFFFFFFFFFFFE.to_u64, "DBL_MAX - 1 ULP exact bits")
+  end
+
+  f_neg_max = pn.parse_f64(pn.str_slice("-1.7976931348623157e308"))
+  t.assert(f_neg_max != nil, "parse_f64 accepts -DBL_MAX")
+  if f_neg_max != nil
+    t.assert_eq_u64(bitcast[U64](f_neg_max), 0xFFEFFFFFFFFFFFFF.to_u64, "-DBL_MAX exact bits")
+  end
+
+  t.assert(pn.parse_f64(pn.str_slice("1.7976931348623159e308")) == nil, "overflow past DBL_MAX rejected")
+  t.assert(pn.parse_f64(pn.str_slice("1e309")) == nil, "1e309 overflow rejected")
+
+  f_min = pn.parse_f64(pn.str_slice("2.2250738585072014e-308"))
+  t.assert(f_min != nil, "parse_f64 accepts DBL_MIN")
+  if f_min != nil
+    t.assert_eq_u64(bitcast[U64](f_min), 0x0010000000000000.to_u64, "DBL_MIN exact bits")
+  end
+
+  f_max_sub = pn.parse_f64(pn.str_slice("2.225073858507201e-308"))
+  t.assert(f_max_sub != nil, "parse_f64 accepts max subnormal")
+  if f_max_sub != nil
+    t.assert_eq_u64(bitcast[U64](f_max_sub), 0x000FFFFFFFFFFFFF.to_u64, "max subnormal exact bits")
+  end
+
+  f_min_sub = pn.parse_f64(pn.str_slice("5e-324"))
+  t.assert(f_min_sub != nil, "parse_f64 accepts 5e-324")
+  if f_min_sub != nil
+    t.assert_eq_u64(bitcast[U64](f_min_sub), 0x0000000000000001.to_u64, "5e-324 exact min subnormal bits")
+  end
+
+  f_under = pn.parse_f64(pn.str_slice("1e-324"))
+  t.assert(f_under != nil, "parse_f64 accepts 1e-324 underflow to 0.0")
+  if f_under != nil
+    t.assert_eq_u64(bitcast[U64](f_under), 0x0000000000000000.to_u64, "1e-324 underflows to +0.0")
+  end
+
+  with_arena(4096) do |a|
+    jv = pn.parse_json_arena(a, pn.str_slice("{\"max\": 1.7976931348623157e308, \"sub\": 5e-324}"))
+    t.assert(jv != nil, "JSON arena parser accepts DBL_MAX and 5e-324")
+    if jv != nil
+      jm = pn.obj_get(jv, pn.str_slice("max"))
+      js = pn.obj_get(jv, pn.str_slice("sub"))
+      t.assert(jm != nil and bitcast[U64](pn.as_f64(jm) ?? 0.0) == 0x7FEFFFFFFFFFFFFF.to_u64, "JSON DBL_MAX exact")
+      t.assert(js != nil and bitcast[U64](pn.as_f64(js) ?? 0.0) == 0x0000000000000001.to_u64, "JSON 5e-324 exact")
+    end
+  end
+end
+
+def test_nogc_socket_eintr_retry_under_gc_signals() -> Void
+  if env.os_name() == "windows"
+    return
+  end
+  lst_opt = io_ng.tcp_listen_ipv4("127.0.0.1".cstr, 0)
+  t.assert(lst_opt != nil, "eintr test listener created")
+  if lst_opt == nil
+    return
+  end
+  lst: NogcTcpListener = lst_opt
+  port = lst.local_port()
+  cli_opt = io_ng.tcp_connect_ipv4("127.0.0.1".cstr, port)
+  srv_opt = lst.accept()
+  t.assert(cli_opt != nil and srv_opt != nil, "eintr test loopback connected")
+  if cli_opt == nil or srv_opt == nil
+    lst.close()
+    return
+  end
+  cli: NogcTcpStream = cli_opt
+  srv: NogcTcpStream = srv_opt
+  t.assert(srv.set_timeout_ms(2000), "set_timeout_ms(2000) succeeded")
+
+  th = thread.spawn(fn() -> Void do
+      i: I64 = 0
+      while i < 12
+        time.sleep_ms(5)
+        test_nogc_hl_gc_collect()
+        i += 1
+      end
+      cli_c = cli
+      _ = cli_c.send_all(pn.str_slice("ping_after_gc"))
+      cli_c.close()
+    end)
+
+  rbuf: StaticArray[U8, 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  ok = srv.recv_exact(rbuf.as_slice)
+  _ = th.join()
+  srv.close()
+  lst.close()
+
+  t.assert(ok, "recv_exact retried across EINTR from GC signals and succeeded")
+  t.assert(pn.slice_eq(rbuf.as_slice, pn.str_slice("ping_after_gc")), "payload intact after EINTR retries")
 end

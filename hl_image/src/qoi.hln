@@ -83,7 +83,6 @@ def decode(data: Slice[U8]) -> Result[Image, String]
         pg = data[pos + 1]
         pb = data[pos + 2]
         pos += 3
-        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
       elsif b1 == qoi_op_rgba
         if pos + 4 > end_limit
           return Result[Image, String].err("truncated QOI_OP_RGBA")
@@ -93,7 +92,6 @@ def decode(data: Slice[U8]) -> Result[Image, String]
         pb = data[pos + 2]
         pa = data[pos + 3]
         pos += 4
-        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
       elsif (b1 & qoi_mask_2) == qoi_op_index
         packed = index[(b1 & 0x3F).to_usize]
         pr = ((packed >> 24) & 0xFF).to_u8
@@ -107,7 +105,6 @@ def decode(data: Slice[U8]) -> Result[Image, String]
         pr = ((pr.to_i32 + dr) & 0xFF).to_u8
         pg = ((pg.to_i32 + dg) & 0xFF).to_u8
         pb = ((pb.to_i32 + db) & 0xFF).to_u8
-        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
       elsif (b1 & qoi_mask_2) == qoi_op_luma
         if pos >= end_limit
           return Result[Image, String].err("truncated QOI_OP_LUMA")
@@ -120,10 +117,10 @@ def decode(data: Slice[U8]) -> Result[Image, String]
         pr = ((pr.to_i32 + vr) & 0xFF).to_u8
         pg = ((pg.to_i32 + vg) & 0xFF).to_u8
         pb = ((pb.to_i32 + vb) & 0xFF).to_u8
-        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
       elsif (b1 & qoi_mask_2) == qoi_op_run
         run = (b1 & 0x3F).to_u32
       end
+      index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
     end
 
     pixels.push(pr)

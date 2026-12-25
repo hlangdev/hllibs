@@ -346,3 +346,59 @@ def test_f64_parity_helpers() -> Void
   om = f64.mat4d_ortho(-2.0, 2.0, -4.0, 4.0, 0.0, 10.0)
   t.assert(om.transform_point(Vec3d.new(2.0, 4.0, -10.0)).approx_eq(Vec3d.new(1.0, 1.0, 1.0), eps), "mat4d_ortho max corner")
 end
+
+def test_gimbal_lock_collinear_look_at_and_extreme_scale() -> Void
+  v_test = la.vec3(0.3.to_f32, 0.7.to_f32, -0.5.to_f32)
+
+  # Positive gimbal lock: rx = pi/2, ry = pi/2, rz = 0 -> exact Quat(0.5, 0.5, -0.5, 0.5)
+  q_pos = Quat.new(0.5.to_f32, 0.5.to_f32, -0.5.to_f32, 0.5.to_f32)
+  e_pos = q_pos.to_euler_xyz()
+  q_pos_rt = la.quat_from_euler_xyz(e_pos.x, e_pos.y, e_pos.z)
+  t.assert(q_pos_rt.rotate_vec3(v_test).approx_eq(q_pos.rotate_vec3(v_test), 0.001.to_f32), "to_euler_xyz roundtrip at +pi/2 gimbal lock")
+
+  # 180-deg roll at +pi/2 gimbal lock
+  s45 = (1.0 / math.sqrt2).to_f32
+  q_180 = Quat.new(s45, 0.0.to_f32, 0.0.to_f32 - s45, 0.0.to_f32)
+  e_180 = q_180.to_euler_xyz()
+  q_180_rt = la.quat_from_euler_xyz(e_180.x, e_180.y, e_180.z)
+  t.assert(q_180_rt.rotate_vec3(v_test).approx_eq(q_180.rotate_vec3(v_test), 0.001.to_f32), "to_euler_xyz roundtrip at 180-deg +pi/2 gimbal lock")
+
+  # Negative gimbal lock: rx = pi/2, ry = -pi/2, rz = 0 -> exact Quat(0.5, -0.5, 0.5, 0.5)
+  q_neg = Quat.new(0.5.to_f32, -0.5.to_f32, 0.5.to_f32, 0.5.to_f32)
+  e_neg = q_neg.to_euler_xyz()
+  q_neg_rt = la.quat_from_euler_xyz(e_neg.x, e_neg.y, e_neg.z)
+  t.assert(q_neg_rt.rotate_vec3(v_test).approx_eq(q_neg.rotate_vec3(v_test), 0.001.to_f32), "to_euler_xyz roundtrip at -pi/2 gimbal lock")
+
+  # Collinear up in mat4_look_at and mat4d_look_at stays orthonormal and invertible
+  v_up = la.mat4_look_at(la.vec3(0.0, 0.0, 0.0), la.vec3(0.0, 1.0, 0.0), la.vec3(0.0, 1.0, 0.0))
+  t.assert((v_up.determinant().fabs() - 1.0.to_f32).fabs() < 0.001.to_f32, "mat4_look_at collinear up det == 1")
+  t.assert(v_up.inverse() != nil, "mat4_look_at collinear up is invertible")
+  t.assert(v_up.transform_point(la.vec3(0.0, 5.0, 0.0)).approx_eq(la.vec3(0.0, 0.0, -5.0), 0.001.to_f32), "mat4_look_at maps target onto -Z")
+
+  v_upd = f64.mat4d_look_at(Vec3d.new(0.0, 0.0, 0.0), Vec3d.new(0.0, 1.0, 0.0), Vec3d.new(0.0, 1.0, 0.0))
+  t.assert((v_upd.determinant().fabs() - 1.0).fabs() < 0.000000001, "mat4d_look_at collinear up det == 1")
+  t.assert(v_upd.inverse() != nil, "mat4d_look_at collinear up is invertible")
+
+  # Extreme-scale normalize, Plane.normalize, Vec3.angle_to, Vec3.project, and NaN mat4_decompose
+  tiny_x = la.vec3(0.0000000000000000000000001.to_f32, 0.0.to_f32, 0.0.to_f32)
+  tiny_y = la.vec3(0.0.to_f32, 0.0000000000000000000000001.to_f32, 0.0.to_f32)
+  huge_x = la.vec3(100000000000000000000.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  p_small = la.Plane.new(tiny_x, 0.0.to_f32).normalize()
+  p_huge = la.Plane.new(huge_x, 0.0.to_f32).normalize()
+  t.assert(p_small.normal.approx_eq(la.vec3(1.0, 0.0, 0.0), 0.0001), "Plane.normalize handles 1e-25 normal")
+  t.assert(p_huge.normal.approx_eq(la.vec3(1.0, 0.0, 0.0), 0.0001), "Plane.normalize handles 1e20 normal")
+  assert_near(tiny_x.angle_to(tiny_y), math.half_pi.to_f32, 0.001.to_f32, "Vec3.angle_to handles 1e-25 vectors")
+  proj_tiny = la.vec3(3.0, 4.0, 0.0).project(tiny_x)
+  t.assert(proj_tiny.approx_eq(la.vec3(3.0, 0.0, 0.0), 0.001), "Vec3.project handles 1e-25 axis")
+
+  huge_d = 100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0
+  t.assert(Vec3d.new(huge_d, 0.0, 0.0).normalize().approx_eq(Vec3d.new(1.0, 0.0, 0.0), 0.000000000001), "Vec3d.normalize handles 1e200 without overflow")
+  t.assert(Vec2d.new(0.0, huge_d).normalize().approx_eq(Vec2d.new(0.0, 1.0), 0.000000000001), "Vec2d.normalize handles 1e200 without overflow")
+  t.assert(Vec4d.new(0.0, 0.0, huge_d, 0.0).normalize().approx_eq(Vec4d.new(0.0, 0.0, 1.0, 0.0), 0.000000000001), "Vec4d.normalize handles 1e200 without overflow")
+  t.assert((Quatd.new(0.0, 0.0, 0.0, huge_d).normalize().w - 1.0).fabs() < 0.000000000001, "Quatd.normalize handles 1e200 without overflow")
+
+  nan_f = 0.0.to_f32 / 0.0.to_f32
+  m_nan = la.mat4_identity()
+  m_nan.m[0] = nan_f
+  t.assert(la.mat4_decompose(m_nan) == nil, "mat4_decompose returns nil on NaN matrix")
+end

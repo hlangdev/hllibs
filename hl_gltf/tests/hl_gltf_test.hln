@@ -13,6 +13,7 @@ import "hl_linalg" as la
 import "hl_image" as img
 import "hl_image/image"
 import "lib" as gltf
+import "skin_anim" as skin_anim
 
 def near_f32(a: F32, b: F32, eps: F32) -> Bool
   (a - b).fabs() <= eps
@@ -1968,6 +1969,119 @@ def test_spec_validation_bounds_skin_uri_and_u32() -> Void
   trunc_wrap = "{\"asset\":{\"version\":\"2.0\"}," + \
     "\"samplers\":[{\"wrapS\":4294977793}]}"
   t.assert(gltf.load_gltf_json(trunc_wrap).is_err(), "reject >U32::MAX sampler wrapS")
+end
+
+def test_win_path_uri_hierarchy_cycles_nonfinite_anim_and_glb_file_base_dir() -> Void
+  # 1. Cross-platform canonical path containment handles both POSIX '/' and Windows '\' separators.
+  t.assert(gltf.is_canonical_path_within_base("C:\\assets\\model", "C:\\assets\\model\\mesh.bin"), "Windows backslash child path accepted")
+  t.assert(gltf.is_canonical_path_within_base("C:\\assets\\model\\", "C:\\assets\\model\\sub\\mesh.bin"), "Windows trailing backslash child path accepted")
+  t.assert(gltf.is_canonical_path_within_base("C:\\", "C:\\mesh.bin"), "Windows drive root base accepted")
+  t.assert(!gltf.is_canonical_path_within_base("C:\\assets\\model", "C:\\assets\\model_evil\\mesh.bin"), "Windows sibling prefix mismatch rejected")
+  t.assert(gltf.is_canonical_path_within_base("/assets/model", "/assets/model/mesh.bin"), "POSIX child path accepted")
+  t.assert(!gltf.is_canonical_path_within_base("/assets/model", "/assets/model_evil/mesh.bin"), "POSIX sibling prefix mismatch rejected")
+
+  # 2. Strict node hierarchy validation rejects cycles, self-loops, multi-parent DAGs, and OOB children.
+  cycle_json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}"
+  t.assert(gltf.load_gltf_json(cycle_json).is_err(), "reject 2-node cycle in load_gltf_json")
+
+  self_json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[0]}]}"
+  t.assert(gltf.load_gltf_json(self_json).is_err(), "reject self-loop node in load_gltf_json")
+
+  dag_json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[2]},{\"children\":[2]},{}]}"
+  t.assert(gltf.load_gltf_json(dag_json).is_err(), "reject multi-parent DAG node in load_gltf_json")
+
+  oob_json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[5]}]}"
+  t.assert(gltf.load_gltf_json(oob_json).is_err(), "reject OOB child index in load_gltf_json")
+
+  # Direct eval_pose_world_transforms also enforces acyclicity and single-parent invariants.
+  bad_children = Array[Array[Usize]].new()
+  c0 = Array[Usize].new()
+  c0.push(1)
+  c1 = Array[Usize].new()
+  c1.push(0)
+  bad_children.push(c0)
+  bad_children.push(c1)
+  poses = Array[gltf.NodePose].new()
+  poses.push(skin_anim.NodePose.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.quat_identity(), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), Array[F32].new()))
+  poses.push(skin_anim.NodePose.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.quat_identity(), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), Array[F32].new()))
+  t.assert(skin_anim.eval_pose_world_transforms(bad_children, Array[Array[Usize]].new(), poses).is_err(), "eval_pose_world_transforms rejects cyclic hierarchy")
+
+  # 3. Non-finite animation times (NaN, +Inf, -Inf) produce finite wrapped times and keyframe spans.
+  nan_f = (0.0 / 0.0).to_f32
+  pos_inf = (1.0 / 0.0).to_f32
+  neg_inf = (-1.0 / 0.0).to_f32
+
+  t.assert(math.is_finite_f32(skin_anim.wrap_anim_time(nan_f, 2.0.to_f32, true)), "wrap_anim_time(NaN, looping) is finite")
+  t.assert(math.is_finite_f32(skin_anim.wrap_anim_time(nan_f, 2.0.to_f32, false)), "wrap_anim_time(NaN, non-looping) is finite")
+  t.assert(math.is_finite_f32(skin_anim.wrap_anim_time(pos_inf, 2.0.to_f32, true)), "wrap_anim_time(+Inf, looping) is finite")
+  t.assert(math.is_finite_f32(skin_anim.wrap_anim_time(neg_inf, 2.0.to_f32, true)), "wrap_anim_time(-Inf, looping) is finite")
+
+  times = Array[F32].new()
+  times.push(0.0.to_f32)
+  times.push(1.0.to_f32)
+  times.push(2.0.to_f32)
+  vals = Array[la.Vec3].new()
+  vals.push(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  vals.push(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  vals.push(la.vec3(3.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+
+  sp_nan = skin_anim.find_keyframe_span(times, nan_f)
+  t.assert(sp_nan.idx0 == 0 and sp_nan.idx1 == 0 and math.is_finite_f32(sp_nan.u), "find_keyframe_span(NaN) clamps to start keyframe")
+  v_nan = skin_anim.sample_vec3_track(times, vals, skin_anim.interp_linear, nan_f).expect("ok")
+  t.assert(v_nan.approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sample_vec3_track(NaN) returns start value")
+  v_pinf = skin_anim.sample_vec3_track(times, vals, skin_anim.interp_linear, pos_inf).expect("ok")
+  t.assert(v_pinf.approx_eq(la.vec3(3.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sample_vec3_track(+Inf) clamps to end value")
+  v_ninf = skin_anim.sample_vec3_track(times, vals, skin_anim.interp_linear, neg_inf).expect("ok")
+  t.assert(v_ninf.approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sample_vec3_track(-Inf) clamps to start value")
+
+  # 4. load_glb_file passes file_path's parent directory as base_dir so valid relative external .bin URIs resolve.
+  glb_dir = "/tmp/hl_gltf_glb_ext_test"
+  _ = fs.remove_all(glb_dir)
+  t.assert(fs.mkdir_all(glb_dir), "create temp GLB external URI directory")
+
+  ext_bin = Array[U8].new()
+  push_f32_le(ext_bin, 4.0.to_f32)
+  push_f32_le(ext_bin, 5.0.to_f32)
+  push_f32_le(ext_bin, 6.0.to_f32)
+  _ = fs.write_file(glb_dir + "/ext.bin", ext_bin.as_slice.to_string)
+
+  ext_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"uri\":\"ext.bin\",\"byteLength\":12}]," + \
+    "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}]," + \
+    "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}]}"
+  jbytes = Array[U8].new()
+  ji: Usize = 0
+  while ji < ext_json.len
+    jbytes.push(ext_json[ji])
+    ji += 1
+  end
+  while (jbytes.len % 4) != 0
+    jbytes.push(0x20)
+  end
+  glb_bytes = Array[U8].new()
+  push_u32_le(glb_bytes, 0x46546C67)
+  push_u32_le(glb_bytes, 2)
+  push_u32_le(glb_bytes, (12 + 8 + jbytes.len).to_u32)
+  push_u32_le(glb_bytes, jbytes.len.to_u32)
+  push_u32_le(glb_bytes, 0x4E4F534A)
+  ji = 0
+  while ji < jbytes.len
+    glb_bytes.push(jbytes[ji])
+    ji += 1
+  end
+  glb_path = glb_dir + "/ext_ref.glb"
+  _ = fs.write_file(glb_path, glb_bytes.as_slice.to_string)
+
+  # In-memory load_glb still rejects external URIs, while load_glb_file resolves ext.bin safely.
+  t.assert(gltf.load_glb(glb_bytes.as_slice).is_err(), "in-memory load_glb still disallows external URI without base_dir")
+  glb_res = gltf.load_glb_file(glb_path)
+  t.assert(glb_res.is_ok(), "load_glb_file resolves relative external .bin URI")
+  if glb_res.is_ok()
+    pts = gltf.read_positions(glb_res.expect("ok"), 0).expect("ok")
+    t.assert_eq_i64(pts.len.to_i64, 1, "load_glb_file external buffer has 1 vertex")
+    t.assert(pts[0].approx_eq(la.vec3(4.0.to_f32, 5.0.to_f32, 6.0.to_f32), 0.0001.to_f32), "load_glb_file read external vertex (4,5,6)")
+  end
+  _ = fs.remove_all(glb_dir)
 end
 
 

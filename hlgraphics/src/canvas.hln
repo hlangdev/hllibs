@@ -12,9 +12,9 @@ import "color"
 import "font8x8"
 import "font"
 
-extern "C" def hlg_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
-extern "C" def hlg_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
-extern "C" def hlg_close(fd: I32) -> I32 = "close"
+extern "C" def hlg_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[U8]? = "fopen"
+extern "C" def hlg_fwrite(ptr: Ptr[U8], size: Usize, nmemb: Usize, stream: Ptr[U8]) -> Usize = "fwrite"
+extern "C" def hlg_fclose(stream: Ptr[U8]) -> I32 = "fclose"
 
 const max_clip_depth: Usize = 16
 
@@ -136,20 +136,24 @@ end
 
 @[nogc]
 def canvas_clear(c: Ptr[Canvas], col: Color) -> Void
-  if c.width <= 0 or c.height <= 0
+  if c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return
   end
-  px = color_to_argb(Color.new(col.r, col.g, col.b, 255))
-  total = c.width.to_usize * c.height.to_usize
-  i: Usize = 0
-  while i < total
-    c.pixels[i] = px
-    i += 1
+  if c.stride == c.width
+    px = color_to_argb(Color.new(col.r, col.g, col.b, 255))
+    total = c.width.to_usize * c.height.to_usize
+    i: Usize = 0
+    while i < total
+      c.pixels[i] = px
+      i += 1
+    end
+  else
+    canvas_clear_rows(c.pixels, c.width, c.stride, col, 0, c.height)
   end
 end
 
 def canvas_clear_parallel(c: Ptr[Canvas], col: Color, threads: Usize = 0) -> Void
-  if c.width <= 0 or c.height <= 0
+  if c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return
   end
   pixels = c.pixels
@@ -192,14 +196,14 @@ end
 
 @[nogc]
 def canvas_clear_gradient(c: Ptr[Canvas], top_col: Color, bottom_col: Color) -> Void
-  if c.width <= 0 or c.height <= 0
+  if c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return
   end
   canvas_clear_gradient_rows(c.pixels, c.width, c.height, c.stride, top_col, bottom_col, 0, c.height)
 end
 
 def canvas_clear_gradient_parallel(c: Ptr[Canvas], top_col: Color, bottom_col: Color, threads: Usize = 0) -> Void
-  if c.width <= 0 or c.height <= 0
+  if c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return
   end
   pixels = c.pixels
@@ -818,27 +822,67 @@ end
 # Anti-aliased line segment using distance-to-segment SDF.
 @[nogc]
 def canvas_draw_line_aa(c: Ptr[Canvas], x0: I32, y0: I32, x1: I32, y1: I32, thickness: F32, col: Color) -> Void
-  if col.a == 0
+  if col.a == 0 or !(thickness > 0.0.to_f32) or c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return
   end
-  min_x = x0
-  max_x = x1
-  if x1 < min_x
-    min_x = x1
-    max_x = x0
+  t_eff = thickness
+  if t_eff > 4096.0.to_f32
+    t_eff = 4096.0.to_f32
   end
-  min_y = y0
-  max_y = y1
-  if y1 < min_y
-    min_y = y1
-    max_y = y0
+  min_x = x0.to_i64
+  max_x = x1.to_i64
+  if x1.to_i64 < min_x
+    min_x = x1.to_i64
+    max_x = x0.to_i64
   end
-  pad = thickness.to_i32 + 2
-  box = Rect.new(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2 + 1, (max_y - min_y) + pad * 2 + 1)
-  vis = rect_intersect(box, canvas_clip(c))
-  if vis.w <= 0 or vis.h <= 0
+  min_y = y0.to_i64
+  max_y = y1.to_i64
+  if y1.to_i64 < min_y
+    min_y = y1.to_i64
+    max_y = y0.to_i64
+  end
+  pad = (t_eff.to_i32 + 2).to_i64
+  clip = canvas_clip(c)
+  bx0 = min_x - pad
+  by0 = min_y - pad
+  bx1 = max_x + pad + 1
+  by1 = max_y + pad + 1
+  cx0 = clip.x.to_i64
+  cy0 = clip.y.to_i64
+  cx1 = cx0 + clip.w.to_i64
+  cy1 = cy0 + clip.h.to_i64
+  if cx0 < 0
+    cx0 = 0
+  end
+  if cy0 < 0
+    cy0 = 0
+  end
+  if cx1 > c.width.to_i64
+    cx1 = c.width.to_i64
+  end
+  if cy1 > c.height.to_i64
+    cy1 = c.height.to_i64
+  end
+  vx0 = bx0
+  if cx0 > vx0
+    vx0 = cx0
+  end
+  vy0 = by0
+  if cy0 > vy0
+    vy0 = cy0
+  end
+  vx1 = bx1
+  if cx1 < vx1
+    vx1 = cx1
+  end
+  vy1 = by1
+  if cy1 < vy1
+    vy1 = cy1
+  end
+  if vx0 >= vx1 or vy0 >= vy1
     return
   end
+  vis = Rect.new(vx0.to_i32, vy0.to_i32, (vx1 - vx0).to_i32, (vy1 - vy0).to_i32)
 
   ax = x0.to_f32 + 0.5.to_f32
   ay = y0.to_f32 + 0.5.to_f32
@@ -847,7 +891,7 @@ def canvas_draw_line_aa(c: Ptr[Canvas], x0: I32, y0: I32, x1: I32, y1: I32, thic
   abx = bx - ax
   aby = by - ay
   ab_len2 = abx * abx + aby * aby
-  half_t = thickness * 0.5.to_f32
+  half_t = t_eff * 0.5.to_f32
 
   y = vis.y
   y_end = vis.y + vis.h
@@ -1097,17 +1141,20 @@ end
 
 # Write the framebuffer as a binary PPM (P6) image for headless verification.
 def canvas_save_ppm(c: Ptr[Canvas], path: String) -> Bool
-  fd = hlg_open(path.cstr, 1 | 64 | 512, 420)
-  if fd < 0
+  if c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return false
   end
-  defer hlg_close(fd)
+  fp_opt = hlg_fopen(path.cstr, "wb")
+  if fp_opt == nil
+    return false
+  end
+  fp: Ptr[U8] = fp_opt
 
   hdr = "P6\n#{c.width} #{c.height}\n255\n"
-  _ = hlg_write(fd, hdr.cstr, hdr.len)
+  ok = hlg_fwrite(hdr.cstr, 1, hdr.len, fp) == hdr.len
 
   y: I32 = 0
-  while y < c.height
+  while ok and y < c.height
     row = Array[U8].new()
     x: I32 = 0
     while x < c.width
@@ -1117,10 +1164,13 @@ def canvas_save_ppm(c: Ptr[Canvas], path: String) -> Bool
       row.push((px & 0xFF).to_u8)
       x += 1
     end
-    _ = hlg_write(fd, row.as_slice.ptr, row.len)
+    if hlg_fwrite(row.as_slice.ptr, 1, row.len, fp) != row.len
+      ok = false
+    end
     y += 1
   end
-  true
+  closed = hlg_fclose(fp) == 0
+  ok and closed
 end
 
 def resolve_canvas_workers(row_count: I32, col_count: I32, threads: Usize) -> Usize

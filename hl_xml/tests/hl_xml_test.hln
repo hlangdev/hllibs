@@ -1135,3 +1135,70 @@ def test_writer_xml_char_ns_checks_and_empty_text_pretty() -> Void
     t.fail("writer pretty finish err: #{e}")
   end
 end
+
+def test_writer_atomicity_rootless_finish_and_dom_comment_pi_sanitization() -> Void
+  c1: Array[U8] = [1.to_u8]
+  bad_ctrl = c1.as_slice.to_string
+
+  # 1. empty_elem_attrs validates all attributes before emitting open tag so errors leave writer state intact
+  wa = xml.writer_compact()
+  _ = wa.start_elem("root")
+  bad_attrs = Array[XmlAttr].new()
+  bad_attrs.push(xml.XmlAttr.new("ok", "1"))
+  bad_attrs.push(xml.XmlAttr.new("bad", bad_ctrl))
+  t.assert(result.is_err(wa.empty_elem_attrs("broken", bad_attrs)), "empty_elem_attrs rejects control char in attr value")
+
+  bad_ns_attrs = Array[XmlAttr].new()
+  bad_ns_attrs.push(xml.XmlAttr.new("xmlns:1bad", "urn:x"))
+  t.assert(result.is_err(wa.empty_elem_attrs("broken2", bad_ns_attrs)), "empty_elem_attrs rejects invalid xmlns prefix")
+
+  # Writer remains uncorrupted and produces valid XML
+  t.assert(result.is_ok(wa.empty_elem("good")), "writer usable after failed empty_elem_attrs")
+  t.assert(result.is_ok(wa.end_elem()), "writer closes root cleanly")
+  match wa.finish()
+  when .ok(out_a)
+    t.assert_eq_str(out_a, "<root><good/></root>", "failed empty_elem_attrs left no partial tag")
+    t.assert(result.is_ok(xml.parse(out_a)), "output after failed empty_elem_attrs parses cleanly")
+  when .err(e)
+    t.fail("writer finish after failed empty_elem_attrs err: #{e}")
+  end
+
+  # 2. start_elem_ns validates URI control chars before mutating writer state; comment/pi reject control chars
+  wb = xml.writer_compact()
+  t.assert(result.is_err(wb.comment(bad_ctrl)), "writer.comment rejects control char")
+  t.assert(result.is_err(wb.pi("app", bad_ctrl)), "writer.pi rejects control char")
+  t.assert(result.is_err(wb.start_elem_ns("p", "root", bad_ctrl)), "start_elem_ns rejects control char in URI")
+  t.assert(result.is_ok(wb.start_elem("root")), "writer still accepts root after failed start_elem_ns")
+  t.assert(result.is_ok(wb.end_elem()), "writer closes root after failed start_elem_ns")
+  match wb.finish()
+  when .ok(out_b)
+    t.assert_eq_str(out_b, "<root/>", "failed start_elem_ns left no leaked element")
+  when .err(e)
+    t.fail("wb finish err: #{e}")
+  end
+
+  # 3. finish() on rootless writer returns Err
+  wr_empty = xml.writer_compact()
+  t.assert(result.is_err(wr_empty.finish()), "finish() rejects empty writer with no root element")
+  wr_decl = xml.writer_compact()
+  _ = wr_decl.write_decl()
+  _ = wr_decl.comment("only comment")
+  t.assert(result.is_err(wr_decl.finish()), "finish() rejects decl+comment-only writer with no root element")
+
+  # 4. DOM serialization sanitizes '--' / trailing '-' in comments and '?>' in PIs so output is well-formed XML
+  root = xml.element("doc")
+  root.add_child(xml.comment_node("a--b---c-"))
+  root.add_child(xml.pi_node("app", "x?>y?>"))
+  root.add_child(xml.comment_node(" clean "))
+  root.add_child(xml.pi_node("ok", "k=\"1\""))
+
+  compact_dom = xml.node_to_xml(root)
+  t.assert(!str.contains(compact_dom, "a--b"), "node_to_xml breaks '--' inside comment")
+  t.assert(!str.contains(compact_dom, "--->"), "node_to_xml avoids trailing '-' before '-->'")
+  t.assert(str.contains(compact_dom, "<!-- clean -->"), "valid comment remains byte-identical")
+  t.assert(str.contains(compact_dom, "<?ok k=\"1\"?>"), "valid PI remains byte-identical")
+  t.assert(result.is_ok(xml.parse(compact_dom)), "sanitized compact DOM parses as well-formed XML")
+
+  pretty_dom = xml.node_to_pretty_xml(root)
+  t.assert(result.is_ok(xml.parse(pretty_dom)), "sanitized pretty DOM parses as well-formed XML")
+end

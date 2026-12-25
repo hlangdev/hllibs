@@ -8,6 +8,12 @@ import "std/result"
 import "std/thread" as thread
 
 const max_image_pixels: U64 = 268435456
+const max_box_blur_radius_limit: U32 = 65536
+
+@[nogc]
+def max_box_blur_radius() -> U32
+  max_box_blur_radius_limit
+end
 
 @[repr(C)]
 struct Rgba
@@ -334,6 +340,9 @@ class Image
     if !self.is_valid()
       return Result[Image, String].err("invalid source image")
     end
+    if radius > max_box_blur_radius_limit
+      return Result[Image, String].err("box blur radius exceeds maximum limit")
+    end
     if radius == 0
       return Result[Image, String].ok(self.clone())
     end
@@ -347,6 +356,9 @@ class Image
   def box_blur_parallel(radius: U32, threads: Usize = 0) -> Result[Image, String]
     if !self.is_valid()
       return Result[Image, String].err("invalid source image")
+    end
+    if radius > max_box_blur_radius_limit
+      return Result[Image, String].err("box blur radius exceeds maximum limit")
     end
     if radius == 0
       return Result[Image, String].ok(self.clone())
@@ -575,7 +587,8 @@ class Image
               db = @pixels[doff + 2].to_u32
               da = @pixels[doff + 3].to_u32
               inv_sa = 255 - sa
-              out_a = sa + (da * inv_sa + 127) / 255
+              den = sa * 255 + da * inv_sa
+              out_a = (den + 127) / 255
               if out_a == 0
                 @pixels[doff] = 0
                 @pixels[doff + 1] = 0
@@ -585,7 +598,6 @@ class Image
                 num_r = sr * sa * 255 + dr * da * inv_sa
                 num_g = sg * sa * 255 + dg * da * inv_sa
                 num_b = sb * sa * 255 + db * da * inv_sa
-                den = out_a * 255
                 @pixels[doff] = ((num_r + den / 2) / den).to_u8
                 @pixels[doff + 1] = ((num_g + den / 2) / den).to_u8
                 @pixels[doff + 2] = ((num_b + den / 2) / den).to_u8

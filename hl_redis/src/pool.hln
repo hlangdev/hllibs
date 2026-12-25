@@ -4,6 +4,7 @@
 # Thread-safe Redis connection pool using std/thread Mutex and CondVar.
 
 import "std/result" as result
+import "std/sync" as sync
 import "std/thread" as thread
 import "client" as client
 
@@ -63,7 +64,10 @@ def pool_config_from_url(
   })
 end
 
+g_redis_pool_id_seq: sync.AtomicI64 = sync.AtomicI64.zero()
+
 class RedisPool
+  pool_id: I64
   cfg: RedisPoolConfig
   mtx: thread.Mutex
   cv: thread.CondVar
@@ -72,6 +76,7 @@ class RedisPool
   closed: Bool
 
   def initialize(@cfg: RedisPoolConfig)
+    @pool_id = g_redis_pool_id_seq.fetch_add(1) + 1
     @mtx = thread.Mutex.new()
     @cv = thread.CondVar.new()
     @idle = Array[client.RedisClient].new()
@@ -166,6 +171,7 @@ class RedisPool
             return Result[client.RedisClient, String].err("redis pool is closed")
           end
           conn.pool_owned = true
+          conn.pool_owner_id = @pool_id
           @mtx.unlock()
           return Result[client.RedisClient, String].ok(conn)
         end
@@ -195,6 +201,7 @@ class RedisPool
             return Result[client.RedisClient, String].err("redis pool is closed")
           end
           c.pool_owned = true
+          c.pool_owner_id = @pool_id
           @mtx.unlock()
           return Result[client.RedisClient, String].ok(c)
         when .err(e)
@@ -214,18 +221,15 @@ class RedisPool
   end
 
   def release(conn: client.RedisClient) -> Void
-    if !conn.is_open() or conn.has_buffered_unread()
-      self.discard(conn)
-      return
-    end
     should_close = false
     @mtx.lock()
-    if !conn.pool_owned
+    if !conn.pool_owned or conn.pool_owner_id != @pool_id
       @mtx.unlock()
       return
     end
     conn.pool_owned = false
-    if @closed or @idle.len >= @cfg.max_idle
+    conn.pool_owner_id = 0
+    if @closed or !conn.is_open() or conn.has_buffered_unread() or @idle.len >= @cfg.max_idle
       if @open_conns > 0
         @open_conns -= 1
       end
@@ -241,16 +245,21 @@ class RedisPool
   end
 
   def discard(conn: client.RedisClient) -> Void
+    owned = false
     @mtx.lock()
-    if conn.pool_owned
+    if conn.pool_owned and conn.pool_owner_id == @pool_id
       conn.pool_owned = false
+      conn.pool_owner_id = 0
       if @open_conns > 0
         @open_conns -= 1
       end
       @cv.signal()
+      owned = true
     end
     @mtx.unlock()
-    conn.close()
+    if owned
+      conn.close()
+    end
   end
 
   def idle_count() -> Usize
@@ -282,6 +291,7 @@ class RedisPool
       c_opt = @idle.pop()
       if c_opt != nil
         c_opt.pool_owned = false
+        c_opt.pool_owner_id = 0
         if @open_conns > 0
           @open_conns -= 1
         end

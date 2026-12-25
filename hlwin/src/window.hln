@@ -148,6 +148,22 @@ def win_env_nonempty(name: Ptr[U8]) -> Bool
   v[0] != 0
 end
 
+@[nogc]
+def win_has_wayland_env() -> Bool
+  d_opt = win_getenv("WAYLAND_DISPLAY")
+  if d_opt == nil
+    return false
+  end
+  d: Ptr[U8] = d_opt
+  if d[0] == 0
+    return false
+  end
+  if d[0] == 47
+    return true
+  end
+  win_env_nonempty("XDG_RUNTIME_DIR")
+end
+
 struct Window
   active_backend: DisplayBackend
   wl: WlWindow
@@ -180,7 +196,7 @@ end
 @[nogc]
 def window_open_mode(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, requested: DisplayBackend, fullscreen: Bool) -> Bool
   w.* = window_empty()
-  has_wl = win_env_nonempty("WAYLAND_DISPLAY") and win_env_nonempty("XDG_RUNTIME_DIR")
+  has_wl = win_has_wayland_env()
   has_x11 = win_env_nonempty("DISPLAY")
   first = choose_display_backend(requested, has_wl, has_x11)
 

@@ -166,8 +166,14 @@ def parse_qwen3_moe_config_json(src: String, max_ctx: Usize = 0) -> Result[Qwen3
 
   n_kv_heads = n_heads
   kv_opt = json.obj_get_i64(root, "num_key_value_heads")
-  if kv_opt != nil and kv_opt > 0
+  if kv_opt != nil
+    if kv_opt <= 0
+      return Result[Qwen3MoeConfig, String].err("qwen3_moe config has invalid 'num_key_value_heads'")
+    end
     n_kv_heads = kv_opt.to_usize
+  end
+  if n_heads < n_kv_heads or (n_heads % n_kv_heads) != 0
+    return Result[Qwen3MoeConfig, String].err("qwen3_moe num_attention_heads (#{n_heads}) must be a multiple of num_key_value_heads (#{n_kv_heads})")
   end
 
   head_dim: Usize = 0
@@ -1189,7 +1195,11 @@ def load_qwen3_moe_weights(
                 lw.k_norm = sl
               end
             elsif sub == "self_attn.q_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              if t.shape[0] != cfg.q_dim() or t.shape[1] != cfg.dim
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.q_dim()},#{cfg.dim}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.q_dim(), cfg.dim, quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1199,7 +1209,11 @@ def load_qwen3_moe_weights(
                 lw.wq = mat
               end
             elsif sub == "self_attn.k_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              if t.shape[0] != cfg.kv_dim() or t.shape[1] != cfg.dim
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.kv_dim()},#{cfg.dim}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.kv_dim(), cfg.dim, quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1209,7 +1223,11 @@ def load_qwen3_moe_weights(
                 lw.wk = mat
               end
             elsif sub == "self_attn.v_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              if t.shape[0] != cfg.kv_dim() or t.shape[1] != cfg.dim
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.kv_dim()},#{cfg.dim}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.kv_dim(), cfg.dim, quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1219,7 +1237,11 @@ def load_qwen3_moe_weights(
                 lw.wv = mat
               end
             elsif sub == "self_attn.o_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              if t.shape[0] != cfg.dim or t.shape[1] != cfg.q_dim()
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{cfg.q_dim()}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, cfg.q_dim(), quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1229,7 +1251,11 @@ def load_qwen3_moe_weights(
                 lw.wo = mat
               end
             elsif sub == "mlp.gate.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], head_mode, qpool, ppool)
+              if t.shape[0] != cfg.num_experts or t.shape[1] != cfg.dim
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.num_experts},#{cfg.dim}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.num_experts, cfg.dim, head_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1239,7 +1265,12 @@ def load_qwen3_moe_weights(
                 lw.router_gate = mat
               end
             elsif sub == "mlp.gate_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              dh = cfg.dense_hidden_size()
+              if t.shape[0] != dh or t.shape[1] != cfg.dim
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{dh},#{cfg.dim}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, dh, cfg.dim, quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1249,7 +1280,12 @@ def load_qwen3_moe_weights(
                 lw.dense_gate = mat
               end
             elsif sub == "mlp.up_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              dh = cfg.dense_hidden_size()
+              if t.shape[0] != dh or t.shape[1] != cfg.dim
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{dh},#{cfg.dim}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, dh, cfg.dim, quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1259,7 +1295,12 @@ def load_qwen3_moe_weights(
                 lw.dense_up = mat
               end
             elsif sub == "mlp.down_proj.weight" and t.shape.len == 2
-              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+              dh = cfg.dense_hidden_size()
+              if t.shape[0] != cfg.dim or t.shape[1] != dh
+                load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{dh}]"
+                break
+              end
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, dh, quant_mode, qpool, ppool)
               match r
               when .err(e)
                 load_err = e
@@ -1277,7 +1318,11 @@ def load_qwen3_moe_weights(
                   esub = erest.slice(edot + 1, erest.len).to_string
                   ex = lw.experts[eidx_opt.to_usize]
                   if esub == "gate_proj.weight"
-                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+                    if t.shape[0] != cfg.moe_intermediate_size or t.shape[1] != cfg.dim
+                      load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.moe_intermediate_size},#{cfg.dim}]"
+                      break
+                    end
+                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.moe_intermediate_size, cfg.dim, quant_mode, qpool, ppool)
                     match r
                     when .err(e)
                       load_err = e
@@ -1287,7 +1332,11 @@ def load_qwen3_moe_weights(
                       ex.gate_proj = mat
                     end
                   elsif esub == "up_proj.weight"
-                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+                    if t.shape[0] != cfg.moe_intermediate_size or t.shape[1] != cfg.dim
+                      load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.moe_intermediate_size},#{cfg.dim}]"
+                      break
+                    end
+                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.moe_intermediate_size, cfg.dim, quant_mode, qpool, ppool)
                     match r
                     when .err(e)
                       load_err = e
@@ -1297,7 +1346,11 @@ def load_qwen3_moe_weights(
                       ex.up_proj = mat
                     end
                   elsif esub == "down_proj.weight"
-                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)
+                    if t.shape[0] != cfg.dim or t.shape[1] != cfg.moe_intermediate_size
+                      load_err = "qwen3_moe tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{cfg.moe_intermediate_size}]"
+                      break
+                    end
+                    r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, cfg.moe_intermediate_size, quant_mode, qpool, ppool)
                     match r
                     when .err(e)
                       load_err = e

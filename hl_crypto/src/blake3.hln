@@ -6,6 +6,7 @@
 import "std/binary" as binary
 import "std/hex" as hex
 import "std/result" as result
+import "hmac" as hmac
 
 const blake3_out_len: Usize = 32
 const blake3_key_len: Usize = 32
@@ -362,7 +363,9 @@ end
 @[nogc]
 def new_keyed_hasher(key: StaticArray[U8, 32]) -> Blake3Hasher
   kbuf = key
+  defer hmac.secure_zero(kbuf.as_slice)
   kw = StaticArray[U32, 8].zero()
+  defer hmac.secure_zero_u32(kw.as_slice)
   i: Usize = 0
   while i < 8
     kw[i] = binary.get_u32_le(kbuf.as_slice, i * 4)
@@ -388,6 +391,7 @@ end
 @[nogc]
 def keyed_hash32(key: StaticArray[U8, 32], data: Slice[U8]) -> StaticArray[U8, 32]
   h = new_keyed_hasher(key)
+  defer hmac.secure_zero_u32(h.key_words.as_slice)
   h.update(data)
   h.finalize()
 end
@@ -397,6 +401,7 @@ def keyed_hash(key: Slice[U8], data: Slice[U8]) -> Result[StaticArray[U8, 32], S
     return Result[StaticArray[U8, 32], String].err("blake3: keyed_hash requires a 32-byte key (got #{key.len})")
   end
   k = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(k.as_slice)
   i: Usize = 0
   while i < 32
     k[i] = key[i]
@@ -411,8 +416,10 @@ def derive_key(context: String, key_material: Slice[U8]) -> StaticArray[U8, 32]
   ctx_h.init_internal(blake3_iv, flag_derive_key_context)
   ctx_h.update(context.slice(0, context.len))
   ctx_key = ctx_h.finalize()
+  defer hmac.secure_zero(ctx_key.as_slice)
 
   kw = StaticArray[U32, 8].zero()
+  defer hmac.secure_zero_u32(kw.as_slice)
   i: Usize = 0
   while i < 8
     kw[i] = binary.get_u32_le(ctx_key.as_slice, i * 4)
@@ -420,6 +427,7 @@ def derive_key(context: String, key_material: Slice[U8]) -> StaticArray[U8, 32]
   end
 
   mat_h = Blake3Hasher.zero()
+  defer hmac.secure_zero_u32(mat_h.key_words.as_slice)
   mat_h.init_internal(kw, flag_derive_key_material)
   mat_h.update(key_material)
   mat_h.finalize()

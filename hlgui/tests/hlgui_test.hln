@@ -2764,3 +2764,421 @@ def test_theme_style_tokens_and_external_toml_json_io() -> Void
   diff_style = count_diff_pixels(pa, pb, w, 0, 0, w, h)
   t.assert(diff_style > 500, "structural ThemeStyle (serif heading + 2px border) visibly alters rendered pixels")
 end
+
+def test_menu_group_flip_and_modal_overlays() -> Void
+  w: I32 = 400
+  h: I32 = 300
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc menu/modal regression fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # 1. Flipped menu_group near bottom edge stays hoverable and clickable
+  btn_r = Rect.new(0, 0, 0, 0)
+  u.begin_frame(c, theme_dark(), inp)
+  u.space(220)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New")
+      _ = m.menu_item("Open")
+      _ = m.menu_item("Save")
+    end
+    btn_r = mb.last_rect
+  end
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = btn_r.x + 10
+  inp.mouse_y = btn_r.y + 10
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.space(220)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New")
+      _ = m.menu_item("Open")
+      _ = m.menu_item("Save")
+    end
+  end
+  u.end_frame()
+  pop_r = u.prev_overlay_rect
+  t.assert(pop_r.y < btn_r.y, "menu_group flips above button near bottom edge")
+
+  picked_new = false
+  inp.clear_frame_edges()
+  inp.mouse_x = pop_r.x + 20
+  inp.mouse_y = pop_r.y + 4 + 14
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.space(220)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      if m.menu_item("New")
+        picked_new = true
+      end
+      _ = m.menu_item("Open")
+      _ = m.menu_item("Save")
+    end
+  end
+  u.end_frame()
+  t.assert(picked_new, "clicking visible item 0 in flipped menu_group activates item")
+  t.assert_eq_str(u.open_menu_id, "", "flipped menu_group closes after item click")
+
+  # 2. combo_box, menu, and context_menu work inside an active modal
+  u2 = Ui.new(c, theme_dark(), inp)
+  items = ["Alpha", "Beta", "Gamma"]
+  sel = Array[I32].new()
+  sel.push(0)
+  combo_r = [Rect.new(0, 0, 0, 0)]
+  modal_open = true
+
+  inp.clear_frame_edges()
+  u2.begin_frame(c, theme_dark(), inp)
+  modal_open = u2.modal("m_cb", "Dialog", modal_open, fn() -> Void do
+    sel[0] = u2.combo_box("cb_in_modal", "", items, sel[0])
+    combo_r[0] = u2.last_rect
+  end)
+  u2.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = combo_r[0].x + 20
+  inp.mouse_y = combo_r[0].y + 15
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u2.begin_frame(c, theme_dark(), inp)
+  modal_open = u2.modal("m_cb", "Dialog", modal_open, fn() -> Void do
+    sel[0] = u2.combo_box("cb_in_modal", "", items, sel[0])
+  end)
+  u2.end_frame()
+  cb_pop = u2.prev_overlay_rect
+  t.assert_eq_str(u2.open_combo_id, "cb_in_modal", "combo_box opens inside modal")
+
+  inp.clear_frame_edges()
+  inp.mouse_x = cb_pop.x + 20
+  inp.mouse_y = cb_pop.y + 4 + 28 + 14
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u2.begin_frame(c, theme_dark(), inp)
+  modal_open = u2.modal("m_cb", "Dialog", modal_open, fn() -> Void do
+    sel[0] = u2.combo_box("cb_in_modal", "", items, sel[0])
+  end)
+  u2.end_frame()
+  t.assert_eq(sel[0], 1, "clicking item 1 selects Beta in modal combo_box")
+  t.assert_eq_str(u2.open_combo_id, "", "modal combo_box closes after selection")
+  t.assert(modal_open, "modal remains open after selecting combo item")
+
+  # Context menu inside modal opens on right-click and selects item on left-click
+  ctx_pick = Array[I32].new()
+  ctx_pick.push(-1)
+  inp.clear_frame_edges()
+  inp.mouse_x = 180
+  inp.mouse_y = 140
+  inp.right_down = true
+  inp.right_pressed = true
+  u2.begin_frame(c, theme_dark(), inp)
+  modal_open = u2.modal("m_cb", "Dialog", modal_open, fn() -> Void do
+    ctx_pick[0] = u2.context_menu("ctx_in_modal", items)
+  end)
+  u2.end_frame()
+  ctx_pop = u2.prev_overlay_rect
+  t.assert_eq_str(u2.open_ctx_id, "ctx_in_modal", "context_menu opens inside modal")
+
+  inp.clear_frame_edges()
+  inp.mouse_x = ctx_pop.x + 20
+  inp.mouse_y = ctx_pop.y + 4 + 14
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u2.begin_frame(c, theme_dark(), inp)
+  modal_open = u2.modal("m_cb", "Dialog", modal_open, fn() -> Void do
+    ctx_pick[0] = u2.context_menu("ctx_in_modal", items)
+  end)
+  u2.end_frame()
+  t.assert_eq(ctx_pick[0], 0, "context_menu inside modal selects item 0")
+  t.assert_eq_str(u2.open_ctx_id, "", "context_menu inside modal closes after selection")
+end
+
+def test_search_input_hidpi_cursor_and_stable_id() -> Void
+  w: I32 = 520
+  h: I32 = 200
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc search_input regression fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+  u.set_scale(2.0.to_f32)
+
+  q = "abcdefghij"
+  inp.clear_frame_edges()
+  u.begin_frame(c, theme_dark(), inp)
+  q = u.search_input("stable_q", q, "Search...")
+  sr = u.last_rect
+  u.end_frame()
+
+  # Click right at the rendered 26px width of "abcde" -> cursor must land at byte 5
+  w5 = canvas_measure_text_px(&c, "abcde", u.scaled_i32(13), false)
+  icon_res = u.scaled_i32(34)
+  inp.clear_frame_edges()
+  inp.mouse_x = sr.x + icon_res + w5
+  inp.mouse_y = sr.y + sr.h / 2
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  q = u.search_input("stable_q", q, "Search...")
+  u.end_frame()
+  t.assert_eq(u.focused_text_cursor().to_i32, 5, "search_input click at 2.0x HiDPI places cursor at byte 5")
+
+  # Mounting an earlier widget shifts sequential IDs; search_input keeps focus & cursor via string id
+  inp.clear_frame_edges()
+  inp.push_text("X")
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.button("Dynamic Prefix")
+  q = u.search_input("stable_q", q, "Search...")
+  u.end_frame()
+  t.assert_eq_str(q, "abcdeXfghij", "search_input preserves focus and cursor across dynamic widget shifts")
+  t.assert_eq(u.focused_text_cursor().to_i32, 6, "search_input cursor advances to byte 6")
+end
+
+def test_slider_progress_nan_clip_depth_and_tiny_bounds() -> Void
+  w: I32 = 400
+  h: I32 = 240
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc slider/clip regression fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # 1. NaN guard in slider and progress_bar + negative slider rounding
+  nan_f = (0.0 / 0.0).to_f32
+  u.begin_frame(c, theme_dark(), inp)
+  s_nan = u.slider("S", nan_f, 10.0.to_f32, 100.0.to_f32)
+  u.progress_bar("P", nan_f)
+  u.end_frame()
+  t.assert(s_nan == 10.0.to_f32, "slider NaN clamps to min_v")
+  copy_fb(snap_px, px, total)
+
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.slider("S", 10.0.to_f32, 10.0.to_f32, 100.0.to_f32)
+  u.progress_bar("P", 0.0.to_f32)
+  u.end_frame()
+  t.assert_eq(count_diff_pixels(px, snap_px, w, 0, 0, w, h).to_i32, 0, "NaN slider/progress_bar renders identically to min/0.0")
+
+  # Negative slider -10.0 vs -9.0 must render distinct value labels ("-10" vs "-9")
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.slider("Neg", -10.0.to_f32, -100.0.to_f32, 100.0.to_f32)
+  u.end_frame()
+  copy_fb(snap_px, px, total)
+
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.slider("Neg", -9.0.to_f32, -100.0.to_f32, 100.0.to_f32)
+  u.end_frame()
+  t.assert(count_diff_pixels(px, snap_px, w, 200, 15, 190, 26) > 5, "slider renders distinct label for -10.0 vs -9.0")
+
+  # 2. Deep clip stack (>16) stays synchronized between Ui and Canvas on push and pop
+  u.begin_frame(c, theme_dark(), inp)
+  k: I32 = 0
+  while k < 18
+    u.push_clip(Rect.new(k * 4, k * 4, 340 - k * 8, 220 - k * 8))
+    uc = u.current_clip()
+    cc = canvas_clip(&u.canvas)
+    t.assert(uc.x == cc.x and uc.y == cc.y and uc.w == cc.w and uc.h == cc.h, "push_clip keeps Ui and Canvas in sync past depth 16")
+    k += 1
+  end
+  while k > 0
+    u.pop_clip()
+    uc = u.current_clip()
+    cc = canvas_clip(&u.canvas)
+    t.assert(uc.x == cc.x and uc.y == cc.y and uc.w == cc.w and uc.h == cc.h, "pop_clip keeps Ui and Canvas in sync unwinding past depth 16")
+    k -= 1
+  end
+  u.end_frame()
+
+  # 3. Tiny / 0x0 canvas root bounds and narrow scroll_area / multiline_text_input clip containment
+  c_tiny = canvas_init(px, 30, 30)
+  u_tiny = Ui.new(c_tiny, theme_dark(), inp)
+  u_tiny.begin_frame(c_tiny, theme_dark(), inp)
+  lf0 = u_tiny.current_layout()
+  t.assert(lf0.bounds.w >= 0 and lf0.bounds.h >= 0, "tiny canvas clamps root layout width/height >= 0")
+  _ = u_tiny.modal("m_tiny", "Tiny", true, fn() -> Void do
+    u_tiny.label("x")
+  end)
+  u_tiny.end_frame()
+
+  sa_clip = Rect.new(0, 0, 0, 0)
+  u.begin_frame(c, theme_dark(), inp)
+  u.scroll_area("narrow_sa", 20, 20) do |sa|
+    sa_clip = sa.current_clip()
+  end
+  sa_vp = u.last_rect
+  u.end_frame()
+  t.assert(sa_clip.x + sa_clip.w <= sa_vp.x + sa_vp.w and sa_clip.y + sa_clip.h <= sa_vp.y + sa_vp.h, "narrow scroll_area clip stays inside viewport")
+
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel_w("Narrow", 36, 120) do |p|
+    _ = p.multiline_text_input("ml_narrow", "hello\nworld", 60, true)
+  end
+  u.end_frame()
+  t.assert(true, "narrow multiline_text_input with line numbers renders safely inside panel")
+end
+
+def test_theme_io_fixes_and_chart_f64_normalization() -> Void
+  # 1. is_dark=false applied before accent derivation in TOML and JSON
+  toml_light = "name = \"Custom Light\"\n[colors]\naccent = \"#268BD2\"\n[style]\nis_dark = false\ncorner_radius = 4294967296\n"
+  expected_light = theme_with_accent(theme_light(), Color.new(0x26, 0x8B, 0xD2, 255))
+  match theme_parse_toml(toml_light)
+  when .err(e)
+    t.assert(false, "toml_light parse failed: #{e}")
+  when .ok(pl)
+    t.assert(!pl.theme.is_dark, "TOML is_dark=false parsed")
+    t.assert_eq(pl.theme.accent_hover.r.to_i32, expected_light.accent_hover.r.to_i32, "TOML accent_hover matches light derivation R")
+    t.assert_eq(pl.theme.accent_hover.g.to_i32, expected_light.accent_hover.g.to_i32, "TOML accent_hover matches light derivation G")
+    t.assert_eq(pl.theme.accent_hover.b.to_i32, expected_light.accent_hover.b.to_i32, "TOML accent_hover matches light derivation B")
+    t.assert_eq(pl.theme.corner_radius, 24, "TOML 64-bit corner_radius saturates to 24 without I32 wrap")
+  end
+
+  json_light = "{\"name\":\"Custom Light JSON\",\"colors\":{\"accent\":\"#268BD2\"},\"style\":{\"is_dark\":false,\"corner_radius\":4294967296}}"
+  match theme_parse_json(json_light)
+  when .err(e)
+    t.assert(false, "json_light parse failed: #{e}")
+  when .ok(pj)
+    t.assert_eq(pj.theme.accent_hover.r.to_i32, expected_light.accent_hover.r.to_i32, "JSON accent_hover matches light derivation")
+    t.assert_eq(pj.theme.corner_radius, 24, "JSON 64-bit corner_radius saturates to 24")
+  end
+
+  # 2. theme_to_toml and theme_to_json escape quotes, backslashes, and control chars
+  pk_esc = theme_pack_by_index(0)
+  pk_esc.name = "My \"Quoted\" \\ Theme"
+  rt_toml = theme_to_toml(pk_esc)
+  match theme_parse_toml(rt_toml)
+  when .err(e)
+    t.assert(false, "escaped TOML round-trip failed: #{e}")
+  when .ok(pt)
+    t.assert_eq_str(pt.name, pk_esc.name, "TOML serializer escapes quotes and backslashes cleanly")
+  end
+  rt_json = theme_to_json(pk_esc)
+  match theme_parse_json(rt_json)
+  when .err(e)
+    t.assert(false, "escaped JSON round-trip failed: #{e}")
+  when .ok(pj2)
+    t.assert_eq_str(pj2.name, pk_esc.name, "JSON serializer escapes quotes and backslashes cleanly")
+  end
+
+  # 3. theme_load_file derives stem even with non-dark base and 'name' inside a comment
+  stem_path = "/tmp/hlgui_test_nord_stem.toml"
+  t.assert(fs.write_file(stem_path, "# custom theme name comment\nbase = \"cinema\"\n[colors]\naccent = \"#88C0D0\"\n"), "write nameless non-dark theme")
+  match theme_load_file(stem_path)
+  when .err(e)
+    t.assert(false, "theme_load_file stem test failed: #{e}")
+  when .ok(ps)
+    t.assert_eq_str(ps.name, "hlgui_test_nord_stem", "stem derived for non-dark base even with 'name' in comment")
+    t.assert_eq_str(ps.slug, "hlgui-test-nord-stem", "slug derived from stem")
+  end
+  _ = fs.remove(stem_path)
+
+  # 4. Huge F64 values (~8.98e307 x 3) do not overflow stacked_bar, donut_chart, or treemap
+  w: I32 = 420
+  h: I32 = 420
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc f64 chart regression fb")
+  defer t_free(raw)
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  big = bitcast[F64](0x7FE0000000000000)
+  big_segs = [
+    BarSegment.new("A", big, rgb(255, 0, 0)),
+    BarSegment.new("B", big, rgb(0, 255, 0)),
+    BarSegment.new("C", big, rgb(0, 0, 255))
+  ]
+  big_tm = [
+    TreemapItem.new("A", "", big, rgb(255, 0, 0)),
+    TreemapItem.new("B", "", big, rgb(0, 255, 0)),
+    TreemapItem.new("C", "", big, rgb(0, 0, 255))
+  ]
+
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.stacked_bar(big_segs, 20)
+  bar_r = u.last_rect
+  _ = u.donut_chart(big_segs, 150, 28, "", "")
+  donut_r = u.last_rect
+  _ = u.treemap(big_tm, 300, 150, -1)
+  tm_r = u.last_rect
+  u.end_frame()
+
+  # Hover middle of stacked_bar -> index 1 (would be index 2 if F64 sum overflowed)
+  inp.clear_frame_edges()
+  inp.mouse_x = bar_r.x + bar_r.w / 2
+  inp.mouse_y = bar_r.y + bar_r.h / 2
+  u.begin_frame(c, theme_dark(), inp)
+  hb = u.stacked_bar(big_segs, 20)
+  u.end_frame()
+  t.assert_eq(hb, 1, "stacked_bar normalizes huge F64 values without +Inf overflow")
+
+  # Hover 2 o'clock (slice 0) and 6 o'clock (slice 1) of donut_chart
+  dcx = donut_r.x + donut_r.w / 2
+  dcy = donut_r.y + donut_r.h / 2
+  inp.clear_frame_edges()
+  inp.mouse_x = dcx + 50
+  inp.mouse_y = dcy - 25
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.stacked_bar(big_segs, 20)
+  hd0 = u.donut_chart(big_segs, 150, 28, "", "")
+  u.end_frame()
+  t.assert_eq(hd0, 0, "donut_chart slice 0 preserved with huge F64 values")
+
+  inp.clear_frame_edges()
+  inp.mouse_x = dcx
+  inp.mouse_y = dcy + 55
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.stacked_bar(big_segs, 20)
+  hd1 = u.donut_chart(big_segs, 150, 28, "", "")
+  u.end_frame()
+  t.assert_eq(hd1, 1, "donut_chart slice 1 preserved with huge F64 values")
+
+  # Click left third of treemap -> hits tile 0 (not collapsed into 1px sliver)
+  inp.clear_frame_edges()
+  inp.mouse_x = tm_r.x + 50
+  inp.mouse_y = tm_r.y + 75
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.stacked_bar(big_segs, 20)
+  _ = u.donut_chart(big_segs, 150, 28, "", "")
+  tm_hit = u.treemap(big_tm, 300, 150, -1)
+  u.end_frame()
+  t.assert_eq(tm_hit, 0, "treemap tile 0 spans full left area with huge F64 values")
+end

@@ -5,6 +5,7 @@
 
 import "std/rand" as rand
 import "std/result" as result
+import "hmac" as hmac
 
 struct X25519Keypair
   secret_key: StaticArray[U8, 32]
@@ -179,6 +180,7 @@ end
 @[nogc]
 def x25519_raw(scalar: Slice[U8], u_coord: Slice[U8]) -> StaticArray[U8, 32]
   z = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(z.as_slice)
   i: Usize = 0
   while i < 32
     z[i] = scalar[i]
@@ -240,6 +242,13 @@ def x25519_raw(scalar: Slice[U8], u_coord: Slice[U8]) -> StaticArray[U8, 32]
 
   out = StaticArray[U8, 32].zero()
   fe_pack25519(out.as_slice, &a[0])
+  hmac.secure_zero_i64(a.as_slice)
+  hmac.secure_zero_i64(b.as_slice)
+  hmac.secure_zero_i64(c.as_slice)
+  hmac.secure_zero_i64(d.as_slice)
+  hmac.secure_zero_i64(e.as_slice)
+  hmac.secure_zero_i64(f.as_slice)
+  hmac.secure_zero_i64(inv_c.as_slice)
   out
 end
 

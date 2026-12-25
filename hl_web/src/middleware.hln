@@ -61,7 +61,9 @@ priv def is_valid_cookie_name(s: String) -> Bool
   i: Usize = 0
   while i < s.len
     c = s[i]
-    if c <= 32 or c >= 127 or c == ';' or c == '=' or c == '"' or c == ',' or c == '\\'
+    is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+    is_sym = c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or c == '^' or c == '_' or c == '`' or c == '|' or c == '~'
+    if !is_alnum and !is_sym
       return false
     end
     i += 1

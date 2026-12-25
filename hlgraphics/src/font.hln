@@ -6,17 +6,51 @@
 # 16-step Retina size buckets (10..48px), tracked/mono text support, and automatic
 # fallback to font8x8.
 
+import "std/ffi" as ffi
 import "color"
 import "font8x8"
 
-extern "C" def ft_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
-extern "C" def ft_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
-extern "C" def ft_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
 extern "C" def ft_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def ft_free(ptr: Ptr[U8]?) -> Void = "free"
 extern "C" def ft_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
-extern "C" def ft_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+extern "C" def ft_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[U8]? = "fopen"
+extern "C" def ft_fclose(stream: Ptr[U8]) -> I32 = "fclose"
 extern "C" def ft_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+@[nogc]
+def ft_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+  h = ffi.hl_dlopen(filename, flags)
+  if h == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](h)
+end
+
+@[nogc]
+def ft_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]?
+  p = ffi.hl_dlsym(bitcast[Ptr[Void]](handle), symbol)
+  if p == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](p)
+end
+
+@[nogc]
+def ft_dlclose(handle: Ptr[U8]) -> I32
+  ffi.hl_dlclose(bitcast[Ptr[Void]](handle))
+end
+
+@[nogc]
+def ft_access(path: Ptr[U8], mode: I32) -> I32
+  _ = mode
+  fp_opt = ft_fopen(path, "rb")
+  if fp_opt == nil
+    return -1
+  end
+  fp: Ptr[U8] = fp_opt
+  _ = ft_fclose(fp)
+  0
+end
 
 const ft_rtld_lazy: I32 = 1
 const ft_load_render_light: I32 = 0x10004
@@ -835,25 +869,67 @@ def ft_rasterize_into(fe: Ptr[FontEngine], bucket: Usize, cp: U32, slot_ptr: Ptr
   width = ft_read_u32(gslot, ft_off_slot_bitmap + 4).to_i32
   pitch = ft_read_i32(gslot, ft_off_slot_bitmap + 8)
   buf_opt = ft_read_ptr(gslot, ft_off_slot_bitmap + 16)
+  pixel_mode = gslot[ft_off_slot_bitmap + 26]
   left = ft_read_i32(gslot, ft_off_slot_left)
   top = ft_read_i32(gslot, ft_off_slot_top)
 
-  need = (width * rows).to_usize
+  abs_pitch = pitch
+  if abs_pitch < 0
+    abs_pitch = 0 - abs_pitch
+  end
   off = fe.alpha_used
-  if width > 0 and rows > 0 and buf_opt != nil and (off + need) <= ft_alpha_pool_cap
-    src_buf: Ptr[U8] = buf_opt
-    r: I32 = 0
-    while r < rows
-      src_row_off = (r * pitch).to_usize
-      if pitch < 0
-        src_row_off = ((rows - 1 - r) * (0 - pitch)).to_usize
+  copied = false
+  if width > 0 and rows > 0 and buf_opt != nil
+    need64 = width.to_u64 * rows.to_u64
+    if need64 > 0 and need64 <= (ft_alpha_pool_cap - off).to_u64
+      need = need64.to_usize
+      src_buf: Ptr[U8] = buf_opt
+      if pixel_mode == 2 and abs_pitch >= width
+        # FT_PIXEL_MODE_GRAY (8-bit coverage)
+        r: I32 = 0
+        while r < rows
+          src_row_off: Usize = 0
+          if pitch < 0
+            src_row_off = ((rows - 1 - r).to_u64 * abs_pitch.to_u64).to_usize
+          else
+            src_row_off = (r.to_u64 * abs_pitch.to_u64).to_usize
+          end
+          dst_row_off = off + (r.to_u64 * width.to_u64).to_usize
+          _ = ft_memcpy(&ap[dst_row_off], &src_buf[src_row_off], width.to_usize)
+          r += 1
+        end
+        fe.alpha_used = off + need
+        copied = true
+      elsif pixel_mode == 1 and abs_pitch >= ((width + 7) / 8)
+        # FT_PIXEL_MODE_MONO (1-bit packed MSB-first bitmap strike)
+        r: I32 = 0
+        while r < rows
+          src_row_off: Usize = 0
+          if pitch < 0
+            src_row_off = ((rows - 1 - r).to_u64 * abs_pitch.to_u64).to_usize
+          else
+            src_row_off = (r.to_u64 * abs_pitch.to_u64).to_usize
+          end
+          dst_row_off = off + (r.to_u64 * width.to_u64).to_usize
+          c: I32 = 0
+          while c < width
+            b = src_buf[src_row_off + (c >> 3).to_usize]
+            bit = (b >> (7 - (c & 7)).to_u8) & 1
+            if bit != 0
+              ap[dst_row_off + c.to_usize] = 255
+            else
+              ap[dst_row_off + c.to_usize] = 0
+            end
+            c += 1
+          end
+          r += 1
+        end
+        fe.alpha_used = off + need
+        copied = true
       end
-      dst_row_off = off + (r * width).to_usize
-      _ = ft_memcpy(&ap[dst_row_off], &src_buf[src_row_off], width.to_usize)
-      r += 1
     end
-    fe.alpha_used = off + need
-  else
+  end
+  if !copied
     width = 0
     rows = 0
   end
@@ -1062,8 +1138,29 @@ def font_draw_raw_family(
   if stride <= 0 or col.a == 0 or clip_w <= 0 or clip_h <= 0 or len == 0
     return 0
   end
-  cx_max = clip_x + clip_w
-  cy_max = clip_y + clip_h
+  cx0_64 = clip_x.to_i64
+  cy0_64 = clip_y.to_i64
+  cx1_64 = cx0_64 + clip_w.to_i64
+  cy1_64 = cy0_64 + clip_h.to_i64
+  if cx0_64 < 0
+    cx0_64 = 0
+  end
+  if cy0_64 < 0
+    cy0_64 = 0
+  end
+  if cx1_64 > stride.to_i64
+    cx1_64 = stride.to_i64
+  end
+  if cy1_64 > 0x7FFFFFFF.to_i64
+    cy1_64 = 0x7FFFFFFF.to_i64
+  end
+  if cx0_64 >= cx1_64 or cy0_64 >= cy1_64
+    return 0
+  end
+  cx_min = cx0_64.to_i32
+  cy_min = cy0_64.to_i32
+  cx_max = cx1_64.to_i32
+  cy_max = cy1_64.to_i32
 
   if fe != nil
     fep: Ptr[FontEngine] = fe
@@ -1094,13 +1191,13 @@ def font_draw_raw_family(
               ry: I32 = 0
               while ry < g.rows
                 dy = gy0 + ry
-                if dy >= clip_y and dy < cy_max
+                if dy >= cy_min and dy < cy_max
                   row_off = dy * stride
                   src_row = g.pool_off + (ry * g.width).to_usize
                   rx: I32 = 0
                   while rx < g.width
                     dx = gx0 + rx
-                    if dx >= clip_x and dx < cx_max
+                    if dx >= cx_min and dx < cx_max
                       cov = ap[src_row + rx.to_usize]
                       if cov != 0
                         a_eff = ((cov.to_u32 * col.a.to_u32 + 127) / 255).to_u8
@@ -1159,12 +1256,12 @@ def font_draw_raw_family(
             sy: I32 = 0
             while sy < scale
               dy = y + gy * scale + sy
-              if dy >= clip_y and dy < cy_max
+              if dy >= cy_min and dy < cy_max
                 row_off = dy * stride
                 sx: I32 = 0
                 while sx < scale
                   dx = pen_x + gx * scale + sx
-                  if dx >= clip_x and dx < cx_max
+                  if dx >= cx_min and dx < cx_max
                     pidx = (row_off + dx).to_usize
                     pixels[pidx] = blend_argb_over(pixels[pidx], col, col.a)
                   end

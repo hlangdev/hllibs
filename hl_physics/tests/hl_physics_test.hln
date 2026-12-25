@@ -992,3 +992,81 @@ def test_self_joint_noop() -> Void
   t.assert(near_f32(b.pos.x, 1.0.to_f32 + 10.0.to_f32 * dt, 0.001.to_f32), "self-joints leave position integration untouched")
 end
 
+def test_clipping_bvh_depth_capsule_obb_and_nonfinite_dt() -> Void
+  # 1. Near-plane clipping must clamp interpolation parameter t to [0, 1] without extrapolating.
+  in_poly = StaticArray[la.Vec3, 16].zero()
+  out_poly = StaticArray[la.Vec3, 16].zero()
+  in_poly[0] = la.vec3(0.0.to_f32, 0.000009.to_f32, 0.0.to_f32)
+  in_poly[1] = la.vec3(1.0.to_f32, 0.000011.to_f32, 0.0.to_f32)
+  in_poly[2] = la.vec3(1.0.to_f32, -1.0.to_f32, 0.0.to_f32)
+  cnt3 = phys.clip_poly_against_plane(&in_poly[0], 3, &out_poly[0], la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  t.assert(cnt3 >= 3, "clip_poly_against_plane returns clipped polygon")
+  ci: Usize = 0
+  while ci < cnt3
+    t.assert(out_poly[ci].x >= -0.001.to_f32 and out_poly[ci].x <= 1.001.to_f32, "3D clipped vertex X stays within segment bounds")
+    t.assert(out_poly[ci].y >= -1.001.to_f32 and out_poly[ci].y <= 0.001.to_f32, "3D clipped vertex Y stays within segment bounds")
+    ci += 1
+  end
+
+  out_seg = StaticArray[la.Vec2, 2].zero()
+  cnt2 = phys.clip_segment_2d_plane(
+    la.vec2(0.0.to_f32, 0.000009.to_f32),
+    la.vec2(1.0.to_f32, 0.000011.to_f32),
+    la.vec2(0.0.to_f32, 0.0.to_f32),
+    la.vec2(0.0.to_f32, 1.0.to_f32),
+    &out_seg[0]
+  )
+  t.assert(cnt2 >= 1, "clip_segment_2d_plane keeps inside endpoint")
+  ci = 0
+  while ci < cnt2
+    t.assert(out_seg[ci].x >= -0.001.to_f32 and out_seg[ci].x <= 1.001.to_f32, "2D clipped endpoint X stays within segment bounds")
+    ci += 1
+  end
+
+  # 2. Skewed exponential BVH must never overflow the 64-entry traversal stack or drop leaves.
+  boxes = Array[la.Aabb].new()
+  bi: Usize = 0
+  pos: F32 = 1.0.to_f32
+  while bi < 90
+    boxes.push(la.Aabb.new(la.vec3(pos - 0.1.to_f32, -0.1.to_f32, -0.1.to_f32), la.vec3(pos + 0.1.to_f32, 0.1.to_f32, 0.1.to_f32)))
+    pos = pos * 1.15.to_f32
+    bi += 1
+  end
+  bvh = phys.bvh_new()
+  defer bvh.destroy()
+  bvh.build(boxes.as_slice)
+  all_hits = bvh.query_aabb(la.Aabb.new(la.vec3(-1.0.to_f32, -1.0.to_f32, -1.0.to_f32), la.vec3(pos + 10.0.to_f32, 1.0.to_f32, 1.0.to_f32)))
+  t.assert_eq_u64(all_hits.len.to_u64, 90, "exponential BVH query_aabb returns all 90 boxes without stack overflow")
+  first_hit = bvh.raycast(phys.Ray.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), 1000000.0.to_f32)
+  t.assert(first_hit.hit and first_hit.item_id == 0, "exponential BVH raycast finds nearest box 0")
+
+  # 3. capsule_obb: penetrating vertical capsule reports true interior depth, and parallel horizontal capsule centers contact.
+  obb = phys.Obb3D.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(2.0.to_f32, 1.0.to_f32, 2.0.to_f32), la.quat_identity())
+  cap_vert = phys.Capsule3D.new(la.vec3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 2.5.to_f32, 0.0.to_f32), 0.5.to_f32)
+  mv = phys.capsule_obb(cap_vert, obb)
+  t.assert(mv.hit and near_f32(mv.depth, 1.0.to_f32, 0.005.to_f32), "penetrating vertical capsule reports exact depth 1.0")
+
+  cap_horiz = phys.Capsule3D.new(la.vec3(-1.0.to_f32, 1.4.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 1.4.to_f32, 0.0.to_f32), 0.5.to_f32)
+  mh = phys.capsule_obb(cap_horiz, obb)
+  t.assert(mh.hit and near_f32(mh.depth, 0.1.to_f32, 0.005.to_f32), "parallel horizontal capsule depth == 0.1")
+  t.assert(near_f32(mh.point.x, 0.0.to_f32, 0.005.to_f32), "parallel horizontal capsule contact point centered at x == 0")
+
+  # 4. Non-finite dt (NaN, +Inf) is safely ignored by PhysicsWorld2D.step and PhysicsWorld3D.step.
+  nan_f = (0.0 / 0.0).to_f32
+  inf_f = (1.0 / 0.0).to_f32
+
+  w2 = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -9.81.to_f32))
+  id2 = w2.add_body(phys.rigid_body_2d_circle(la.vec2(1.0.to_f32, 2.0.to_f32), 0.5.to_f32, 1.0.to_f32, false))
+  w2.step(nan_f)
+  w2.step(inf_f)
+  b2 = w2.get_body(id2)
+  t.assert(near_f32(b2.pos.x, 1.0.to_f32, 0.0001.to_f32) and near_f32(b2.pos.y, 2.0.to_f32, 0.0001.to_f32), "PhysicsWorld2D.step ignores NaN/+Inf dt")
+
+  w3 = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  id3 = w3.add_body(phys.rigid_body_3d_sphere(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.5.to_f32, 1.0.to_f32, false))
+  w3.step(nan_f)
+  w3.step(inf_f)
+  b3 = w3.get_body(id3)
+  t.assert(b3.pos.approx_eq(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.0001.to_f32), "PhysicsWorld3D.step ignores NaN/+Inf dt")
+end
+

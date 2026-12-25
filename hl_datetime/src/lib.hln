@@ -287,6 +287,9 @@ struct Duration
 
   @[nogc]
   def abs() -> Duration
+    if @total_ms == (-9223372036854775807 - 1)
+      return Duration.new(9223372036854775807)
+    end
     if @total_ms < 0
       return Duration.new(-@total_ms)
     end
@@ -1088,9 +1091,16 @@ def parse_iso_duration(s: String) -> Result[Duration, String]
     return Result[Duration, String].err("empty ISO 8601 duration")
   end
 
+  max_mag: U64 = 9223372036854775807.to_u64
+  if neg
+    max_mag = 9223372036854775808.to_u64
+  end
+
   total_ms: U64 = 0
   saw_part = false
   in_time = false
+  seen_d = false
+  time_stage: I32 = 0
 
   while idx < s.len
     if s[idx] == 84
@@ -1109,7 +1119,7 @@ def parse_iso_duration(s: String) -> Result[Duration, String]
     digits: Usize = 0
     while idx < s.len and s[idx] >= 48 and s[idx] <= 57
       d = (s[idx] - 48).to_u64
-      if num > (9223372036854775807.to_u64 - d) / 10
+      if num > (max_mag - d) / 10
         return Result[Duration, String].err("duration numeric overflow")
       end
       num = num * 10 + d
@@ -1151,11 +1161,15 @@ def parse_iso_duration(s: String) -> Result[Duration, String]
 
     if !in_time
       if unit == 68
-        if num > 9223372036854775807.to_u64 / 86400000
+        if seen_d
+          return Result[Duration, String].err("duplicate D component in ISO 8601 duration")
+        end
+        seen_d = true
+        if num > max_mag / 86400000
           return Result[Duration, String].err("duration overflow")
         end
         add = num * 86400000
-        if total_ms > 9223372036854775807.to_u64 - add
+        if total_ms > max_mag - add
           return Result[Duration, String].err("duration overflow")
         end
         total_ms += add
@@ -1165,34 +1179,46 @@ def parse_iso_duration(s: String) -> Result[Duration, String]
       end
     else
       if unit == 72
-        if num > 9223372036854775807.to_u64 / 3600000
+        if time_stage >= 1
+          return Result[Duration, String].err("duplicate or out-of-order H component in ISO 8601 duration")
+        end
+        time_stage = 1
+        if num > max_mag / 3600000
           return Result[Duration, String].err("duration overflow")
         end
         add = num * 3600000
-        if total_ms > 9223372036854775807.to_u64 - add
+        if total_ms > max_mag - add
           return Result[Duration, String].err("duration overflow")
         end
         total_ms += add
         saw_part = true
       elsif unit == 77
-        if num > 9223372036854775807.to_u64 / 60000
+        if time_stage >= 2
+          return Result[Duration, String].err("duplicate or out-of-order M component in ISO 8601 duration")
+        end
+        time_stage = 2
+        if num > max_mag / 60000
           return Result[Duration, String].err("duration overflow")
         end
         add = num * 60000
-        if total_ms > 9223372036854775807.to_u64 - add
+        if total_ms > max_mag - add
           return Result[Duration, String].err("duration overflow")
         end
         total_ms += add
         saw_part = true
       elsif unit == 83
-        if num > 9223372036854775807.to_u64 / 1000
+        if time_stage >= 3
+          return Result[Duration, String].err("duplicate or out-of-order S component in ISO 8601 duration")
+        end
+        time_stage = 3
+        if num > max_mag / 1000
           return Result[Duration, String].err("duration overflow")
         end
         add = num * 1000 + frac_ms
-        if add > 9223372036854775807.to_u64
+        if add > max_mag
           return Result[Duration, String].err("duration overflow")
         end
-        if total_ms > 9223372036854775807.to_u64 - add
+        if total_ms > max_mag - add
           return Result[Duration, String].err("duration overflow")
         end
         total_ms += add
@@ -1206,11 +1232,13 @@ def parse_iso_duration(s: String) -> Result[Duration, String]
   if !saw_part
     return Result[Duration, String].err("ISO 8601 duration has no components")
   end
-  signed = total_ms.to_i64
   if neg
-    signed = -signed
+    if total_ms == 9223372036854775808.to_u64
+      return Result[Duration, String].ok(Duration.new(-9223372036854775807 - 1))
+    end
+    return Result[Duration, String].ok(Duration.new(-(total_ms.to_i64)))
   end
-  Result[Duration, String].ok(Duration.new(signed))
+  Result[Duration, String].ok(Duration.new(total_ms.to_i64))
 end
 
 def parse_date(s: String) -> Result[Date, String]

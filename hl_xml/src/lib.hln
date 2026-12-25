@@ -2122,7 +2122,18 @@ end
 
 def emit_comment(out: Array[U8], data: String) -> Void
   push_str(out, "<!--")
-  push_str(out, data)
+  i: Usize = 0
+  while i < data.len
+    c = data[i]
+    out.push(c)
+    if c == '-' and i + 1 < data.len and data[i + 1] == '-'
+      out.push(' ')
+    end
+    i += 1
+  end
+  if data.len > 0 and data[data.len - 1] == '-'
+    out.push(' ')
+  end
   push_str(out, "-->")
 end
 
@@ -2131,7 +2142,18 @@ def emit_pi(out: Array[U8], target: String, data: String) -> Void
   push_str(out, target)
   if data.len > 0
     out.push(' ')
-    push_str(out, data)
+    i: Usize = 0
+    while i < data.len
+      if i + 1 < data.len and data[i] == '?' and data[i + 1] == '>'
+        out.push('?')
+        out.push(' ')
+        out.push('>')
+        i += 2
+      else
+        out.push(data[i])
+        i += 1
+      end
+    end
   end
   push_str(out, "?>")
 end

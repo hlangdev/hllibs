@@ -1051,3 +1051,155 @@ def test_rfc6455_padding_crlf_headers_url_and_64k_handshake() -> Void
   end, extra2)
   t.assert(result.is_err(hr2), "65537-byte header rejected")
 end
+
+def test_handshake_hardening_url_validation_ping_cap_and_stream_close() -> Void
+  k = "dGhlIHNhbXBsZSBub25jZQ=="
+  acc = ws.compute_accept_key(k)
+
+  # 1. format_upgrade_request sanitizes CR/LF/NUL/spaces; format_upgrade_request_with rejects space/bad header name
+  san_req = ws.format_upgrade_request("example.com\r\nX-Host: 1", "/ws HTTP/1.1\r\nX-Inject: 1", k + "\r\nX-Key: 1", "chat\r\nX-Proto: 1")
+  t.assert(!str.contains(san_req, "\r\nX-Inject:"), "format_upgrade_request strips CRLF in path")
+  t.assert(!str.contains(san_req, "\r\nX-Host:"), "format_upgrade_request strips CRLF in host")
+  t.assert(!str.contains(san_req, "\r\nX-Key:"), "format_upgrade_request strips CRLF in key")
+  t.assert(!str.contains(san_req, "\r\nX-Proto:"), "format_upgrade_request strips CRLF in protocol")
+  t.assert(result.is_err(ws.format_upgrade_request_with("example.com", "/ws HTTP/1.1", k)), "format_upgrade_request_with rejects space in path")
+  t.assert(result.is_err(ws.format_upgrade_request_with("example.com", "/ws", k, "", "Bad Name : val")), "format_upgrade_request_with rejects space in extra header name")
+
+  # 2. Strict RFC 6455 / RFC 9112 upgrade request & response parsing
+  req_no_host = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_no_host)), "reject upgrade request without Host header")
+  req_extra_tok = "GET /ws HTTP/1.1 EXTRA\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_extra_tok)), "reject extra request-line tokens")
+  req_bad_ver = "GET /ws HTTP/1.1garbage\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_bad_ver)), "reject malformed HTTP version token")
+  req_bare_lf = "GET /ws HTTP/1.1\nHost: example.com\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: #{k}\nSec-WebSocket-Version: 13\n\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_bare_lf)), "reject bare LF in upgrade request")
+  req_space_name = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade : websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_space_name)), "reject whitespace before colon in request header name")
+  req_no_colon = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nBADLINE\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_no_colon)), "reject header line without colon in request")
+
+  resp_http10 = "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_response(resp_http10, k)), "reject HTTP/1.0 101 upgrade response")
+  resp_bare_lf = "HTTP/1.1 101 Switching Protocols\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Accept: #{acc}\n\n"
+  t.assert(result.is_err(ws.parse_upgrade_response(resp_bare_lf, k)), "reject bare LF in upgrade response")
+  resp_space_name = "HTTP/1.1 101 Switching Protocols\r\nUpgrade : websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_response(resp_space_name, k)), "reject whitespace before colon in response header name")
+  resp_no_colon = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nBADLINE\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_response(resp_no_colon, k)), "reject header line without colon in response")
+
+  # 3. Strict parse_ws_url & parse_ws_port checks
+  t.assert(result.is_err(ws.parse_ws_url("ws://example.com:+8080/ws")), "reject '+' in port")
+  t.assert(result.is_err(ws.parse_ws_url("ws://user@example.com/ws")), "reject '@' userinfo in host")
+  t.assert(result.is_err(ws.parse_ws_url("ws://evil.com\\victim.com/ws")), "reject backslash in authority")
+  t.assert(result.is_err(ws.parse_ws_url("ws://[[::1]:80/ws")), "reject nested '[' in IPv6 host")
+  t.assert(result.is_err(ws.parse_ws_url("ws://example.com]/ws")), "reject stray ']' in host")
+  t.assert(result.is_err(ws.parse_ws_url("ws://127.0.0.1:80/ws\r\n")), "reject trailing CRLF in URL")
+  t.assert(result.is_err(ws.parse_ws_url(" ws://127.0.0.1:80/ws")), "reject leading space in URL")
+
+  # 4. ping_roundtrip caps buffered interleaved frames at max_message_size
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      match ln.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(2000)
+        match ws.accept_conn(peer)
+        when .ok(sc)
+          defer sc.close()
+          match sc.recv_raw_frame()
+          when .ok(pf)
+            msg50 = str.repeat("A", 50)
+            i: I64 = 0
+            while i < 6
+              _ = sc.send_text(msg50)
+              i += 1
+            end
+            _ = sc.send_pong(pf.payload.as_slice)
+          when .err(_)
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port}/cap", 2000)
+    when .ok(cli)
+      defer cli.close()
+      cli.set_max_message_size(100)
+      cli.set_max_frame_size(100)
+      t.assert(result.is_err(cli.ping_roundtrip(77)), "ping_roundtrip rejects interleaved frames exceeding max_message_size")
+    when .err(e)
+      t.fail("ping cap connect err: #{e}")
+    end
+    _ = srv.join()
+  when .err(e)
+    t.fail("ping cap listen err: #{e}")
+  end
+
+  # 5. recv_stream_frame validates close frames and marks close_received
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln2)
+    defer ln2.close()
+    port2 = ln2.local_port()
+    srv2 = thread.spawn(fn() -> Void do
+      # Connection 1: invalid close code 1005
+      match ln2.accept()
+      when .ok(p1)
+        _ = p1.set_timeout_ms(2000)
+        match ws.accept_conn(p1)
+        when .ok(sc1)
+          defer sc1.close()
+          _ = sc1.send_close(1005, "invalid")
+        when .err(_)
+          p1.close()
+        end
+      when .err(_)
+      end
+      # Connection 2: valid close code 1000
+      match ln2.accept()
+      when .ok(p2)
+        _ = p2.set_timeout_ms(2000)
+        match ws.accept_conn(p2)
+        when .ok(sc2)
+          defer sc2.close()
+          _ = sc2.send_close(1000, "ok")
+          _ = sc2.recv_raw_frame()
+        when .err(_)
+          p2.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/c1", 2000)
+    when .ok(c1)
+      defer c1.close()
+      t.assert(result.is_err(c1.recv_stream_frame()), "recv_stream_frame rejects invalid close code 1005")
+    when .err(e)
+      t.fail("stream close 1 connect err: #{e}")
+    end
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/c2", 2000)
+    when .ok(c2)
+      defer c2.close()
+      match c2.recv_stream_frame()
+      when .ok(f)
+        t.assert(f.opcode == WsOpcode.close, "recv_stream_frame received close frame")
+        t.assert(c2.close_received, "recv_stream_frame set close_received == true")
+        t.assert(result.is_ok(c2.close_handshake(1000, "ack")), "close_handshake completes immediately without waiting for second close")
+      when .err(e)
+        t.fail("stream close 2 recv err: #{e}")
+      end
+    when .err(e)
+      t.fail("stream close 2 connect err: #{e}")
+    end
+    _ = srv2.join()
+  when .err(e)
+    t.fail("stream close listen err: #{e}")
+  end
+end

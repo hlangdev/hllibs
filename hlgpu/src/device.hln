@@ -167,7 +167,7 @@ def div_ceil_u32(total: U32, group_size: U32) -> U32
   if group_size == 0
     return total
   end
-  (total + group_size - 1) / group_size
+  ((total - 1) / group_size) + 1
 end
 
 def gpu_device_type_label(dtype: U32) -> String
@@ -759,11 +759,15 @@ class ComputeEncoder
     if !@recording or ctx_opt == nil or cmd_opt == nil or !pipe.is_valid()
       return false
     end
-    if bindings.len > vk_compute.vkc_max_bindings.to_usize
+    if bindings.len > vk_compute.vkc_max_bindings.to_usize or bindings.len.to_u32 != pipe.binding_count()
+      return false
+    end
+    if push_bytes.len > pipe.push_bytes().to_usize or (push_bytes.len & 3) != 0
       return false
     end
     ctx: Ptr[VkComputeCtx] = ctx_opt
     cmd: Ptr[U8] = cmd_opt
+    min_align = ctx.props.min_storage_buffer_offset_alignment
 
     buf_handles = StaticArray[U64, 32].zero()
     buf_offsets = StaticArray[U64, 32].zero()
@@ -772,6 +776,9 @@ class ComputeEncoder
     while i < bindings.len
       b = bindings[i]
       if !b.buffer.is_valid() or b.size == 0 or b.offset > b.buffer.size_bytes() or b.size > b.buffer.size_bytes() - b.offset
+        return false
+      end
+      if min_align > 1 and (b.offset % min_align) != 0
         return false
       end
       buf_handles[i] = b.buffer.raw_vk_buffer()
@@ -807,7 +814,10 @@ class ComputeEncoder
     if !@recording or ctx_opt == nil or cmd_opt == nil or !pipe.is_valid()
       return false
     end
-    if buffers.len > vk_compute.vkc_max_bindings.to_usize
+    if buffers.len > vk_compute.vkc_max_bindings.to_usize or buffers.len.to_u32 != pipe.binding_count()
+      return false
+    end
+    if push_bytes.len > pipe.push_bytes().to_usize or (push_bytes.len & 3) != 0
       return false
     end
     ctx: Ptr[VkComputeCtx] = ctx_opt
@@ -854,7 +864,10 @@ class ComputeEncoder
     if (indirect_offset & 3) != 0 or indirect_offset > indirect_buf.size_bytes() or 12 > indirect_buf.size_bytes() - indirect_offset
       return false
     end
-    if buffers.len > vk_compute.vkc_max_bindings.to_usize
+    if buffers.len > vk_compute.vkc_max_bindings.to_usize or buffers.len.to_u32 != pipe.binding_count()
+      return false
+    end
+    if push_bytes.len > pipe.push_bytes().to_usize or (push_bytes.len & 3) != 0
       return false
     end
     ctx: Ptr[VkComputeCtx] = ctx_opt
@@ -1007,7 +1020,10 @@ class ComputeEncoder
   def submit_async() -> GpuFence?
     ctx_opt = @ctx
     cmd_opt = @cmd
-    if !@recording or ctx_opt == nil or cmd_opt == nil or !@is_async
+    if !@is_async
+      return nil
+    end
+    if !@recording or ctx_opt == nil or cmd_opt == nil
       self.release_sets()
       return nil
     end

@@ -623,7 +623,7 @@ def test_autolink_literals_and_smart_punctuation() -> Void
     "See (https://en.wikipedia.org/wiki/H_(lang)). " + \
     "Wrap (https://example.com/path.), colon https://example.com/a: " + \
     "semi https://example.com/b; query https://example.com/c? " + \
-    "Web www.example.org/docs, mail dev+h@sub.example.co.uk. " + \
+    "Web www.example.org/docs, mail dev+h@sub.example.org. " + \
     "Bad: foohttps://nope.com www.nodot https://a.b_c user@nodot user@bad.\n\n" + \
     "Skip `https://in-code.example.com` and [https://in-link.example.com](https://target.example.com) " + \
     "and <https://angle.example.com>.\n\n" + \
@@ -639,7 +639,7 @@ def test_autolink_literals_and_smart_punctuation() -> Void
   t.assert(str.contains(html, "semi <a href=\"https://example.com/b\">https://example.com/b</a>;"), "trailing ; trimmed")
   t.assert(str.contains(html, "query <a href=\"https://example.com/c\">https://example.com/c</a>?"), "trailing ? trimmed")
   t.assert(str.contains(html, "Web <a href=\"http://www.example.org/docs\">www.example.org/docs</a>,"), "www. adds http:// and trims ,")
-  t.assert(str.contains(html, "mail <a href=\"mailto:dev+h@sub.example.co.uk\">dev+h@sub.example.co.uk</a>."), "email autolink adds mailto: and trims .")
+  t.assert(str.contains(html, "mail <a href=\"mailto:dev+h@sub.example.org\">dev+h@sub.example.org</a>."), "email autolink adds mailto: and trims .")
   t.assert(str.contains(html, "Bad: foohttps://nope.com www.nodot https://a.b_c user@nodot user@bad."), "invalid autolink candidates left plain")
   t.assert(str.contains(html, "<code>https://in-code.example.com</code>"), "code span not autolinked")
   t.assert(str.contains(html, "<a href=\"https://target.example.com\">https://in-link.example.com</a>"), "existing link not double-linked")
@@ -653,8 +653,8 @@ def test_autolink_literals_and_smart_punctuation() -> Void
 
   # Opt-out autolink_literals
   no_auto_opts = md.default_html_options().with_autolink_literals(false)
-  no_auto_html = md.to_html(md.parse("See https://example.com and a@b.co"), no_auto_opts)
-  t.assert_eq_str(no_auto_html, "<p>See https://example.com and a@b.co</p>\n", "with_autolink_literals(false) disables autolink literals")
+  no_auto_html = md.to_html(md.parse("See https://example.com and a@example.org"), no_auto_opts)
+  t.assert_eq_str(no_auto_html, "<p>See https://example.com and a@example.org</p>\n", "with_autolink_literals(false) disables autolink literals")
 
   # Smart punctuation (opt-in) skipping code spans, code blocks, and URL internals
   smart_src = "\"Hello,\" she said---it's 'fine' -- wait... \"'nested'\" and \"*emph*\" and `\"--\" ... 'raw'`!\n\n" + \
@@ -1025,4 +1025,92 @@ def test_table_escape_safe_url_fence_list_and_html_blocks() -> Void
   div_src = "<div> <!-- note\n\nSecond paragraph.\n"
   div_html = md.to_html(md.parse(div_src))
   t.assert(str.contains(div_html, "<p>Second paragraph.</p>"), "inline comment on <div> line stops at blank line")
+end
+
+def test_ref_defs_table_code_autolinks_slugs_lazy_and_attrs() -> Void
+  # 1. Ref defs in HTML comments/raw blocks and paragraph continuations are ignored,
+  # while forward ref defs inside blockquotes and lists resolve cleanly.
+  no_auto = md.MdHtmlOptions.new(true, true, false, false, false, false)
+  cm_ref = "<!--\n[x]: https://evil.example\n-->\n\n[x]\n"
+  cm_html = md.to_html(md.parse(cm_ref), no_auto)
+  t.assert(str.contains(cm_html, "<p>[x]</p>\n") and !str.contains(cm_html, "href="), "ref def inside HTML comment is ignored")
+
+  sc_ref = "<script>\n[s]: https://evil.example\n</script>\n\n[s]\n"
+  sc_html = md.to_html(md.parse(sc_ref), no_auto)
+  t.assert(str.contains(sc_html, "<p>[s]</p>\n") and !str.contains(sc_html, "href="), "ref def inside <script> is ignored")
+
+  para_ref = "Paragraph line\n[p]: https://example.com\n\n[p]\n"
+  para_html = md.to_html(md.parse(para_ref), no_auto)
+  t.assert(str.contains(para_html, "<p>[p]</p>\n") and !str.contains(para_html, "href="), "ref def as paragraph continuation is ignored")
+
+  bq_ref = "> [b]\n>\n> [b]: https://example.com/bq\n"
+  t.assert(str.contains(md.to_html(md.parse(bq_ref)), "<a href=\"https://example.com/bq\">b</a>"), "forward ref def inside blockquote resolves")
+
+  li_ref = "- [l]\n\n  [l]: https://example.com/list\n"
+  t.assert(str.contains(md.to_html(md.parse(li_ref)), "<a href=\"https://example.com/list\">l</a>"), "forward ref def inside list item resolves")
+
+  # 2. Code spans with 0, 1, or 2 backslashes before '|' inside table cells round-trip cleanly.
+  tbl_cases = [
+    "| h |\n| - |\n| `a\\|` |\n",
+    "| h |\n| - |\n| `a\\\\\\|` |\n",
+    "| h |\n| - |\n| `a\\\\\\\\\\|` |\n"
+  ]
+  ti: Usize = 0
+  while ti < tbl_cases.len
+    d1 = md.parse(tbl_cases[ti])
+    rt_md = md.to_markdown(d1)
+    d2 = md.parse(rt_md)
+    t.assert_eq_str(md.to_html(d2), md.to_html(d1), "table code span pipe round-trip preserves exact HTML")
+    t.assert_eq_str(md.to_markdown(d2), rt_md, "table code span pipe round-trip is idempotent")
+    ti += 1
+  end
+
+  # 3. Autolinks inside link labels must not emit nested <a> tags.
+  nested_url = md.to_html(md.parse("[see <https://example.com>](https://target.example)\n"))
+  t.assert(str.contains(nested_url, "<a href=\"https://target.example\">"), "outer link rendered")
+  t.assert(!str.contains(nested_url, "href=\"https://example.com\""), "inner URL autolink suppressed inside link label")
+  nested_mail = md.to_html(md.parse("[mail <user@example.com>](https://target.example)\n"))
+  t.assert(!str.contains(nested_mail, "mailto:"), "inner email autolink suppressed inside link label")
+
+  # 4. SlugTracker avoids collisions with explicit -1 headings.
+  slug_doc = md.parse("# Foo\n\n# Foo 1\n\n# Foo\n")
+  toc = md.extract_toc(slug_doc)
+  t.assert_eq_i64(toc.len.to_i64, 3, "slug collision doc has 3 headings")
+  t.assert_eq_str(toc[0].slug, "foo", "first heading slug is foo")
+  t.assert_eq_str(toc[1].slug, "foo-1", "second heading slug is foo-1")
+  t.assert_eq_str(toc[2].slug, "foo-2", "third heading skips foo-1 collision to foo-2")
+  slug_html = md.to_html(slug_doc, md.MdHtmlOptions.new(true, true, true, false))
+  t.assert(str.contains(slug_html, "<h1 id=\"foo-2\">Foo</h1>"), "HTML renders deduplicated id foo-2")
+
+  # 5. Lazy continuation stops at setext underlines and after indented code blocks;
+  # indented 4-space lines cannot start a GFM table interrupting a paragraph.
+  bq_hr = md.to_html(md.parse("> a\n---\n"))
+  t.assert_eq_str(bq_hr, "<blockquote>\n<p>a</p>\n</blockquote>\n<hr />\n", "setext underline does not lazily continue blockquote")
+
+  bq_code = md.to_html(md.parse(">     foo\n    bar\n"))
+  t.assert_eq_str(bq_code, "<blockquote>\n<pre><code>foo\n</code></pre>\n</blockquote>\n<pre><code>bar\n</code></pre>\n", "indented code block in blockquote does not lazily continue")
+
+  ind_tbl = md.to_html(md.parse("para\n    a | b\n| - | - |\n"))
+  t.assert(!str.contains(ind_tbl, "<table>"), "4-space indented line does not start a table interrupting paragraph")
+
+  # 6. Inline HTML quoted '>' in attribute, non-punct backslash in link dest, and ref def title whitespace.
+  raw_opts = md.MdHtmlOptions.new(false, true, false, false)
+  attr_html = md.to_html(md.parse("<a title=\"a>b\">hi</a>\n"), raw_opts)
+  t.assert_eq_str(attr_html, "<p><a title=\"a>b\">hi</a></p>\n", "inline HTML keeps '>' inside quoted attribute")
+
+  bs_html = md.to_html(md.parse("[x](https://example.com/\\a)\n"))
+  t.assert(str.contains(bs_html, "href=\"https://example.com/\\a\""), "non-punctuation backslash escape preserved in link destination")
+
+  bad_title_ref = "[id]: <https://example.com>\"t\"\n\n[id]\n"
+  bad_title_html = md.to_html(md.parse(bad_title_ref), no_auto)
+  t.assert(str.contains(bad_title_html, "<p>[id]</p>\n") and !str.contains(bad_title_html, ">id</a>"), "ref def requires whitespace before title")
+
+  extra_title_ref = "[id2]: https://example.com \"t\" trailing\n\n[id2]\n"
+  extra_title_html = md.to_html(md.parse(extra_title_ref), no_auto)
+  t.assert(str.contains(extra_title_html, "<p>[id2]</p>\n") and !str.contains(extra_title_html, ">id2</a>"), "ref def rejects trailing tokens after title")
+
+  good_title_ref = "[id]: https://example.com \"a\\\"b\"\n\n[id]\n"
+  good_title_html = md.to_html(md.parse(good_title_ref))
+  t.assert(str.contains(good_title_html, "href=\"https://example.com\""), "ref def with whitespace before quoted escaped title resolves")
+  t.assert(str.contains(good_title_html, "title=\"a&quot;b\""), "ref def unescapes quoted title cleanly")
 end

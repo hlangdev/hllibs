@@ -654,6 +654,9 @@ priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespD
     when .incomplete
       return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
     when .found(line, data_start)
+      if line.len > 0 and line[0] == '+'
+        return Result[RespDecodeResult, String].err("RESP invalid bulk string length: '#{line}'")
+      end
       len_opt = str.parse_i64(line)
       if len_opt == nil
         return Result[RespDecodeResult, String].err("RESP invalid bulk string length: '#{line}'")
@@ -692,6 +695,9 @@ priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespD
     when .incomplete
       return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
     when .found(line, data_start)
+      if line.len > 0 and line[0] == '+'
+        return Result[RespDecodeResult, String].err("RESP invalid blob error length: '#{line}'")
+      end
       len_opt = str.parse_i64(line)
       if len_opt == nil or len_opt < 0
         return Result[RespDecodeResult, String].err("RESP invalid blob error length: '#{line}'")
@@ -719,6 +725,9 @@ priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespD
     when .incomplete
       return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
     when .found(line, data_start)
+      if line.len > 0 and line[0] == '+'
+        return Result[RespDecodeResult, String].err("RESP invalid verbatim string length: '#{line}'")
+      end
       len_opt = str.parse_i64(line)
       if len_opt == nil or len_opt < 4
         return Result[RespDecodeResult, String].err("RESP invalid verbatim string length: '#{line}'")
@@ -750,6 +759,9 @@ priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespD
     when .incomplete
       return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
     when .found(line, cur)
+      if line.len > 0 and line[0] == '+'
+        return Result[RespDecodeResult, String].err("RESP invalid collection length: '#{line}'")
+      end
       cnt_opt = str.parse_i64(line)
       if cnt_opt == nil
         return Result[RespDecodeResult, String].err("RESP invalid collection length: '#{line}'")
@@ -798,6 +810,9 @@ priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespD
     when .incomplete
       return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
     when .found(line, cur)
+      if line.len > 0 and line[0] == '+'
+        return Result[RespDecodeResult, String].err("RESP invalid map length: '#{line}'")
+      end
       cnt_opt = str.parse_i64(line)
       if cnt_opt == nil or cnt_opt < 0
         return Result[RespDecodeResult, String].err("RESP invalid map length: '#{line}'")
@@ -833,6 +848,50 @@ priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespD
         i += 1
       end
       return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.map_val(pairs), pos))
+    end
+  end
+
+  # RESP3 Attribute: |<pair_count>\r\n<k1><v1>... followed by the attributed value
+  if prefix == '|'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, cur)
+      if line.len > 0 and line[0] == '+'
+        return Result[RespDecodeResult, String].err("RESP invalid attribute length: '#{line}'")
+      end
+      cnt_opt = str.parse_i64(line)
+      if cnt_opt == nil or cnt_opt < 0
+        return Result[RespDecodeResult, String].err("RESP invalid attribute length: '#{line}'")
+      end
+      count = cnt_opt.to_usize
+      if count > max_collection_len
+        return Result[RespDecodeResult, String].err("RESP attribute exceeds max length")
+      end
+      if depth + 1 > max_depth
+        return Result[RespDecodeResult, String].err("RESP max recursion depth exceeded")
+      end
+      pos = cur
+      i: Usize = 0
+      while i < count
+        k_res = decode_at(data, pos, depth + 1)?
+        match k_res
+        when .incomplete
+          return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+        when .complete(_, next_pos)
+          pos = next_pos
+        end
+        v_res = decode_at(data, pos, depth + 1)?
+        match v_res
+        when .incomplete
+          return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+        when .complete(_, next_pos2)
+          pos = next_pos2
+        end
+        i += 1
+      end
+      return decode_at(data, pos, depth + 1)
     end
   end
 

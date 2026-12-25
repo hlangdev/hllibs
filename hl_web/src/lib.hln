@@ -339,11 +339,14 @@ priv def unquote_param(raw: String) -> String
 end
 
 def extract_multipart_boundary(content_type: String) -> String?
-  low = str.to_lower(content_type)
-  if !str.contains(low, "multipart/")
+  parts = split_header_params(content_type)
+  if parts.len == 0
     return nil
   end
-  parts = split_header_params(content_type)
+  media_type = str.to_lower(str.trim(parts[0]))
+  if !str.starts_with(media_type, "multipart/")
+    return nil
+  end
   i: Usize = 1
   while i < parts.len
     seg = str.trim(parts[i])
@@ -499,11 +502,24 @@ def parse_multipart(content_type: String, body: String) -> Result[Array[Multipar
 
     part_raw = body.slice(pos, part_end).to_string
 
-    # Separate part headers and part body
-    h_sep = str.index_of(part_raw, "\r\n\r\n")
-    sep_len: Usize = 4
-    if h_sep == nil
-      h_sep = str.index_of(part_raw, "\n\n")
+    # Separate part headers and part body using whichever empty-line delimiter appears first
+    crlf_sep = str.index_of(part_raw, "\r\n\r\n")
+    lf_sep = str.index_of(part_raw, "\n\n")
+    h_sep: Usize? = nil
+    sep_len: Usize = 0
+    if crlf_sep != nil and lf_sep != nil
+      if crlf_sep <= lf_sep
+        h_sep = crlf_sep
+        sep_len = 4
+      else
+        h_sep = lf_sep
+        sep_len = 2
+      end
+    elsif crlf_sep != nil
+      h_sep = crlf_sep
+      sep_len = 4
+    elsif lf_sep != nil
+      h_sep = lf_sep
       sep_len = 2
     end
     if h_sep == nil
@@ -555,6 +571,38 @@ end
 # Request, Response, & Context
 # ---------------------------------------------------------------------------
 
+priv def normalize_request_path(p: String) -> String
+  if p.len == 0
+    return "/"
+  end
+  out = Array[U8].new()
+  if p[0] != '/'
+    out.push('/')
+  end
+  prev_slash = false
+  i: Usize = 0
+  while i < p.len
+    c = p[i]
+    if c == '/'
+      if !prev_slash
+        out.push('/')
+        prev_slash = true
+      end
+    else
+      out.push(c)
+      prev_slash = false
+    end
+    i += 1
+  end
+  while out.len > 1 and out[out.len - 1] == '/'
+    _ = out.pop()
+  end
+  if out.len == 0
+    return "/"
+  end
+  out.as_slice.to_string
+end
+
 class WebRequest
   method: String
   path: String
@@ -572,6 +620,7 @@ class WebRequest
       @body: String
     )
     @method = str.to_upper(@method)
+    @path = normalize_request_path(@path)
     @params = map.StrMap.new()
     @query_params = parse_query(@raw_query)
   end
@@ -981,6 +1030,9 @@ def sanitize_static_rel_path(raw_rel: String) -> String?
   if decoded.len > 0 and decoded[0] == '/'
     return nil
   end
+  if decoded.len >= 2 and decoded[1] == ':'
+    return nil
+  end
   if decoded.len == 0
     return ""
   end
@@ -997,7 +1049,25 @@ def sanitize_static_rel_path(raw_rel: String) -> String?
     end
     i += 1
   end
-  str.join(clean, "/")
+  res = str.join(clean, "/")
+  if res.len >= 2 and res[1] == ':'
+    return nil
+  end
+  res
+end
+
+priv def is_path_within_root(root_real: String, target_real: String) -> Bool
+  if root_real.len == 0
+    return false
+  end
+  if target_real == root_real
+    return true
+  end
+  last = root_real[root_real.len - 1]
+  if last == '/' or last == '\\'
+    return str.starts_with(target_real, root_real)
+  end
+  str.starts_with(target_real, root_real + "/") or str.starts_with(target_real, root_real + "\\")
 end
 
 priv def normalize_prefix(p: String) -> String
@@ -1229,12 +1299,7 @@ def static_dir(prefix: String, root_dir: String, cfg: StaticConfig = default_sta
     when .ok(root_real)
       match target_real_r
       when .ok(target_real)
-        in_root = false
-        if root_real == "/"
-          in_root = str.starts_with(target_real, "/")
-        else
-          in_root = (target_real == root_real) or str.starts_with(target_real, root_real + "/")
-        end
+        in_root = is_path_within_root(root_real, target_real)
         if !in_root
           return text("forbidden", 403)
         end
@@ -1646,149 +1711,6 @@ def format_web_response(resp: WebResponse, keep_alive: Bool = false, suppress_bo
   head + "\r\n" + resp.body
 end
 
-priv class ConnReader
-  stream: net.TcpStream
-  buf: Array[U8]
-  pos: Usize
-  max_header_bytes: Usize
-  max_body_bytes: Usize
-
-  def initialize(@stream: net.TcpStream, @max_header_bytes: Usize, @max_body_bytes: Usize)
-    @buf = Array[U8].new()
-    @pos = 0
-  end
-
-  priv def compact(force: Bool = false) -> Void
-    if @pos == 0
-      return
-    end
-    if @pos >= @buf.len
-      @buf = Array[U8].new()
-      @pos = 0
-      return
-    end
-    if force or @pos >= 65536
-      rem = Array[U8].new()
-      i = @pos
-      while i < @buf.len
-        rem.push(@buf[i])
-        i += 1
-      end
-      @buf = rem
-      @pos = 0
-    end
-  end
-
-  priv def read_more() -> Result[Usize, String]
-    got: Usize = 0
-    with_arena(16384) do |a|
-      scratch = a.alloc_slice[U8](8192)
-      n = @stream.read_bytes(scratch)?
-      got = n
-      i: Usize = 0
-      while i < got
-        @buf.push(scratch[i])
-        i += 1
-      end
-    end
-    Result[Usize, String].ok(got)
-  end
-
-  def read_request() -> Result[String?, String]
-    self.compact()
-    scan_from = @pos
-    sep: Usize = 0
-    while true
-      search_at = @pos
-      if scan_from > @pos + 3
-        search_at = scan_from - 3
-      end
-      if search_at < @buf.len
-        rel = http.find_crlf_crlf_bytes(@buf.as_slice.slice(search_at, @buf.len))
-        if rel >= 0
-          sep = search_at + rel.to_usize
-          if sep - @pos > @max_header_bytes
-            return Result[String?, String].err("HTTP request headers exceed maximum size")
-          end
-          break
-        end
-      end
-      if @buf.len - @pos > @max_header_bytes
-        return Result[String?, String].err("HTTP request headers exceed maximum size")
-      end
-      scan_from = @buf.len
-      got = self.read_more()?
-      if got == 0
-        if @buf.len == @pos
-          return Result[String?, String].ok(nil)
-        end
-        return Result[String?, String].err("incomplete HTTP request headers")
-      end
-    end
-
-    head = @buf.as_slice.slice(@pos, sep).to_string
-    lines = http.http_split_crlf_lines(head)?
-    if lines.len == 0
-      return Result[String?, String].err("empty HTTP request")
-    end
-    _ = http.http_validate_request_line(lines[0])?
-    info = http.http_validate_header_lines(lines, 1, 0, false)
-    if info.err_msg.len > 0
-      return Result[String?, String].err(info.err_msg)
-    end
-
-    body_start = sep + 4
-    if info.is_chunked
-      chunk_pos: Usize = 0
-      while true
-        st = http.try_decode_chunked_ex(@buf.as_slice.slice(body_start, @buf.len), chunk_pos)
-        chunk_pos = st[1]
-        if st[0] == 2
-          return Result[String?, String].err("malformed chunked HTTP body")
-        elsif st[0] == 1
-          if chunk_pos > @max_body_bytes
-            return Result[String?, String].err("HTTP request body exceeds maximum size")
-          end
-          decoded = http.decode_chunked_bytes(@buf.as_slice.slice(body_start, body_start + chunk_pos))?
-          if decoded.len > @max_body_bytes
-            return Result[String?, String].err("HTTP request body exceeds maximum size")
-          end
-          @pos = body_start + chunk_pos
-          self.compact()
-          return Result[String?, String].ok(head + "\r\n\r\n" + decoded.as_slice.to_string)
-        end
-        if @buf.len - body_start > @max_body_bytes
-          return Result[String?, String].err("HTTP request body exceeds maximum size")
-        end
-        got = self.read_more()?
-        if got == 0
-          return Result[String?, String].err("truncated chunked HTTP body")
-        end
-      end
-    elsif info.has_clen
-      need = info.clen
-      if need > @max_body_bytes
-        return Result[String?, String].err("HTTP request body exceeds maximum size")
-      end
-      while @buf.len - body_start < need
-        got = self.read_more()?
-        if got == 0
-          return Result[String?, String].err("truncated HTTP request body")
-        end
-      end
-      raw = @buf.as_slice.slice(@pos, body_start + need).to_string
-      @pos = body_start + need
-      self.compact()
-      return Result[String?, String].ok(raw)
-    end
-
-    raw = @buf.as_slice.slice(@pos, body_start).to_string
-    @pos = body_start
-    self.compact()
-    Result[String?, String].ok(raw)
-  end
-end
-
 class RouteGroup
   app: App
   prefix: String
@@ -2002,62 +1924,66 @@ class App
     if idle_timeout_ms > 0
       _ = stream.set_timeout_ms(idle_timeout_ms)
     end
-    reader = ConnReader.new(stream, max_header_bytes, max_body_bytes)
+    cfg = srv.ServerConfig {
+      max_workers: 1,
+      read_timeout_ms: idle_timeout_ms,
+      write_timeout_ms: idle_timeout_ms,
+      keep_alive_max: max_requests,
+      max_header_bytes: max_header_bytes,
+      max_body_bytes: max_body_bytes,
+    }
+    reader = srv.BufferedConnReader.new(stream)
     handled: Usize = 0
     while handled < max_requests
-      raw_r = reader.read_request()
-      raw = ""
-      match raw_r
-      when .ok(raw_opt)
-        if raw_opt == nil
-          if handled > 0
-            return Result[Usize, String].ok(handled)
-          end
-          return Result[Usize, String].err("empty HTTP request")
+      rr = reader.read_next(cfg)
+      match rr
+      when .eof
+        if handled > 0
+          return Result[Usize, String].ok(handled)
         end
-        raw = raw_opt
-      when .err(e)
+        return Result[Usize, String].err("empty HTTP request")
+      when .io_err(e)
         if handled > 0
           return Result[Usize, String].ok(handled)
         end
         return Result[Usize, String].err(e)
-      end
-
-      req = http.parse_request(raw)?
-      wreq = from_http_request(req)
-      req_conn = wreq.header("connection") ?? ""
-      wants_close = header_has_token(req_conn, "close")
-      wants_ka = header_has_token(req_conn, "keep-alive")
-      keep_alive = !wants_close
-      crlf_pos = str.index_of(raw, "\r\n")
-      if crlf_pos != nil
-        rline = str.to_upper(raw.slice(0, crlf_pos).to_string)
-        if str.ends_with(rline, " HTTP/1.0")
+      when .http_err(_, msg)
+        if handled > 0
+          return Result[Usize, String].ok(handled)
+        end
+        return Result[Usize, String].err(msg)
+      when .ok(wr)
+        wreq = WebRequest.new(wr.method, wr.path, wr.query, wr.headers, wr.body)
+        req_conn = wreq.header("connection") ?? ""
+        wants_close = header_has_token(req_conn, "close")
+        wants_ka = header_has_token(req_conn, "keep-alive")
+        keep_alive = !wants_close
+        if wr.http_version == "HTTP/1.0"
           keep_alive = wants_ka and !wants_close
         end
-      end
-      if handled + 1 >= max_requests
-        keep_alive = false
-      end
-
-      wresp = self.handle_request(wreq)
-      resp_conns = wresp.headers_all("connection")
-      rci: Usize = 0
-      while rci < resp_conns.len
-        if header_has_token(resp_conns[rci], "close")
+        if handled + 1 >= max_requests
           keep_alive = false
+        end
+
+        wresp = self.handle_request(wreq)
+        resp_conns = wresp.headers_all("connection")
+        rci: Usize = 0
+        while rci < resp_conns.len
+          if header_has_token(resp_conns[rci], "close")
+            keep_alive = false
+            break
+          end
+          rci += 1
+        end
+
+        is_head = wreq.method == "HEAD"
+        wire = format_web_response(wresp, keep_alive, is_head)
+        _ = stream.write_str(wire)?
+        handled += 1
+
+        if !keep_alive
           break
         end
-        rci += 1
-      end
-
-      is_head = wreq.method == "HEAD"
-      wire = format_web_response(wresp, keep_alive, is_head)
-      _ = stream.write_str(wire)?
-      handled += 1
-
-      if !keep_alive
-        break
       end
     end
     Result[Usize, String].ok(handled)

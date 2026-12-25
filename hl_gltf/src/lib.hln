@@ -701,6 +701,34 @@ priv def has_unsafe_uri_segments(p: String) -> Bool
   false
 end
 
+priv def normalize_path_seps(p: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < p.len
+    ch = p[i]
+    if ch == '\\'
+      out.push('/')
+    else
+      out.push(ch)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def is_canonical_path_within_base(base_real: String, target_real: String) -> Bool
+  base_norm = normalize_path_seps(base_real)
+  target_norm = normalize_path_seps(target_real)
+  if base_norm.len == 0
+    return false
+  end
+  base_prefix = base_norm
+  if base_norm[base_norm.len - 1] != '/'
+    base_prefix = base_norm + "/"
+  end
+  str.starts_with(target_norm, base_prefix)
+end
+
 def resolve_safe_uri(base_dir: String, uri: String) -> Result[String, String]
   if base_dir.len == 0
     return Result[String, String].err("external URI '#{uri}' disallowed without base directory")
@@ -717,11 +745,7 @@ def resolve_safe_uri(base_dir: String, uri: String) -> Result[String, String]
   joined = path.join(base_real, decoded)
   target_real = fs.realpath(joined)?
 
-  base_prefix = base_real
-  if base_real.len > 0 and base_real[base_real.len - 1] != '/'
-    base_prefix = base_real + "/"
-  end
-  if !str.starts_with(target_real, base_prefix)
+  if !is_canonical_path_within_base(base_real, target_real)
     return Result[String, String].err("external URI '#{uri}' escapes base directory")
   end
   Result[String, String].ok(target_real)
@@ -1282,6 +1306,15 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
     end
   end
 
+  # Validate glTF 2.0 strict node hierarchy forest invariants.
+  node_children = Array[Array[Usize]].new()
+  ni_chk: Usize = 0
+  while ni_chk < nodes.len
+    node_children.push(nodes[ni_chk].children)
+    ni_chk += 1
+  end
+  _ = skin_anim.validate_node_hierarchy(node_children)?
+
   # scenes & default_scene
   default_scene = json_opt_index(root, "scene")
   scenes = Array[GltfScene].new()
@@ -1481,7 +1514,12 @@ def load_glb_file(file_path: String) -> Result[GltfDocument, String]
   if raw == nil
     return Result[GltfDocument, String].err("failed to read GLB file '#{file_path}'")
   end
-  load_glb(raw.slice(0, raw.len))
+  container = glb.parse_glb(raw.slice(0, raw.len))?
+  dir = path.dirname(file_path)
+  if container.has_bin
+    return parse_gltf_internal(container.json, dir, container.bin.as_slice)
+  end
+  parse_gltf_internal(container.json, dir, nil)
 end
 
 # --- Camera projection matrices ---

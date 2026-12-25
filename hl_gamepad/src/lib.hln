@@ -214,6 +214,8 @@ class GamepadSlot
   last_xinput_vib: StaticArray[U8, 4]
   hid_mode: Bool
   hid_dirty: Bool
+  has_analog_lt: Bool
+  has_analog_rt: Bool
 
   def initialize()
     @state = gamepad_state_empty()
@@ -242,6 +244,8 @@ class GamepadSlot
     @last_xinput_vib = StaticArray[U8, 4].zero()
     @hid_mode = false
     @hid_dirty = false
+    @has_analog_lt = false
+    @has_analog_rt = false
   end
 
   def reset_disconnected() -> Void
@@ -264,6 +268,8 @@ class GamepadSlot
     @rumble_right = 0.0.to_f32
     @hid_mode = false
     @hid_dirty = false
+    @has_analog_lt = false
+    @has_analog_rt = false
     @state = gamepad_state_empty()
   end
 
@@ -277,16 +283,20 @@ class GamepadSlot
           @raw_buttons = @raw_buttons & (~bit)
         end
       elsif ev.code == evdev.ev_btn_tl2
-        if ev.value != 0
-          @raw_lt = 1.0.to_f32
-        else
-          @raw_lt = 0.0.to_f32
+        if !@has_analog_lt
+          if ev.value != 0
+            @raw_lt = 1.0.to_f32
+          else
+            @raw_lt = 0.0.to_f32
+          end
         end
       elsif ev.code == evdev.ev_btn_tr2
-        if ev.value != 0
-          @raw_rt = 1.0.to_f32
-        else
-          @raw_rt = 0.0.to_f32
+        if !@has_analog_rt
+          if ev.value != 0
+            @raw_rt = 1.0.to_f32
+          else
+            @raw_rt = 0.0.to_f32
+          end
         end
       end
     elsif ev.ev_type == evdev.ev_abs
@@ -295,12 +305,14 @@ class GamepadSlot
       elsif ev.code == evdev.ev_abs_y
         @raw_ly = @abs_y.normalize_signed(ev.value)
       elsif ev.code == evdev.ev_abs_z
+        @has_analog_lt = true
         @raw_lt = @abs_z.normalize_unsigned(ev.value)
       elsif ev.code == evdev.ev_abs_rx
         @raw_rx = @abs_rx.normalize_signed(ev.value)
       elsif ev.code == evdev.ev_abs_ry
         @raw_ry = @abs_ry.normalize_signed(ev.value)
       elsif ev.code == evdev.ev_abs_rz
+        @has_analog_rt = true
         @raw_rt = @abs_rz.normalize_unsigned(ev.value)
       elsif ev.code == evdev.ev_abs_hat0x
         @raw_buttons = evdev.evdev_apply_hat_x(@raw_buttons, ev.value)
@@ -488,9 +500,16 @@ class GamepadManager
       return false
     end
     sl = @slots[slot]
+    was_dirty = sl.hid_dirty
+    frame_prev = sl.state.prev_buttons
     tmp = sl.state
     if !hid.decode_hid_report(kind, bytes, sl.deadzone, &tmp)
       return false
+    end
+    # Preserve the previous frame's button bitmask across multiple HID reports
+    # arriving before poll() commits the frame.
+    if was_dirty
+      tmp.prev_buttons = frame_prev
     end
     if tmp.name.len == 0
       match kind
@@ -558,6 +577,8 @@ class GamepadManager
               sl.abs_rx = info.abs_rx
               sl.abs_ry = info.abs_ry
               sl.abs_rz = info.abs_rz
+              sl.has_analog_lt = evdev.evdev_has_abs(info.fd, evdev.ev_abs_z)
+              sl.has_analog_rt = evdev.evdev_has_abs(info.fd, evdev.ev_abs_rz)
               sl.state.connected = true
               sl.state.vendor = info.vendor
               sl.state.product = info.product
@@ -598,18 +619,43 @@ class GamepadManager
 
     connected_cnt: Usize = 0
     ui: U32 = 0
-    while ui < xinput.xinput_max_users and ui.to_usize < @slots.len
+    while ui < xinput.xinput_max_users
       match api.get_state(ui)
       when .ok(xr)
-        sl = @slots[ui.to_usize]
-        if !sl.state.connected
-          sl.reset_disconnected()
-          sl.xinput_user = ui.to_i32
-          sl.state.connected = true
-          sl.state.name = "XInput Controller #{ui}"
+        target_slot: I32 = -1
+        si: Usize = 0
+        while si < @slots.len
+          if @slots[si].state.connected and @slots[si].xinput_user == ui.to_i32
+            target_slot = si.to_i32
+            break
+          end
+          si += 1
         end
-        sl.apply_xinput_raw(xr)
-        connected_cnt += 1
+        if target_slot < 0
+          if ui.to_usize < @slots.len and !@slots[ui.to_usize].state.connected
+            target_slot = ui.to_i32
+          else
+            fi: Usize = 0
+            while fi < @slots.len
+              if !@slots[fi].state.connected
+                target_slot = fi.to_i32
+                break
+              end
+              fi += 1
+            end
+          end
+        end
+        if target_slot >= 0
+          sl = @slots[target_slot.to_usize]
+          if !sl.state.connected
+            sl.reset_disconnected()
+            sl.xinput_user = ui.to_i32
+            sl.state.connected = true
+            sl.state.name = "XInput Controller #{ui}"
+          end
+          sl.apply_xinput_raw(xr)
+          connected_cnt += 1
+        end
       when .err(_)
       end
       ui += 1

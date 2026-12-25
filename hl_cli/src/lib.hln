@@ -320,21 +320,38 @@ def parse_cli_f64(raw: String) -> F64?
   if i >= s.len
     return nil
   end
-  int_part: F64 = 0.0
+  val: F64 = 0.0
   int_digits: Usize = 0
+  sig_digits: Usize = 0
+  total_exp: I64 = 0
   while i < s.len and s[i] >= '0' and s[i] <= '9'
-    int_part = int_part * 10.0 + (s[i] - '0').to_f64
+    d = s[i] - '0'
+    if sig_digits == 0 and d == 0
+      int_digits += 1
+      i += 1
+      next
+    end
+    if sig_digits < 18
+      val = val * 10.0 + d.to_f64
+      sig_digits += 1
+    else
+      total_exp += 1
+    end
     int_digits += 1
     i += 1
   end
-  frac_part: F64 = 0.0
-  frac_scale: F64 = 0.1
   frac_digits: Usize = 0
   if i < s.len and s[i] == '.'
     i += 1
     while i < s.len and s[i] >= '0' and s[i] <= '9'
-      frac_part += (s[i] - '0').to_f64 * frac_scale
-      frac_scale *= 0.1
+      d = s[i] - '0'
+      if sig_digits == 0 and d == 0
+        total_exp -= 1
+      elsif sig_digits < 18
+        val = val * 10.0 + d.to_f64
+        total_exp -= 1
+        sig_digits += 1
+      end
       frac_digits += 1
       i += 1
     end
@@ -352,7 +369,7 @@ def parse_cli_f64(raw: String) -> F64?
     end
     exp_digits: Usize = 0
     while i < s.len and s[i] >= '0' and s[i] <= '9'
-      if exp_val < 1000
+      if exp_val < 10000
         exp_val = exp_val * 10 + (s[i] - '0').to_i64
       end
       exp_digits += 1
@@ -361,21 +378,50 @@ def parse_cli_f64(raw: String) -> F64?
     if exp_digits == 0
       return nil
     end
+    if exp_neg
+      total_exp -= exp_val
+    else
+      total_exp += exp_val
+    end
   end
   if i != s.len
     return nil
   end
-  val = int_part + frac_part
-  k: I64 = 0
-  if exp_neg
-    while k < exp_val
-      val *= 0.1
-      k += 1
+  if val != 0.0 and total_exp != 0
+    eff_neg = total_exp < 0
+    rem = total_exp
+    if eff_neg
+      rem = -total_exp
     end
-  else
-    while k < exp_val
-      val *= 10.0
-      k += 1
+    while rem > 0
+      chunk = rem
+      if chunk > 300
+        chunk = 300
+      end
+      rem -= chunk
+      pow10: F64 = 1.0
+      base10: F64 = 10.0
+      e = chunk
+      while e > 0
+        if (e & 1) != 0
+          pow10 *= base10
+        end
+        e = e >> 1
+        if e > 0
+          base10 *= base10
+        end
+      end
+      if eff_neg
+        val /= pow10
+        if val == 0.0
+          break
+        end
+      else
+        val *= pow10
+        if !is_finite_f64(val)
+          return nil
+        end
+      end
     end
   end
   if neg
@@ -506,6 +552,24 @@ priv def escape_zsh_help(s: String) -> String
     i += 1
   end
   out.as_slice.to_string
+end
+
+priv def bash_quote_token(s: String) -> String
+  safe = s.len > 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.' or c == '/' or c == ':'
+    if !ok
+      safe = false
+      break
+    end
+    i += 1
+  end
+  if safe
+    return s
+  end
+  "'#{escape_zsh_squote(s)}'"
 end
 
 priv def fish_quote_token(s: String) -> String
@@ -1323,6 +1387,41 @@ def group_all_positional(defs: Array[ArgDef], members: Array[String]) -> Bool
   true
 end
 
+priv def is_negative_number_token(tok: String) -> Bool
+  if tok.len < 2 or tok[0] != '-'
+    return false
+  end
+  c1 = tok[1]
+  if !((c1 >= '0' and c1 <= '9') or c1 == '.')
+    return false
+  end
+  str.parse_i64(tok) != nil or parse_cli_f64(tok) != nil
+end
+
+priv def is_arg_active_for_constraints(
+  defs: Array[ArgDef],
+  present: StrKeyMap[Bool],
+  flags: StrKeyMap[Bool],
+  name: String
+) -> Bool
+  if !present.has(name)
+    return false
+  end
+  i: Usize = 0
+  while i < defs.len
+    if defs[i].name == name
+      match defs[i].kind
+      when .flag
+        return flags.get(name) ?? false
+      else
+        return true
+      end
+    end
+    i += 1
+  end
+  true
+end
+
 def record_flag_hit(
   flags: StrKeyMap[Bool],
   cli_flags: StrKeyMap[Bool],
@@ -1331,11 +1430,15 @@ def record_flag_hit(
   cli_present: StrKeyMap[Bool],
   d: ArgDef,
   val: Bool,
-  additive: Bool
+  additive: Bool,
+  cli_count_reset: StrKeyMap[Bool]? = nil
 ) -> Void
   flags.set(d.name, val)
   cli_flags.set(d.name, val)
   cli_present.set(d.name, true)
+  if !additive and cli_count_reset != nil
+    cli_count_reset.set(d.name, true)
+  end
   if val
     if additive
       prev = counts.get(d.name) ?? 0
@@ -1368,25 +1471,29 @@ def record_opt_hit(
     while pi < parts.len
       p = parts[pi]
       values.set(d.name, p)
-      cli_values.set(d.name, p)
       arr = multi_values.get(d.name) ?? Array[String].new()
       arr.push(p)
       multi_values.set(d.name, arr)
-      carr = cli_multi.get(d.name) ?? Array[String].new()
-      carr.push(p)
-      cli_multi.set(d.name, carr)
+      if d.is_global
+        cli_values.set(d.name, p)
+        carr = cli_multi.get(d.name) ?? Array[String].new()
+        carr.push(p)
+        cli_multi.set(d.name, carr)
+      end
       pi += 1
     end
     return
   end
   values.set(d.name, val)
-  cli_values.set(d.name, val)
   arr = multi_values.get(d.name) ?? Array[String].new()
   arr.push(val)
   multi_values.set(d.name, arr)
-  carr = cli_multi.get(d.name) ?? Array[String].new()
-  carr.push(val)
-  cli_multi.set(d.name, carr)
+  if d.is_global
+    cli_values.set(d.name, val)
+    carr = cli_multi.get(d.name) ?? Array[String].new()
+    carr.push(val)
+    cli_multi.set(d.name, carr)
+  end
 end
 
 def set_opt_fallback_val(
@@ -1432,7 +1539,8 @@ def parse_scope_inner(
   out_cli_values: StrMap,
   out_cli_counts: StrKeyMap[I64],
   out_cli_multi: StrKeyMap[Array[String]],
-  out_cli_present: StrKeyMap[Bool]
+  out_cli_present: StrKeyMap[Bool],
+  out_cli_count_reset: StrKeyMap[Bool]? = nil
 ) -> Result[CliMatches, String]
   defs = merge_effective_defs(local_defs, inherited_globals)
   next_globals = collect_globals(local_defs, inherited_globals)
@@ -1448,11 +1556,13 @@ def parse_scope_inner(
   cli_flags = StrKeyMap[Bool].new()
   cli_values = StrMap.new()
   cli_counts = StrKeyMap[I64].new()
+  cli_count_reset = StrKeyMap[Bool].new()
   cli_multi = StrKeyMap[Array[String]].new()
   cli_present = StrKeyMap[Bool].new()
   child_cli_flags = StrKeyMap[Bool].new()
   child_cli_values = StrMap.new()
   child_cli_counts = StrKeyMap[I64].new()
+  child_cli_count_reset = StrKeyMap[Bool].new()
   child_cli_multi = StrKeyMap[Array[String]].new()
   child_cli_present = StrKeyMap[Bool].new()
   pos = Array[String].new()
@@ -1509,7 +1619,7 @@ def parse_scope_inner(
           if bv == nil
             return Result[CliMatches, String].err("invalid boolean value '#{v}' for '--#{k}'")
           end
-          record_flag_hit(flags, cli_flags, counts, cli_counts, cli_present, d, bv, false)
+          record_flag_hit(flags, cli_flags, counts, cli_counts, cli_present, d, bv, false, cli_count_reset)
         when .option
           record_opt_hit(values, cli_values, multi_values, cli_multi, cli_present, d, v)
         when .positional
@@ -1557,7 +1667,7 @@ def parse_scope_inner(
       next
     end
 
-    if arg.len >= 2 and arg[0] == '-'
+    if arg.len >= 2 and arg[0] == '-' and !(is_negative_number_token(arg) and has_positional_defs(defs) and find_by_short(defs, arg.slice(1, 2).to_string) == nil)
       rest = arg.slice(1, arg.len).to_string
       if rest.len >= 2 and rest[1] == '='
         sk = rest.slice(0, 1).to_string
@@ -1579,7 +1689,7 @@ def parse_scope_inner(
           if bv == nil
             return Result[CliMatches, String].err("invalid boolean value '#{v}' for '-#{sk}'")
           end
-          record_flag_hit(flags, cli_flags, counts, cli_counts, cli_present, d, bv, false)
+          record_flag_hit(flags, cli_flags, counts, cli_counts, cli_present, d, bv, false, cli_count_reset)
         when .option
           record_opt_hit(values, cli_values, multi_values, cli_multi, cli_present, d, v)
         when .positional
@@ -1671,6 +1781,13 @@ def parse_scope_inner(
             else
               record_opt_hit(values, cli_values, multi_values, cli_multi, cli_present, sd, sdm)
             end
+          elsif j + 1 < rest.len
+            opt_v = rest.slice(j + 1, rest.len).to_string
+            record_opt_hit(values, cli_values, multi_values, cli_multi, cli_present, sd, opt_v)
+            break
+          elsif i + 1 < args.len
+            i += 1
+            record_opt_hit(values, cli_values, multi_values, cli_multi, cli_present, sd, args[i])
           else
             return Result[CliMatches, String].err("option '-#{sc}' requires a value")
           end
@@ -1744,9 +1861,8 @@ def parse_scope_inner(
         while ki < ckc.len
           ccv = cli_counts.get(ckc[ki])
           if ccv != nil
-            cf_over = cli_flags.get(ckc[ki])
-            if cf_over != nil and !cf_over
-              merged_pcounts.set(ckc[ki], 0)
+            if cli_count_reset.get(ckc[ki]) ?? false
+              merged_pcounts.set(ckc[ki], ccv)
             else
               prev_c = merged_pcounts.get(ckc[ki]) ?? 0
               merged_pcounts.set(ckc[ki], prev_c + ccv)
@@ -1838,7 +1954,8 @@ def parse_scope_inner(
           child_cli_values,
           child_cli_counts,
           child_cli_multi,
-          child_cli_present
+          child_cli_present,
+          child_cli_count_reset
         )?
         sub_match = child
         if child.help_requested
@@ -1904,6 +2021,9 @@ def parse_scope_inner(
     if cv != nil
       out_cli_counts.set(own_ck[fi], cv)
     end
+    if out_cli_count_reset != nil and (cli_count_reset.get(own_ck[fi]) ?? false)
+      out_cli_count_reset.set(own_ck[fi], true)
+    end
     fi += 1
   end
   ex_ck = child_cli_counts.all_keys()
@@ -1911,9 +2031,11 @@ def parse_scope_inner(
   while fi < ex_ck.len
     cv = child_cli_counts.get(ex_ck[fi])
     if cv != nil
-      cf_val = child_cli_flags.get(ex_ck[fi])
-      if cf_val != nil and !cf_val
-        out_cli_counts.set(ex_ck[fi], 0)
+      if child_cli_count_reset.get(ex_ck[fi]) ?? false
+        out_cli_counts.set(ex_ck[fi], cv)
+        if out_cli_count_reset != nil
+          out_cli_count_reset.set(ex_ck[fi], true)
+        end
       else
         prev_oc = out_cli_counts.get(ex_ck[fi]) ?? 0
         out_cli_counts.set(ex_ck[fi], prev_oc + cv)
@@ -2003,17 +2125,14 @@ def parse_scope_inner(
         present.set(d.name, true)
       end
 
-      if cfv != nil and !cfv
-        counts.set(d.name, 0)
+      if child_cli_count_reset.get(d.name) ?? false
+        counts.set(d.name, child_cli_counts.get(d.name) ?? 0)
+      elsif cli_count_reset.get(d.name) ?? false
+        counts.set(d.name, (counts.get(d.name) ?? 0) + (child_cli_counts.get(d.name) ?? 0))
       else
-        own_f = cli_flags.get(d.name)
-        if own_f != nil and !own_f and cfv == nil
-          counts.set(d.name, 0)
-        else
-          tot_cnt: I64 = (counts.get(d.name) ?? 0) + (child_cli_counts.get(d.name) ?? 0) + (parent_cli_counts.get(d.name) ?? 0)
-          if tot_cnt > 0
-            counts.set(d.name, tot_cnt)
-          end
+        tot_cnt: I64 = (counts.get(d.name) ?? 0) + (child_cli_counts.get(d.name) ?? 0) + (parent_cli_counts.get(d.name) ?? 0)
+        if tot_cnt > 0
+          counts.set(d.name, tot_cnt)
         end
       end
 
@@ -2080,45 +2199,49 @@ def parse_scope_inner(
         end
       end
     when .option
-      cvv = child_cli_values.get(d.name)
-      pvv = parent_cli_values.get(d.name)
-      if cvv != nil
-        values.set(d.name, cvv)
-        present.set(d.name, true)
+      if d.is_global
+        cvv = child_cli_values.get(d.name)
+        pvv = parent_cli_values.get(d.name)
+        if cvv != nil
+          values.set(d.name, cvv)
+          present.set(d.name, true)
+        elsif values.has(d.name)
+          present.set(d.name, true)
+        elsif pvv != nil
+          values.set(d.name, pvv)
+          present.set(d.name, true)
+        end
+
+        pmv = parent_cli_multi.get(d.name)
+        omv = cli_multi.get(d.name)
+        cmv = child_cli_multi.get(d.name)
+        if pmv != nil or omv != nil or cmv != nil
+          comb = Array[String].new()
+          if pmv != nil
+            mi: Usize = 0
+            while mi < pmv.len
+              comb.push(pmv[mi])
+              mi += 1
+            end
+          end
+          if omv != nil
+            mi: Usize = 0
+            while mi < omv.len
+              comb.push(omv[mi])
+              mi += 1
+            end
+          end
+          if cmv != nil
+            mi: Usize = 0
+            while mi < cmv.len
+              comb.push(cmv[mi])
+              mi += 1
+            end
+          end
+          multi_values.set(d.name, comb)
+        end
       elsif values.has(d.name)
         present.set(d.name, true)
-      elsif pvv != nil
-        values.set(d.name, pvv)
-        present.set(d.name, true)
-      end
-
-      pmv = parent_cli_multi.get(d.name)
-      omv = cli_multi.get(d.name)
-      cmv = child_cli_multi.get(d.name)
-      if pmv != nil or omv != nil or cmv != nil
-        comb = Array[String].new()
-        if pmv != nil
-          mi: Usize = 0
-          while mi < pmv.len
-            comb.push(pmv[mi])
-            mi += 1
-          end
-        end
-        if omv != nil
-          mi: Usize = 0
-          while mi < omv.len
-            comb.push(omv[mi])
-            mi += 1
-          end
-        end
-        if cmv != nil
-          mi: Usize = 0
-          while mi < cmv.len
-            comb.push(cmv[mi])
-            mi += 1
-          end
-        end
-        multi_values.set(d.name, comb)
       end
 
       if !values.has(d.name)
@@ -2276,7 +2399,7 @@ def parse_scope_inner(
     ci: Usize = 0
     while ci < conflicts.len
       pair = conflicts[ci]
-      if present.has(pair.first) and present.has(pair.second)
+      if is_arg_active_for_constraints(defs, present, flags, pair.first) and is_arg_active_for_constraints(defs, present, flags, pair.second)
         return Result[CliMatches, String].err(
           "argument '#{resolve_arg_display(defs, pair.first)}' conflicts with '#{resolve_arg_display(defs, pair.second)}'"
         )
@@ -2287,8 +2410,8 @@ def parse_scope_inner(
     ri: Usize = 0
     while ri < requires.len
       pair = requires[ri]
-      if present.has(pair.first)
-        req_ok = present.has(pair.second) or env_present.has(pair.second) or config_present.has(pair.second)
+      if is_arg_active_for_constraints(defs, present, flags, pair.first)
+        req_ok = is_arg_active_for_constraints(defs, present, flags, pair.second) or env_present.has(pair.second) or config_present.has(pair.second)
         if !req_ok
           return Result[CliMatches, String].err(
             "argument '#{resolve_arg_display(defs, pair.first)}' requires '#{resolve_arg_display(defs, pair.second)}'"
@@ -2306,7 +2429,7 @@ def parse_scope_inner(
       mi: Usize = 0
       while mi < g.members.len
         mname = g.members[mi]
-        if present.has(mname)
+        if is_arg_active_for_constraints(defs, present, flags, mname)
           if !val_in_choices(mname, cli_hits)
             cli_hits.push(mname)
           end
@@ -3420,7 +3543,7 @@ class CliApp
         wstr = wstr + escape_bash_dquote(words[wi])
         wi += 1
       end
-      qname = fish_quote_token(@name)
+      qname = bash_quote_token(@name)
       script = "_#{fn_name}_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"#{wstr}\" -- \"$cur\") )\n}\ncomplete -F _#{fn_name}_completions #{qname}\n"
       return Result[String, String].ok(script)
     elsif sh == "zsh"
@@ -3444,17 +3567,22 @@ class CliApp
       while ai < @args.len
         d = @args[ai]
         if !d.hidden
-          line = "complete -c #{qname}"
-          if d.short_name.len > 0
-            line = line + " -s #{fish_quote_token(d.short_name)}"
+          match d.kind
+          when .positional
+            _ = 0
+          else
+            line = "complete -c #{qname}"
+            if d.short_name.len > 0
+              line = line + " -s #{fish_quote_token(d.short_name)}"
+            end
+            if d.long_name.len > 0
+              line = line + " -l #{fish_quote_token(d.long_name)}"
+            end
+            if d.help.len > 0
+              line = line + " -d '#{escape_fish_squote(d.help)}'"
+            end
+            out = out + line + "\n"
           end
-          if d.long_name.len > 0
-            line = line + " -l #{fish_quote_token(d.long_name)}"
-          end
-          if d.help.len > 0
-            line = line + " -d '#{escape_fish_squote(d.help)}'"
-          end
-          out = out + line + "\n"
         end
         ai += 1
       end

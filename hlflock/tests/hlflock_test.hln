@@ -105,5 +105,21 @@ def test_hlgpu_flock_compute_step() -> Void
       t.assert(sz >= 3.8.to_f32, "boid glow size valid")
       bi += 1
     end
+
+    # Tiny viewport (< 4.0) must clamp safely without NaN or inverted [lo, hi] bounds.
+    pk_tiny = PushPacker.new()
+    _ = pk_tiny.push_u32(n).push_f32(0.016.to_f32).push_f32(1.0.to_f32).push_f32(2.0.to_f32).push_f32(3.0.to_f32).push_f32(1.0.to_f32).push_f32(1.5.to_f32).push_u32(1)
+    t.assert(dev.dispatch(pipe, bufs.as_slice, pk_tiny.as_slice(), div_ceil_u32(n, 256)), "flock GPU tiny viewport dispatch ok")
+    out_tiny = bout.download_f32(32)
+    ti: Usize = 0
+    while ti < 4
+      o = ti * 8
+      tx = out_tiny[o]
+      ty = out_tiny[o + 1]
+      t.assert(tx == tx and ty == ty, "tiny viewport boid coords are finite (not NaN)")
+      t.assert(tx >= 0.0.to_f32 and tx <= 2.0.to_f32, "tiny viewport boid x within [0, w]")
+      t.assert(ty >= 0.0.to_f32 and ty <= 3.0.to_f32, "tiny viewport boid y within [0, h]")
+      ti += 1
+    end
   end
 end

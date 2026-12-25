@@ -7,17 +7,38 @@
 # graphics pipelines, persistently mapped vertex & readback buffers, and copies
 # rendered 3D frames directly into any hlgraphics Canvas viewport.
 
+import "std/ffi" as ffi
 import "color"
 import "canvas"
 import "render3d"
 import "vk_shaders"
 
-extern "C" def vkr_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
-extern "C" def vkr_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
-extern "C" def vkr_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
 extern "C" def vkr_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def vkr_free(ptr: Ptr[U8]?) -> Void = "free"
 extern "C" def vkr_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+
+@[nogc]
+def vkr_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]?
+  h = ffi.hl_dlopen(filename, flags)
+  if h == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](h)
+end
+
+@[nogc]
+def vkr_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]?
+  p = ffi.hl_dlsym(bitcast[Ptr[Void]](handle), symbol)
+  if p == nil
+    return nil
+  end
+  bitcast[Ptr[U8]](p)
+end
+
+@[nogc]
+def vkr_dlclose(handle: Ptr[U8]) -> I32
+  ffi.hl_dlclose(bitcast[Ptr[Void]](handle))
+end
 
 const vkr_rtld_lazy: I32 = 1
 const vkr_max_verts: U32 = 32768
@@ -80,6 +101,89 @@ def vkr_get_u64(b: Ptr[U8], off: Usize) -> U64
   p.*
 end
 
+@[nogc]
+def vkr_cstr_eq(a: Ptr[U8], b: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      return false
+    end
+    if ca == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def vkr_has_inst_ext(gipa_ptr: Ptr[U8], ext_name: Ptr[U8]) -> Bool
+  get_iproc = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?](gipa_ptr)
+  ep_opt = get_iproc(nil, "vkEnumerateInstanceExtensionProperties")
+  if ep_opt == nil
+    return false
+  end
+  enum_ext = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U32], Ptr[U8]?) -> I32](ep_opt)
+  cnt: U32 = 0
+  if enum_ext(nil, &cnt, nil) != 0 or cnt == 0
+    return false
+  end
+  buf_opt = vkr_calloc(cnt.to_usize, 260)
+  if buf_opt == nil
+    return false
+  end
+  buf: Ptr[U8] = buf_opt
+  rc = enum_ext(nil, &cnt, buf)
+  found = false
+  if rc == 0 or rc == 5
+    i: U32 = 0
+    while i < cnt
+      if vkr_cstr_eq(&buf[i.to_usize * 260], ext_name)
+        found = true
+        break
+      end
+      i += 1
+    end
+  end
+  vkr_free(buf)
+  found
+end
+
+@[nogc]
+def vkr_has_dev_ext(gipa_ptr: Ptr[U8], inst: Ptr[U8], pdev: Ptr[U8], ext_name: Ptr[U8]) -> Bool
+  get_iproc = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?](gipa_ptr)
+  ep_opt = get_iproc(inst, "vkEnumerateDeviceExtensionProperties")
+  if ep_opt == nil
+    return false
+  end
+  enum_ext = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?, Ptr[U32], Ptr[U8]?) -> I32](ep_opt)
+  cnt: U32 = 0
+  if enum_ext(pdev, nil, &cnt, nil) != 0 or cnt == 0
+    return false
+  end
+  buf_opt = vkr_calloc(cnt.to_usize, 260)
+  if buf_opt == nil
+    return false
+  end
+  buf: Ptr[U8] = buf_opt
+  rc = enum_ext(pdev, nil, &cnt, buf)
+  found = false
+  if rc == 0 or rc == 5
+    i: U32 = 0
+    while i < cnt
+      if vkr_cstr_eq(&buf[i.to_usize * 260], ext_name)
+        found = true
+        break
+      end
+      i += 1
+    end
+  end
+  vkr_free(buf)
+  found
+end
+
 @[repr(U32)]
 enum VkBlendMode
   none = 0
@@ -110,6 +214,7 @@ struct VkRenderer3D
   vb_mem: U64
   vb_mapped: Ptr[U8]?
   vb_cap_verts: U32
+  uploaded_mesh_addr: Usize
   uploaded_tri_rev: U32
   uploaded_tri_count: U32
   uploaded_line_count: U32
@@ -197,14 +302,6 @@ def vkr_find_mem_type_raw(mem_props: Ptr[U8], type_bits: U32, req_flags: U32) ->
     end
     i += 1
   end
-  # Fallback to any compatible memory type if exact flags unavailable
-  j: U32 = 0
-  while j < count and j < 32
-    if (type_bits & (1.to_u32 << j)) != 0
-      return j.to_i32
-    end
-    j += 1
-  end
   -1
 end
 
@@ -214,7 +311,7 @@ def vkr_find_mem_type(ctx: Ptr[VkRenderer3D], type_bits: U32, req_flags: U32) ->
 end
 
 @[nogc]
-def vkr_create_buffer_mapped_raw(
+def vkr_create_buffer_mapped_raw_ex(
   dev: Ptr[U8],
   mem_props: Ptr[U8],
   fn_cb: Ptr[U8],
@@ -222,6 +319,8 @@ def vkr_create_buffer_mapped_raw(
   fn_amem: Ptr[U8],
   fn_bmem: Ptr[U8],
   fn_mmem: Ptr[U8],
+  fn_dbuf: Ptr[U8]?,
+  fn_fmem: Ptr[U8]?,
   size: U64,
   usage: U32,
   prefer_cached: Bool,
@@ -258,6 +357,10 @@ def vkr_create_buffer_mapped_raw(
     mtype = vkr_find_mem_type_raw(mem_props, type_bits, vkr_mem_host_vis_coh)
   end
   if mtype < 0
+    if fn_dbuf != nil
+      dbuf = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](fn_dbuf)
+      dbuf(dev, buf, nil)
+    end
     return false
   end
 
@@ -268,19 +371,61 @@ def vkr_create_buffer_mapped_raw(
 
   mem: U64 = 0
   if amem(dev, &mai[0], nil, &mem) != 0
+    if fn_dbuf != nil
+      dbuf = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](fn_dbuf)
+      dbuf(dev, buf, nil)
+    end
     return false
   end
   if bmem(dev, buf, mem, 0) != 0
+    if fn_fmem != nil
+      fmem = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](fn_fmem)
+      fmem(dev, mem, nil)
+    end
+    if fn_dbuf != nil
+      dbuf = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](fn_dbuf)
+      dbuf(dev, buf, nil)
+    end
     return false
   end
   mapped: Ptr[U8]? = nil
   if mmem(dev, mem, 0, alloc_sz, 0, &mapped) != 0 or mapped == nil
+    if fn_fmem != nil
+      fmem = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](fn_fmem)
+      fmem(dev, mem, nil)
+    end
+    if fn_dbuf != nil
+      dbuf = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](fn_dbuf)
+      dbuf(dev, buf, nil)
+    end
     return false
   end
   out_buf.* = buf
   out_mem.* = mem
   out_map.* = mapped
   true
+end
+
+@[nogc]
+def vkr_create_buffer_mapped_raw(
+  dev: Ptr[U8],
+  mem_props: Ptr[U8],
+  fn_cb: Ptr[U8],
+  fn_greq: Ptr[U8],
+  fn_amem: Ptr[U8],
+  fn_bmem: Ptr[U8],
+  fn_mmem: Ptr[U8],
+  size: U64,
+  usage: U32,
+  prefer_cached: Bool,
+  out_buf: Ptr[U64],
+  out_mem: Ptr[U64],
+  out_map: Ptr[Ptr[U8]?]
+) -> Bool
+  vkr_create_buffer_mapped_raw_ex(
+    dev, mem_props, fn_cb, fn_greq, fn_amem, fn_bmem, fn_mmem,
+    nil, nil, size, usage, prefer_cached, out_buf, out_mem, out_map
+  )
 end
 
 @[nogc]
@@ -303,7 +448,11 @@ def vkr_create_buffer_mapped(
      am_opt == nil or bm_opt == nil or mm_opt == nil
     return false
   end
-  vkr_create_buffer_mapped_raw(dev_opt, &ctx.mem_props[0], cb_opt, gr_opt, am_opt, bm_opt, mm_opt, size, usage, prefer_cached, out_buf, out_mem, out_map)
+  vkr_create_buffer_mapped_raw_ex(
+    dev_opt, &ctx.mem_props[0], cb_opt, gr_opt, am_opt, bm_opt, mm_opt,
+    ctx.fn_destroy_buffer, ctx.fn_free_mem,
+    size, usage, prefer_cached, out_buf, out_mem, out_map
+  )
 end
 
 @[nogc]
@@ -356,6 +505,13 @@ def vkr_create_image_2d(
   type_bits = vkr_get_u32(&req[0], 16)
   mtype = vkr_find_mem_type(ctx, type_bits, vkr_mem_device_local)
   if mtype < 0
+    mtype = vkr_find_mem_type(ctx, type_bits, 0)
+  end
+  if mtype < 0
+    if ctx.fn_destroy_image != nil
+      di = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_image)
+      di(dev, img, nil)
+    end
     return false
   end
 
@@ -365,9 +521,21 @@ def vkr_create_image_2d(
   vkr_put_u32(&mai[0], 24, mtype.to_u32)
   mem: U64 = 0
   if amem(dev, &mai[0], nil, &mem) != 0
+    if ctx.fn_destroy_image != nil
+      di = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_image)
+      di(dev, img, nil)
+    end
     return false
   end
   if bmem(dev, img, mem, 0) != 0
+    if ctx.fn_free_mem != nil
+      fm = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_free_mem)
+      fm(dev, mem, nil)
+    end
+    if ctx.fn_destroy_image != nil
+      di = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_image)
+      di(dev, img, nil)
+    end
     return false
   end
 
@@ -385,6 +553,14 @@ def vkr_create_image_2d(
 
   view: U64 = 0
   if cview(dev, &ivci[0], nil, &view) != 0
+    if ctx.fn_free_mem != nil
+      fm = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_free_mem)
+      fm(dev, mem, nil)
+    end
+    if ctx.fn_destroy_image != nil
+      di = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_image)
+      di(dev, img, nil)
+    end
     return false
   end
   out_img.* = img
@@ -766,6 +942,9 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
     dl_opt = vkr_dlopen("libMoltenVK.dylib", vkr_rtld_lazy)
   end
   if dl_opt == nil
+    dl_opt = vkr_dlopen("vulkan-1.dll", vkr_rtld_lazy)
+  end
+  if dl_opt == nil
     return false
   end
   dl: Ptr[U8] = dl_opt
@@ -776,7 +955,8 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
     vk3d_destroy(ctx)
     return false
   end
-  get_iproc = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?](gipa_opt)
+  gipa_ptr: Ptr[U8] = gipa_opt
+  get_iproc = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?](gipa_ptr)
 
   ci_opt = get_iproc(nil, "vkCreateInstance")
   if ci_opt == nil
@@ -793,9 +973,18 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
   vkr_put_u32(&app[0], 40, 1)
   vkr_put_u32(&app[0], 44, (1 << 22)) # Vulkan 1.0 core
 
+  inst_exts = StaticArray[Ptr[U8]?, 1].zero()
+  has_port_enum = vkr_has_inst_ext(gipa_ptr, "VK_KHR_portability_enumeration")
+
   ici = StaticArray[U8, 64].zero()
   vkr_put_u32(&ici[0], 0, 1)
   vkr_put_ptr(&ici[0], 24, &app[0])
+  if has_port_enum
+    inst_exts[0] = "VK_KHR_portability_enumeration"
+    vkr_put_u32(&ici[0], 16, 1) # VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+    vkr_put_u32(&ici[0], 48, 1)
+    vkr_put_ptr(&ici[0], 56, bitcast[Ptr[U8]](&inst_exts[0]))
+  end
 
   inst_opt: Ptr[U8]? = nil
   if create_inst(&ici[0], nil, &inst_opt) != 0
@@ -837,7 +1026,8 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
     dcount = 8
   end
   devs = StaticArray[Ptr[U8]?, 8].zero()
-  if enum_phys(inst, &dcount, &devs[0]) != 0 or dcount == 0
+  erc = enum_phys(inst, &dcount, &devs[0])
+  if (erc != 0 and erc != 5) or dcount == 0
     vk3d_destroy(ctx)
     return false
   end
@@ -909,10 +1099,18 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
   vkr_put_u32(&dqci[0], 24, 1)
   vkr_put_ptr(&dqci[0], 32, bitcast[Ptr[U8]](&qprio))
 
+  dev_exts = StaticArray[Ptr[U8]?, 1].zero()
+  has_port_subset = vkr_has_dev_ext(gipa_ptr, inst, pdev, "VK_KHR_portability_subset")
+
   dci = StaticArray[U8, 72].zero()
   vkr_put_u32(&dci[0], 0, 3) # VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
   vkr_put_u32(&dci[0], 20, 1)
   vkr_put_ptr(&dci[0], 24, &dqci[0])
+  if has_port_subset
+    dev_exts[0] = "VK_KHR_portability_subset"
+    vkr_put_u32(&dci[0], 48, 1)
+    vkr_put_ptr(&dci[0], 56, bitcast[Ptr[U8]](&dev_exts[0]))
+  end
 
   dev_opt: Ptr[U8]? = nil
   if create_dev(pdev, &dci[0], nil, &dev_opt) != 0
@@ -1023,12 +1221,23 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
   vkr_put_ptr(&sub[0], 32, &col_ref[0])
   vkr_put_ptr(&sub[0], 48, &dep_ref[0])
 
+  # Outgoing dependency synchronizing color attachment writes with the post-pass transfer copy
+  dep = StaticArray[U8, 28].zero()
+  vkr_put_u32(&dep[0], 0, 0)                 # srcSubpass = 0
+  vkr_put_u32(&dep[0], 4, 0xFFFFFFFF.to_u32) # dstSubpass = VK_SUBPASS_EXTERNAL
+  vkr_put_u32(&dep[0], 8, 0x400)             # VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+  vkr_put_u32(&dep[0], 12, 0x1000)           # VK_PIPELINE_STAGE_TRANSFER_BIT
+  vkr_put_u32(&dep[0], 16, 0x100)            # VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+  vkr_put_u32(&dep[0], 20, 0x800)            # VK_ACCESS_TRANSFER_READ_BIT
+
   rpci = StaticArray[U8, 64].zero()
   vkr_put_u32(&rpci[0], 0, 38)
   vkr_put_u32(&rpci[0], 20, 2)
   vkr_put_ptr(&rpci[0], 24, &atts[0])
   vkr_put_u32(&rpci[0], 32, 1)
   vkr_put_ptr(&rpci[0], 40, &sub[0])
+  vkr_put_u32(&rpci[0], 48, 1)
+  vkr_put_ptr(&rpci[0], 56, &dep[0])
 
   crp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_render_pass)
   if crp(dev, &rpci[0], nil, &ctx.render_pass) != 0
@@ -1146,8 +1355,18 @@ end
 
 @[nogc]
 def vkr_blit_readback_rounded(rb_ptr: Ptr[U8], dst: Ptr[Canvas], vp: Rect) -> Void
+  if dst.width <= 0 or dst.height <= 0 or dst.stride <= 0 or dst.stride < dst.width
+    return
+  end
+  if vp.w <= 0 or vp.h <= 0
+    return
+  end
   src_u32 = bitcast[Ptr[U32]](rb_ptr)
-  vis = rect_intersect(vp, canvas_clip(dst))
+  bounds = Rect.new(0, 0, dst.width, dst.height)
+  vis = rect_intersect(rect_intersect(vp, canvas_clip(dst)), bounds)
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
   cx = vp.x.to_f32 + vp.w.to_f32 * 0.5.to_f32
   cy = vp.y.to_f32 + vp.h.to_f32 * 0.5.to_f32
   hx = vp.w.to_f32 * 0.5.to_f32
@@ -1158,13 +1377,13 @@ def vkr_blit_readback_rounded(rb_ptr: Ptr[U8], dst: Ptr[Canvas], vp: Rect) -> Vo
   y_end = vis.y + vis.h
   x_end = vis.x + vis.w
   while y < y_end
-    sy = y - vp.y
-    src_row = sy * vp.w
-    dst_row = y * dst.stride
-    if sy >= 11 and sy < vp.h - 11
+    sy = (y - vp.y).to_i64
+    src_row = sy * vp.w.to_i64
+    dst_row = y.to_i64 * dst.stride.to_i64
+    if sy >= 11 and sy < vp.h.to_i64 - 11
       _ = vkr_memcpy(
-        bitcast[Ptr[U8]](&dst.pixels[(dst_row + vis.x).to_usize]),
-        bitcast[Ptr[U8]](&src_u32[(src_row + (vis.x - vp.x)).to_usize]),
+        bitcast[Ptr[U8]](&dst.pixels[(dst_row + vis.x.to_i64).to_usize]),
+        bitcast[Ptr[U8]](&src_u32[(src_row + (vis.x - vp.x).to_i64).to_usize]),
         (vis.w.to_usize) * 4
       )
     else
@@ -1174,9 +1393,10 @@ def vkr_blit_readback_rounded(rb_ptr: Ptr[U8], dst: Ptr[Canvas], vp: Rect) -> Vo
         px = x.to_f32 + 0.5.to_f32
         d = sdf_rounded_box(px, py, cx, cy, hx, hy, rad)
         if d < 0.75.to_f32
-          spx = src_u32[(src_row + (x - vp.x)).to_usize]
+          spx = src_u32[(src_row + (x - vp.x).to_i64).to_usize]
+          dst_idx = (dst_row + x.to_i64).to_usize
           if d <= (0.0.to_f32 - 0.25.to_f32)
-            dst.pixels[(dst_row + x).to_usize] = spx
+            dst.pixels[dst_idx] = spx
           else
             cov = 0.75.to_f32 - d
             if cov > 1.0.to_f32
@@ -1185,7 +1405,7 @@ def vkr_blit_readback_rounded(rb_ptr: Ptr[U8], dst: Ptr[Canvas], vp: Rect) -> Vo
               cov = 0.0.to_f32
             end
             a = (cov * 255.0.to_f32 + 0.5.to_f32).to_u8
-            dst.pixels[(dst_row + x).to_usize] = blend_argb_over(dst.pixels[(dst_row + x).to_usize], argb_to_color(spx), a)
+            dst.pixels[dst_idx] = blend_argb_over(dst.pixels[dst_idx], argb_to_color(spx), a)
           end
         end
         x += 1
@@ -1260,7 +1480,8 @@ def vk3d_render_custom_mesh(
   dst: Ptr[Canvas],
   vp: Rect
 ) -> Bool
-  if !ctx.ready or pipe == 0 or vp.w <= 0 or vp.h <= 0
+  if !ctx.ready or pipe == 0 or vp.w <= 0 or vp.h <= 0 or \
+     dst.width <= 0 or dst.height <= 0 or dst.stride <= 0 or dst.stride < dst.width
     return false
   end
   if ctx.width != vp.w or ctx.height != vp.h
@@ -1283,7 +1504,8 @@ def vk3d_render_custom_mesh(
   vb_ptr: Ptr[U8] = vb_opt
   rb_ptr: Ptr[U8] = rb_opt
 
-  if ctx.uploaded_tri_rev != mesh.revision
+  mesh_addr = bitcast[Usize](mesh)
+  if ctx.uploaded_mesh_addr != mesh_addr or ctx.uploaded_tri_rev != mesh.revision
     t_cnt = mesh.tri_count
     l_cnt = mesh.line_count
     _ = vk3d_ensure_vertex_capacity(ctx, t_cnt + l_cnt)
@@ -1312,6 +1534,7 @@ def vk3d_render_custom_mesh(
     end
     ctx.uploaded_tri_count = t_cnt
     ctx.uploaded_line_count = l_cnt
+    ctx.uploaded_mesh_addr = mesh_addr
     ctx.uploaded_tri_rev = mesh.revision
   end
 
@@ -1445,7 +1668,8 @@ def vk3d_render_fullscreen_shader(
   dst: Ptr[Canvas],
   vp: Rect
 ) -> Bool
-  if !ctx.ready or pipe == 0 or vp.w <= 0 or vp.h <= 0
+  if !ctx.ready or pipe == 0 or vp.w <= 0 or vp.h <= 0 or \
+     dst.width <= 0 or dst.height <= 0 or dst.stride <= 0 or dst.stride < dst.width
     return false
   end
   if ctx.width != vp.w or ctx.height != vp.h

@@ -480,10 +480,10 @@ fn hl_cli.lib.collect_globals(local_defs: Array[ArgDef], inherited_globals: Arra
 fn hl_cli.lib.lookup_config_default(cfg: map.Map[String, String]?, scope_prefix: String, d: ArgDef) -> String?
 fn hl_cli.lib.validate_arg_values(d: ArgDef, vals: Array[String], is_positional: Bool) -> String?
 fn hl_cli.lib.group_all_positional(defs: Array[ArgDef], members: Array[String]) -> Bool
-fn hl_cli.lib.record_flag_hit(flags: StrKeyMap[Bool], cli_flags: StrKeyMap[Bool], counts: StrKeyMap[I64], cli_counts: StrKeyMap[I64], cli_present: StrKeyMap[Bool], d: ArgDef, val: Bool, additive: Bool) -> Void
+fn hl_cli.lib.record_flag_hit(flags: StrKeyMap[Bool], cli_flags: StrKeyMap[Bool], counts: StrKeyMap[I64], cli_counts: StrKeyMap[I64], cli_present: StrKeyMap[Bool], d: ArgDef, val: Bool, additive: Bool, cli_count_reset: StrKeyMap[Bool]? = nil) -> Void
 fn hl_cli.lib.record_opt_hit(values: StrMap, cli_values: StrMap, multi_values: StrKeyMap[Array[String]], cli_multi: StrKeyMap[Array[String]], cli_present: StrKeyMap[Bool], d: ArgDef, val: String) -> Void
 fn hl_cli.lib.set_opt_fallback_val(values: StrMap, multi_values: StrKeyMap[Array[String]], d: ArgDef, raw_val: String) -> Void
-fn hl_cli.lib.parse_scope_inner(title: String, description: String, version_text: String, allow_version: Bool, local_defs: Array[ArgDef], subs: Array[Subcommand], conflicts: Array[ArgPair], requires: Array[ArgPair], groups: Array[ArgGroup], inherited_globals: Array[ArgDef], config_defaults: map.Map[String, String]?, scope_prefix: String, args: Array[String], start_idx: Usize, inherited_help: Bool, inherited_ver: Bool, parent_cli_flags: StrKeyMap[Bool], parent_cli_values: StrMap, parent_cli_counts: StrKeyMap[I64], parent_cli_multi: StrKeyMap[Array[String]], parent_cli_present: StrKeyMap[Bool], out_cli_flags: StrKeyMap[Bool], out_cli_values: StrMap, out_cli_counts: StrKeyMap[I64], out_cli_multi: StrKeyMap[Array[String]], out_cli_present: StrKeyMap[Bool]) -> Result[CliMatches, String]
+fn hl_cli.lib.parse_scope_inner(title: String, description: String, version_text: String, allow_version: Bool, local_defs: Array[ArgDef], subs: Array[Subcommand], conflicts: Array[ArgPair], requires: Array[ArgPair], groups: Array[ArgGroup], inherited_globals: Array[ArgDef], config_defaults: map.Map[String, String]?, scope_prefix: String, args: Array[String], start_idx: Usize, inherited_help: Bool, inherited_ver: Bool, parent_cli_flags: StrKeyMap[Bool], parent_cli_values: StrMap, parent_cli_counts: StrKeyMap[I64], parent_cli_multi: StrKeyMap[Array[String]], parent_cli_present: StrKeyMap[Bool], out_cli_flags: StrKeyMap[Bool], out_cli_values: StrMap, out_cli_counts: StrKeyMap[I64], out_cli_multi: StrKeyMap[Array[String]], out_cli_present: StrKeyMap[Bool], out_cli_count_reset: StrKeyMap[Bool]? = nil) -> Result[CliMatches, String]
 fn hl_cli.lib.parse_scope(title: String, description: String, version_text: String, allow_version: Bool, defs: Array[ArgDef], subs: Array[Subcommand], conflicts: Array[ArgPair], requires: Array[ArgPair], groups: Array[ArgGroup], config_defaults: map.Map[String, String]?, args: Array[String], start_idx: Usize) -> Result[CliMatches, String]
 class hl_cli.lib.EnvDocEntry
 method hl_cli.lib.EnvDocEntry.initialize(@env_var: String, @opt_label: String, @help: String) -> Void
@@ -555,7 +555,6 @@ const hl_crypto.aes_gcm.aes_gcm_tag_len: Usize
 const hl_crypto.aes_gcm.aes_gcm_max_data_bytes: U64
 struct hl_crypto.aes_gcm.AesGcmSealed
 struct hl_crypto.aes_gcm.AesRoundKeys
-const hl_crypto.aes_gcm.aes_sbox: StaticArray[U8, 256]
 const hl_crypto.aes_gcm.aes_rcon: StaticArray[U8, 10]
 fn hl_crypto.aes_gcm.aes128_encrypt_block(key: StaticArray[U8, 16], block: StaticArray[U8, 16]) -> StaticArray[U8, 16] @[nogc]
 fn hl_crypto.aes_gcm.aes256_encrypt_block(key: StaticArray[U8, 32], block: StaticArray[U8, 16]) -> StaticArray[U8, 16] @[nogc]
@@ -684,6 +683,14 @@ fn hl_crypto.hkdf.hkdf_sha256_extract(salt: Slice[U8], ikm: Slice[U8]) -> Static
 fn hl_crypto.hkdf.hkdf_sha256_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
 fn hl_crypto.hkdf.hkdf_sha256(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
 fn hl_crypto.hmac.constant_time_eq(a: Slice[U8], b: Slice[U8]) -> Bool @[nogc]
+fn hl_crypto.hmac.secure_zero(buf: Slice[U8]) -> Void @[nogc]
+fn hl_crypto.hmac.secure_zero_u32(buf: Slice[U32]) -> Void @[nogc]
+fn hl_crypto.hmac.secure_zero_u64(buf: Slice[U64]) -> Void @[nogc]
+fn hl_crypto.hmac.secure_zero_i32(buf: Slice[I32]) -> Void @[nogc]
+fn hl_crypto.hmac.secure_zero_i64(buf: Slice[I64]) -> Void @[nogc]
+fn hl_crypto.hmac.free_zeroed_u8(buf: Slice[U8]) -> Void @[nogc]
+fn hl_crypto.hmac.free_zeroed_u64(buf: Slice[U64]) -> Void @[nogc]
+fn hl_crypto.hmac.free_zeroed_i32(buf: Slice[I32]) -> Void @[nogc]
 struct hl_crypto.hmac.HmacSha256State
 method hl_crypto.hmac.HmacSha256State.init_key(key: Slice[U8]) -> Void mut @[nogc]
 method hl_crypto.hmac.HmacSha256State.update(data: Slice[U8]) -> Void mut @[nogc]
@@ -709,6 +716,7 @@ fn hl_crypto.lib.random_nonce12() -> Result[StaticArray[U8, 12], String]
 fn hl_crypto.lib.sha512_hash_bytes(data: Slice[U8]) -> StaticArray[U8, 64] @[nogc]
 fn hl_crypto.lib.sha512_hash(data: Slice[U8]) -> String
 fn hl_crypto.lib.constant_time_eq(a: Slice[U8], b: Slice[U8]) -> Bool @[nogc]
+fn hl_crypto.lib.secure_zero(buf: Slice[U8]) -> Void @[nogc]
 fn hl_crypto.lib.hmac_sha256(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 32] @[nogc]
 fn hl_crypto.lib.hmac_sha512(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 64] @[nogc]
 fn hl_crypto.lib.hmac_sha256_init(key: Slice[U8]) -> hmac.HmacSha256State @[nogc]
@@ -832,6 +840,7 @@ fn hl_crypto.ml_dsa.simple_bit_pack(coeffs: Slice[I32], bits: Usize, out: Slice[
 fn hl_crypto.ml_dsa.simple_bit_unpack(bytes: Slice[U8], bits: Usize, out: Slice[I32]) -> Void @[nogc]
 fn hl_crypto.ml_dsa.bit_pack_signed(coeffs: Slice[I32], b: I32, bits: Usize, out: Slice[U8]) -> Void @[nogc]
 fn hl_crypto.ml_dsa.bit_unpack_signed(bytes: Slice[U8], b: I32, bits: Usize, out: Slice[I32]) -> Void @[nogc]
+fn hl_crypto.ml_dsa.bit_unpack_signed_checked(bytes: Slice[U8], b: I32, max_val: I32, bits: Usize, out: Slice[I32]) -> Bool @[nogc]
 fn hl_crypto.ml_dsa.hint_bit_pack(h: Slice[U8], k: Usize, omega: Usize, out: Slice[U8]) -> Void @[nogc]
 fn hl_crypto.ml_dsa.hint_bit_unpack(encoded: Slice[U8], k: Usize, omega: Usize, h: Slice[U8]) -> Bool @[nogc]
 fn hl_crypto.ml_dsa.rej_ntt_poly(rho: Slice[U8], col_s: U8, row_r: U8, out: Slice[I32]) -> Void @[nogc]
@@ -1533,6 +1542,7 @@ fn hl_gamepad.evdev_linux.ev_test_bit(bits: Slice[U8], code: Usize) -> Bool @[no
 fn hl_gamepad.evdev_linux.evdev_query_abs(fd: I32, abs_code: U16, fallback: AbsInfo) -> AbsInfo
 fn hl_gamepad.evdev_linux.evdev_query_id(fd: I32) -> Result[EvdevInputId, String]
 fn hl_gamepad.evdev_linux.evdev_open_index(index: Usize, read_write: Bool = false) -> Result[EvdevDeviceInfo, String]
+fn hl_gamepad.evdev_linux.evdev_has_abs(fd: I32, abs_code: U16) -> Bool
 fn hl_gamepad.evdev_linux.evdev_close_fd(fd: I32) -> Void
 fn hl_gamepad.evdev_linux.evdev_read_events(fd: I32, max_events: Usize = 64) -> Result[Array[EvdevInputEvent], String]
 fn hl_gamepad.evdev_linux.evdev_send_rumble(fd: I32, effect_id: Ptr[I16], strong_mag: U16, weak_mag: U16, duration_ms: U16 = 500) -> Result[Bool, String]
@@ -1809,6 +1819,7 @@ fn hl_gltf.lib.parse_glb(data: Slice[U8]) -> Result[glb.GlbContainer, String]
 fn hl_gltf.lib.glb_pack(json_str: String, bin_bytes: Slice[U8]) -> Array[U8]
 fn hl_gltf.lib.new_gltf_builder(generator: String = "hl_gltf") -> GltfBuilder
 fn hl_gltf.lib.percent_decode_uri(uri: String) -> Result[String, String]
+fn hl_gltf.lib.is_canonical_path_within_base(base_real: String, target_real: String) -> Bool
 fn hl_gltf.lib.resolve_safe_uri(base_dir: String, uri: String) -> Result[String, String]
 fn hl_gltf.lib.accessor_component_count(t: AccessorType) -> Usize
 fn hl_gltf.lib.component_byte_size(comp_type: U32) -> Usize
@@ -1851,6 +1862,7 @@ fn hl_gltf.skin_anim.hermite_f32(v0: F32, b0: F32, v1: F32, a1: F32, u: F32, dt:
 fn hl_gltf.skin_anim.sample_vec3_track(times: Array[F32], values: Array[la.Vec3], interp_code: U8, t: F32) -> Result[la.Vec3, String]
 fn hl_gltf.skin_anim.sample_quat_track(times: Array[F32], values: Array[la.Vec4], interp_code: U8, t: F32) -> Result[la.Quat, String]
 fn hl_gltf.skin_anim.sample_weights_track(times: Array[F32], values: Array[F32], interp_code: U8, t: F32) -> Result[Array[F32], String]
+fn hl_gltf.skin_anim.validate_node_hierarchy(children_lists: Array[Array[Usize]]) -> Result[Bool, String]
 fn hl_gltf.skin_anim.eval_pose_world_transforms(children_lists: Array[Array[Usize]], scene_roots_lists: Array[Array[Usize]], poses: Array[NodePose]) -> Result[Array[la.Mat4], String]
 fn hl_gltf.skin_anim.eval_joint_matrices(joints: Array[Usize], ibms: Array[la.Mat4], world_transforms: Array[la.Mat4], mesh_node_idx_opt: Usize?) -> Result[Array[la.Mat4], String]
 fn hl_image.bmp.encode_bmp_bpp(im: Image, bpp: U16) -> Result[Array[U8], String]
@@ -1869,6 +1881,8 @@ method hl_image.gpu_ops.ImageGpu.box_blur(img: Image, radius: U32) -> Result[Ima
 method hl_image.gpu_ops.ImageGpu.destroy() -> Void
 fn hl_image.gpu_ops.open_image_gpu(device_index: I32 = -1) -> ImageGpu?
 const hl_image.image.max_image_pixels: U64
+const hl_image.image.max_box_blur_radius_limit: U32
+fn hl_image.image.max_box_blur_radius() -> U32 @[nogc]
 struct hl_image.image.Rgba
 method hl_image.image.Rgba.==(o: Rgba) -> Bool @[nogc]
 fn hl_image.image.rgba(r: U8, g: U8, b: U8, a: U8 = 255) -> Rgba @[nogc]
@@ -2418,6 +2432,7 @@ fn hl_markdown.lib.inline_plain_text(inlines: Array[MdInline]) -> String
 fn hl_markdown.lib.slugify(text: String) -> String
 class hl_markdown.lib.SlugTracker
 method hl_markdown.lib.SlugTracker.initialize() -> Void
+method hl_markdown.lib.SlugTracker.has_name(name: String) -> Bool
 method hl_markdown.lib.SlugTracker.next_slug(raw_text: String) -> String
 class hl_markdown.lib.SmartState
 method hl_markdown.lib.SmartState.initialize() -> Void
@@ -2499,6 +2514,11 @@ const hl_nogc_io.io_nogc.sock_dgram: I32
 const hl_nogc_io.io_nogc.ipproto_tcp: I32
 const hl_nogc_io.io_nogc.ipproto_udp: I32
 const hl_nogc_io.io_nogc.msg_peek_flag: I32
+const hl_nogc_io.io_nogc.posix_eintr: I32
+const hl_nogc_io.io_nogc.posix_pollout: I16
+fn hl_nogc_io.io_nogc.posix_is_eintr() -> Bool @[nogc]
+fn hl_nogc_io.io_nogc.posix_so_error() -> I32 @[nogc]
+fn hl_nogc_io.io_nogc.posix_poll_one(pfd: Ptr[PosixPollFd]) -> I32 @[nogc]
 struct hl_nogc_io.io_nogc.PosixTimeval
 fn hl_nogc_io.io_nogc.cstr_eq_lit(cstr: Ptr[U8], lit: String) -> Bool @[nogc]
 fn hl_nogc_io.io_nogc.parse_ipv4_cstr(host_cstr: Ptr[U8], out4: Ptr[U8]) -> Bool @[nogc]
@@ -2768,6 +2788,7 @@ struct hl_physics.lib.Bvh
 method hl_physics.lib.Bvh.destroy() -> Void mut @[nogc]
 method hl_physics.lib.Bvh.is_empty() -> Bool @[nogc]
 method hl_physics.lib.Bvh.len() -> Usize @[nogc]
+method hl_physics.lib.Bvh.build_range_depth(start: Usize, end_idx: Usize, depth: Usize) -> I32 mut @[nogc]
 method hl_physics.lib.Bvh.build_range(start: Usize, end_idx: Usize) -> I32 mut @[nogc]
 method hl_physics.lib.Bvh.build(boxes: Slice[Aabb]) -> Void mut @[nogc]
 method hl_physics.lib.Bvh.query_aabb_into(box: Aabb, out: Slice[U32]) -> Usize @[nogc]
@@ -2852,6 +2873,9 @@ method hl_physics.lib.PhysicsWorld3D.step(dt: F32) -> Void
 const hl_pool.lib.default_max_auto_workers: Usize
 const hl_pool.lib.i64_max_val: I64
 fn hl_pool.lib.pool_noop_task() -> Void
+const hl_pool.lib.life_closed_bit: U64
+const hl_pool.lib.life_done_bit: U64
+const hl_pool.lib.life_count_mask: U64
 struct hl_pool.lib.AtomicFlag
 method hl_pool.lib.AtomicFlag.is_set() -> Bool mut @[nogc]
 method hl_pool.lib.AtomicFlag.set() -> Void mut @[nogc]
@@ -3033,6 +3057,7 @@ method hl_prism.graph.RejectedItem.initialize(rel_path: String, category: String
 class hl_prism.graph.RepoReport
 method hl_prism.graph.RepoReport.initialize(repo_name: String, root_path: String, license_policy: String) -> Void
 fn hl_prism.graph.first_dir_group(rel_path: String) -> String
+fn hl_prism.graph.parse_worker_result_ex(resp: String, out_in_block: Ptr[Bool]) -> analyze.FileMetrics
 fn hl_prism.graph.parse_worker_result(resp: String) -> analyze.FileMetrics
 fn hl_prism.graph.analyze_via_hv(worker: Ptr[hv_host.HostWorker], content: String, lang_id: I32, comment_kind: I32) -> analyze.FileMetrics?
 fn hl_prism.graph.lang_name_to_id(catalog: Array[langs.LangDef], target: String) -> I32
@@ -3042,9 +3067,10 @@ fn hl_prism.graph.sort_lang_stats(stats: Array[LangStat]) -> Void
 fn hl_prism.graph.is_known_file_ext(low_name: String) -> Bool
 fn hl_prism.graph.resolve_import_to_file(target: String, files: Array[FileNode], stem_map: map.StrIntMap, rel_map: map.StrIntMap) -> I32
 fn hl_prism.graph.extract_build_targets(b_sys: String, content: String) -> Array[String]
+fn hl_prism.graph.analyze_candidate_tracked(cand: CandidateFile, catalog: Array[langs.LangDef], license_policy: String, worker: Ptr[hv_host.HostWorker], worker_alive: Ptr[Bool]) -> WorkResult
 fn hl_prism.graph.analyze_candidate(cand: CandidateFile, catalog: Array[langs.LangDef], license_policy: String, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> WorkResult
-fn hl_prism.graph.run_worker_loop(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> Void
-fn hl_prism.graph.spawn_batch_worker(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], use_hv: Bool) -> thread.Thread
+fn hl_prism.graph.run_worker_loop(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], worker_alive: Ptr[Bool]) -> Void
+fn hl_prism.graph.spawn_batch_worker(ctx: ScanBatchCtx, worker: Ptr[hv_host.HostWorker], worker_alive: Ptr[Bool]) -> thread.Thread
 fn hl_prism.graph.collect_entry(cur_abs: String, cur_rel: String, ent: fs.DirEntry, depth: I32, max_collect: Usize, ignore_pats: Array[String], report: RepoReport, candidates: Array[CandidateFile]) -> Void
 fn hl_prism.graph.collect_dir_recursive(cur_abs: String, cur_rel: String, depth: I32, max_collect: Usize, ignore_pats: Array[String], report: RepoReport, candidates: Array[CandidateFile]) -> Void
 fn hl_prism.graph.build_dependency_graph(report: RepoReport) -> Void
@@ -3057,13 +3083,19 @@ fn hl_prism.guard.is_binary_ext(file_path: String) -> Bool
 fn hl_prism.guard.sniff_binary_magic(bytes: Slice[U8]) -> String
 fn hl_prism.guard.is_license_filename(file_path: String) -> Bool
 fn hl_prism.guard.extract_spdx_id(low_head: String) -> String
-fn hl_prism.guard.is_osi_spdx(spdx: String) -> Bool
 fn hl_prism.guard.is_non_osi_spdx(spdx: String) -> String
+fn hl_prism.guard.is_osi_spdx(spdx: String) -> Bool
 fn hl_prism.guard.detect_osi_body(low: String) -> String
 fn hl_prism.guard.classify_license_text(content: String, policy: String, is_repo_file: Bool) -> LicenseResult
 fn hl_prism.guard.parse_gitignore_lines(content: String) -> Array[String]
 fn hl_prism.guard.is_gitignored(rel_path: String, name: String, patterns: Array[String]) -> Bool
 const hl_prism.hv_host.hvhm_magic: U32
+const hl_prism.hv_host.hvp_f_setfd: I32
+const hl_prism.hv_host.hvp_fd_cloexec: I32
+const hl_prism.hv_host.hvp_sigpipe: I32
+const hl_prism.hv_host.hvp_sig_dfl: Usize
+const hl_prism.hv_host.hvp_sig_ign: Usize
+const hl_prism.hv_host.hvp_eintr: I32
 struct hl_prism.hv_host.HostConn
 method hl_prism.hv_host.HostConn.zero() -> HostConn @[nogc]
 struct hl_prism.hv_host.HostFrame
@@ -3408,10 +3440,10 @@ method hl_sqlite.lib.SqlContext.result_f64(val: F64) -> Void @[nogc]
 method hl_sqlite.lib.SqlContext.result_null() -> Void @[nogc]
 method hl_sqlite.lib.SqlContext.result_text_bytes(ptr: Ptr[U8], len: I32) -> Void @[nogc]
 method hl_sqlite.lib.SqlContext.result_cstr(cstr: Ptr[U8]) -> Void @[nogc]
-method hl_sqlite.lib.SqlContext.result_text(val: String) -> Void
+method hl_sqlite.lib.SqlContext.result_text(val: String) -> Void @[nogc]
 method hl_sqlite.lib.SqlContext.result_error_bytes(ptr: Ptr[U8], len: I32) -> Void @[nogc]
 method hl_sqlite.lib.SqlContext.result_error_cstr(cstr: Ptr[U8]) -> Void @[nogc]
-method hl_sqlite.lib.SqlContext.result_error(msg: String) -> Void
+method hl_sqlite.lib.SqlContext.result_error(msg: String) -> Void @[nogc]
 fn hl_sqlite.lib.aggregate_context(ctx: Ptr[Void], n_bytes: I32) -> Ptr[Void]? @[nogc]
 class hl_sqlite.lib.SqliteStmt
 method hl_sqlite.lib.SqliteStmt.initialize(@handle: Ptr[Void]?, @db_handle: Ptr[Void]?) -> Void
@@ -3783,6 +3815,7 @@ fn hl_tui.term.seq_enable_bracketed_paste() -> String
 fn hl_tui.term.seq_disable_bracketed_paste() -> String
 fn hl_tui.term.seq_enable_focus() -> String
 fn hl_tui.term.seq_disable_focus() -> String
+const hl_tui.term.posix_eintr: I32
 const hl_tui.term.posix_tiocgwinsz: U64
 const hl_tui.term.posix_tcsaflush: I32
 const hl_tui.term.posix_iflag_raw_mask: U32
@@ -4815,6 +4848,7 @@ method hl_yaml.lib.YamlParser.consume_eol_or_comment() -> Result[Bool, String]
 method hl_yaml.lib.YamlParser.skip_empty_and_comment_lines() -> Result[Bool, String]
 method hl_yaml.lib.YamlParser.is_seq_dash_at(p: Usize) -> Bool
 method hl_yaml.lib.YamlParser.is_doc_marker_at(p: Usize, ch: U8) -> Bool
+method hl_yaml.lib.YamlParser.is_doc_marker_at_col0(ch: U8) -> Bool
 method hl_yaml.lib.YamlParser.parse_hex_n(count: Usize) -> Result[U32, String]
 method hl_yaml.lib.YamlParser.parse_double_quoted() -> Result[String, String]
 method hl_yaml.lib.YamlParser.parse_single_quoted() -> Result[String, String]
@@ -4833,7 +4867,7 @@ method hl_yaml.lib.YamlParser.parse_inline_value(parent_indent: I64) -> Result[Y
 method hl_yaml.lib.YamlParser.is_doc_boundary() -> Bool
 method hl_yaml.lib.YamlParser.parse_block_map(map_indent: I64) -> Result[YamlValue, String]
 method hl_yaml.lib.YamlParser.parse_block_seq(seq_indent: I64) -> Result[YamlValue, String]
-method hl_yaml.lib.YamlParser.parse_block_value_with_tag(col: I64, outer_tag: String?, outer_line: I64) -> Result[YamlValue, String]
+method hl_yaml.lib.YamlParser.parse_block_value_with_tag(col: I64, outer_tag: String?, outer_line: I64, parent_indent: I64 = -1) -> Result[YamlValue, String]
 method hl_yaml.lib.YamlParser.parse_block_value(col: I64) -> Result[YamlValue, String]
 method hl_yaml.lib.YamlParser.parse_one_stream_doc() -> Result[YamlValue, String]
 method hl_yaml.lib.YamlParser.parse_all_documents() -> Result[Array[YamlValue], String]
@@ -6456,6 +6490,10 @@ fn hlgraphics.color.blend_argb_over(dst: U32, src: Color, alpha_override: U8) ->
 struct hlgraphics.color.Theme
 fn hlgraphics.color.theme_dark() -> Theme @[nogc]
 fn hlgraphics.color.theme_light() -> Theme @[nogc]
+fn hlgraphics.font.ft_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? @[nogc]
+fn hlgraphics.font.ft_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? @[nogc]
+fn hlgraphics.font.ft_dlclose(handle: Ptr[U8]) -> I32 @[nogc]
+fn hlgraphics.font.ft_access(path: Ptr[U8], mode: I32) -> I32 @[nogc]
 const hlgraphics.font.ft_rtld_lazy: I32
 const hlgraphics.font.ft_load_render_light: I32
 const hlgraphics.font.ft_ascii_start: U32
@@ -6512,6 +6550,9 @@ fn hlgraphics.font8x8.glyph_bits_for(ch: U8) -> U64 @[nogc]
 fn hlgraphics.font8x8.glyph_pixel(ch: U8, gx: I32, gy: I32) -> Bool @[nogc]
 fn hlgraphics.font8x8.font_char_advance(scale: I32) -> I32 @[nogc]
 fn hlgraphics.font8x8.font_line_height(scale: I32) -> I32 @[nogc]
+fn hlgraphics.gpu.vk_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? @[nogc]
+fn hlgraphics.gpu.vk_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? @[nogc]
+fn hlgraphics.gpu.vk_dlclose(handle: Ptr[U8]) -> I32 @[nogc]
 const hlgraphics.gpu.vk_rtld_lazy: I32
 const hlgraphics.gpu.pci_vendor_amd: U32
 const hlgraphics.gpu.pci_vendor_nvidia: U32
@@ -6613,6 +6654,9 @@ fn hlgraphics.render3d.cpu3d_ensure_zbuf(r: Ptr[CpuRenderer3D], n: Usize) -> Ptr
 fn hlgraphics.render3d.cpu3d_xform_mvp(pc: Ptr[PushConstants3D], px: F32, py: F32, pz: F32, out_x: Ptr[F32], out_y: Ptr[F32], out_z: Ptr[F32], out_w: Ptr[F32]) -> Void @[nogc]
 fn hlgraphics.render3d.cpu3d_shade_vertex(pc: Ptr[PushConstants3D], v: Vertex3D) -> Color @[nogc]
 fn hlgraphics.render3d.cpu3d_render(r: Ptr[CpuRenderer3D], mesh: Ptr[Mesh3D], pc: Ptr[PushConstants3D], bg_top: Color, bg_bot: Color, draw_wireframe: Bool, c: Ptr[Canvas], vp: Rect) -> Bool @[nogc]
+fn hlgraphics.vk.vkr_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? @[nogc]
+fn hlgraphics.vk.vkr_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? @[nogc]
+fn hlgraphics.vk.vkr_dlclose(handle: Ptr[U8]) -> I32 @[nogc]
 const hlgraphics.vk.vkr_rtld_lazy: I32
 const hlgraphics.vk.vkr_max_verts: U32
 const hlgraphics.vk.vkr_vert_stride: U32
@@ -6634,11 +6678,15 @@ fn hlgraphics.vk.vkr_put_f32(b: Ptr[U8], off: Usize, v: F32) -> Void @[nogc]
 fn hlgraphics.vk.vkr_put_ptr(b: Ptr[U8], off: Usize, v: Ptr[U8]?) -> Void @[nogc]
 fn hlgraphics.vk.vkr_get_u32(b: Ptr[U8], off: Usize) -> U32 @[nogc]
 fn hlgraphics.vk.vkr_get_u64(b: Ptr[U8], off: Usize) -> U64 @[nogc]
+fn hlgraphics.vk.vkr_cstr_eq(a: Ptr[U8], b: Ptr[U8]) -> Bool @[nogc]
+fn hlgraphics.vk.vkr_has_inst_ext(gipa_ptr: Ptr[U8], ext_name: Ptr[U8]) -> Bool @[nogc]
+fn hlgraphics.vk.vkr_has_dev_ext(gipa_ptr: Ptr[U8], inst: Ptr[U8], pdev: Ptr[U8], ext_name: Ptr[U8]) -> Bool @[nogc]
 enum hlgraphics.vk.VkBlendMode
 struct hlgraphics.vk.VkRenderer3D
 fn hlgraphics.vk.vk3d_empty() -> VkRenderer3D @[nogc]
 fn hlgraphics.vk.vkr_find_mem_type_raw(mem_props: Ptr[U8], type_bits: U32, req_flags: U32) -> I32 @[nogc]
 fn hlgraphics.vk.vkr_find_mem_type(ctx: Ptr[VkRenderer3D], type_bits: U32, req_flags: U32) -> I32 @[nogc]
+fn hlgraphics.vk.vkr_create_buffer_mapped_raw_ex(dev: Ptr[U8], mem_props: Ptr[U8], fn_cb: Ptr[U8], fn_greq: Ptr[U8], fn_amem: Ptr[U8], fn_bmem: Ptr[U8], fn_mmem: Ptr[U8], fn_dbuf: Ptr[U8]?, fn_fmem: Ptr[U8]?, size: U64, usage: U32, prefer_cached: Bool, out_buf: Ptr[U64], out_mem: Ptr[U64], out_map: Ptr[Ptr[U8]?]) -> Bool @[nogc]
 fn hlgraphics.vk.vkr_create_buffer_mapped_raw(dev: Ptr[U8], mem_props: Ptr[U8], fn_cb: Ptr[U8], fn_greq: Ptr[U8], fn_amem: Ptr[U8], fn_bmem: Ptr[U8], fn_mmem: Ptr[U8], size: U64, usage: U32, prefer_cached: Bool, out_buf: Ptr[U64], out_mem: Ptr[U64], out_map: Ptr[Ptr[U8]?]) -> Bool @[nogc]
 fn hlgraphics.vk.vkr_create_buffer_mapped(ctx: Ptr[VkRenderer3D], size: U64, usage: U32, prefer_cached: Bool, out_buf: Ptr[U64], out_mem: Ptr[U64], out_map: Ptr[Ptr[U8]?]) -> Bool @[nogc]
 fn hlgraphics.vk.vkr_create_image_2d(ctx: Ptr[VkRenderer3D], width: I32, height: I32, fmt: U32, usage: U32, aspect: U32, out_img: Ptr[U64], out_mem: Ptr[U64], out_view: Ptr[U64]) -> Bool @[nogc]
@@ -7206,12 +7254,17 @@ fn hltensor.gpu.score_tensor_gpu(info: GpuDeviceInfo) -> I64
 fn hltensor.gpu.select_best_tensor_gpu_index(devices: Array[GpuDeviceInfo]) -> I32
 fn hltensor.gpu.list_tensor_gpus() -> Array[TensorGpuDeviceInfo]
 class hltensor.gpu.GpuWeightBuffer
-method hltensor.gpu.GpuWeightBuffer.initialize(@buf: GpuBuffer, @rows: Usize, @cols: Usize, @mode: I32) -> Void
+method hltensor.gpu.GpuWeightBuffer.initialize(@buf: GpuBuffer, @rows: Usize, @cols: Usize, @mode: I32, @owner_id: U64 = 0) -> Void
 method hltensor.gpu.GpuWeightBuffer.is_valid() -> Bool
 method hltensor.gpu.GpuWeightBuffer.size_bytes() -> U64
+method hltensor.gpu.GpuWeightBuffer.owner() -> U64
+method hltensor.gpu.GpuWeightBuffer.belongs_to(gpu_id: U64) -> Bool
 method hltensor.gpu.GpuWeightBuffer.destroy() -> Void
 class hltensor.gpu.TensorGpu
 method hltensor.gpu.TensorGpu.initialize(@dev: GpuDevice) -> Void
+method hltensor.gpu.TensorGpu.gpu_id() -> U64
+method hltensor.gpu.TensorGpu.register_weight_buffer(wb: GpuWeightBuffer) -> GpuWeightBuffer
+method hltensor.gpu.TensorGpu.owns_weight_buffer(wb: GpuWeightBuffer) -> Bool
 method hltensor.gpu.TensorGpu.ensure_act_buffers(x_bytes: U64, y_bytes: U64) -> Bool
 method hltensor.gpu.TensorGpu.get_gemv_pipeline(mode: I32) -> ComputePipeline?
 method hltensor.gpu.TensorGpu.is_valid() -> Bool
@@ -7264,6 +7317,10 @@ fn hltensor.gpu_graph.kernel_graph_gqa_attn_decode_f32_builder(local_x: U32 = 64
 fn hltensor.gpu_graph.kernel_graph_vec_add_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
 fn hltensor.gpu_graph.kernel_graph_swiglu_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
 fn hltensor.gpu_graph.kernel_graph_argmax_f32_builder(local_x: U32 = 256) -> KernelBuilder
+fn hltensor.gpu_graph.kernel_graph_rmsnorm_unit_offset_f32_builder(local_x: U32 = 256) -> KernelBuilder
+fn hltensor.gpu_graph.kernel_graph_rmsnorm_noscale_heads_f32_builder(local_x: U32 = 64) -> KernelBuilder
+fn hltensor.gpu_graph.kernel_graph_sigmoid_gate_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
+fn hltensor.gpu_graph.kernel_graph_logit_softcap_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
 struct hltensor.gpu_graph.GpuGraphConfig
 fn hltensor.gpu_graph.gpu_graph_config_from_transformer(cfg: TransformerConfig, mode: I32) -> GpuGraphConfig
 fn hltensor.gpu_graph.upload_f32_device_buf(dev: GpuDevice, src: Slice[F32]) -> GpuBuffer?
@@ -7271,11 +7328,11 @@ class hltensor.gpu_graph.GpuGraphWeight
 method hltensor.gpu_graph.GpuGraphWeight.initialize(@wb: GpuWeightBuffer, @owned: Bool) -> Void
 method hltensor.gpu_graph.GpuGraphWeight.release(tgpu: TensorGpu) -> Void
 class hltensor.gpu_graph.GpuGraphLayer
-method hltensor.gpu_graph.GpuGraphLayer.initialize(@attn_norm: GpuBuffer, @ffn_norm: GpuBuffer, @wq: GpuGraphWeight, @wk: GpuGraphWeight, @wv: GpuGraphWeight, @wo: GpuGraphWeight, @w1: GpuGraphWeight, @w3: GpuGraphWeight, @w2: GpuGraphWeight, @bq: GpuBuffer?, @bk: GpuBuffer?, @bv: GpuBuffer?, @k_cache: GpuBuffer, @v_cache: GpuBuffer, @window_size: Usize, @use_rope: Bool) -> Void
+method hltensor.gpu_graph.GpuGraphLayer.initialize(@attn_norm: GpuBuffer, @ffn_norm: GpuBuffer, @wq: GpuGraphWeight, @wk: GpuGraphWeight, @wv: GpuGraphWeight, @wo: GpuGraphWeight, @w1: GpuGraphWeight, @w3: GpuGraphWeight, @w2: GpuGraphWeight, @bq: GpuBuffer?, @bk: GpuBuffer?, @bv: GpuBuffer?, @attn_gate: GpuGraphWeight?, @k_cache: GpuBuffer, @v_cache: GpuBuffer, @window_size: Usize, @use_rope: Bool) -> Void
 method hltensor.gpu_graph.GpuGraphLayer.destroy(tgpu: TensorGpu) -> Void
 fn hltensor.gpu_graph.acquire_graph_weight(tgpu: TensorGpu, mat: LinearStorage, fallback_mode: I32) -> GpuGraphWeight?
 class hltensor.gpu_graph.GpuGraph
-method hltensor.gpu_graph.GpuGraph.initialize(@tgpu: TensorGpu, @cfg: GpuGraphConfig, @layers: Array[GpuGraphLayer], @out_norm: GpuBuffer, @lm_head: GpuGraphWeight, @x_stage: GpuBuffer, @x_buf: GpuBuffer, @xb_buf: GpuBuffer, @xb2_buf: GpuBuffer, @hb_buf: GpuBuffer, @hb2_buf: GpuBuffer, @q_buf: GpuBuffer, @k_cur_buf: GpuBuffer, @v_cur_buf: GpuBuffer, @logits_buf: GpuBuffer, @logits_stage: GpuBuffer, @argmax_out_buf: GpuBuffer, @pipe_rmsnorm: ComputePipeline, @pipe_rope_kv: ComputePipeline, @pipe_kv_only: ComputePipeline, @pipe_gqa_attn: ComputePipeline, @pipe_vec_add: ComputePipeline, @pipe_swiglu: ComputePipeline, @pipe_argmax: ComputePipeline, @gemv_pipes: Array[ComputePipeline?]) -> Void
+method hltensor.gpu_graph.GpuGraph.initialize(@tgpu: TensorGpu, @cfg: GpuGraphConfig, @layers: Array[GpuGraphLayer], @out_norm: GpuBuffer, @lm_head: GpuGraphWeight, @x_stage: GpuBuffer, @x_buf: GpuBuffer, @xb_buf: GpuBuffer, @xb2_buf: GpuBuffer, @hb_buf: GpuBuffer, @hb2_buf: GpuBuffer, @q_buf: GpuBuffer, @k_cur_buf: GpuBuffer, @v_cur_buf: GpuBuffer, @gate_buf: GpuBuffer?, @logits_buf: GpuBuffer, @logits_stage: GpuBuffer, @argmax_out_buf: GpuBuffer, @pipe_rmsnorm: ComputePipeline, @pipe_rmsnorm_unit: ComputePipeline?, @pipe_noscale: ComputePipeline?, @pipe_sig_gate: ComputePipeline?, @pipe_softcap: ComputePipeline?, @pipe_rope_kv: ComputePipeline, @pipe_kv_only: ComputePipeline, @pipe_gqa_attn: ComputePipeline, @pipe_vec_add: ComputePipeline, @pipe_swiglu: ComputePipeline, @pipe_argmax: ComputePipeline, @gemv_pipes: Array[ComputePipeline?]) -> Void
 method hltensor.gpu_graph.GpuGraph.is_valid() -> Bool
 method hltensor.gpu_graph.GpuGraph.gemv_pipe_for(mode: I32) -> ComputePipeline?
 method hltensor.gpu_graph.GpuGraph.encode_gemv(enc: ComputeEncoder, gw: GpuGraphWeight, x_b: GpuBuffer, y_b: GpuBuffer) -> Bool
@@ -7493,6 +7550,7 @@ method hltensor.nemotron.NemotronLayerWeights.free_mem() -> Void
 class hltensor.nemotron.NemotronWeights
 method hltensor.nemotron.NemotronWeights.initialize(@cfg: NemotronConfig, @embed_tokens: Slice[F32], @layers: Array[NemotronLayerWeights], @out_norm: Slice[F32], @lm_head: LinearStorage, @quant_mode: I32, @weight_bytes: I64) -> Void
 method hltensor.nemotron.NemotronWeights.free_mem() -> Void
+fn hltensor.nemotron.detach_nemotron_weights(w: NemotronWeights, tgpu: TensorGpu) -> Void
 class hltensor.nemotron.NemotronState
 method hltensor.nemotron.NemotronState.initialize(@cfg: NemotronConfig, threads: I32 = 16, device_index: I32 = -1, cpu_only: Bool = false) -> Void
 method hltensor.nemotron.NemotronState.using_gpu() -> Bool
@@ -7595,6 +7653,7 @@ method hltensor.plane.PlanePool.parallel_copy(dst: Ptr[U8], src: Ptr[U8], nbytes
 method hltensor.plane.PlanePool.pack_bf16_nib_or_raw(src: Slice[U8]) -> Slice[U8]
 method hltensor.plane.PlanePool.bf16_pack_slice(src: Slice[U8]) -> Slice[U8]
 method hltensor.plane.PlanePool.bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+method hltensor.plane.PlanePool.bf16_unpack_slice_depth(src: Slice[U8], depth: I32) -> Result[Slice[U8], String]
 method hltensor.plane.PlanePool.pack_planes_tans(src: Slice[U8], mode: U8, stride: Usize) -> Slice[U8]
 method hltensor.plane.PlanePool.unpack_planes_tans(src: Slice[U8], mode: U8, raw_len: Usize) -> Result[Slice[U8], String]
 method hltensor.plane.PlanePool.fp16_pack_slice(src: Slice[U8]) -> Slice[U8]
@@ -7685,6 +7744,7 @@ fn hltensor.quant.hlg1_sm_exp_to_f32(sm: U32, exp: U32) -> F32 @[nogc]
 fn hltensor.quant.hlg1_sm_exp_to_bf16(sm: U32, exp: U32) -> U16 @[nogc]
 fn hltensor.quant.pack_hlg1_from_bf16(raw_bf16: Ptr[U8], rows: Usize, cols: Usize) -> Slice[U8]
 fn hltensor.quant.pack_hlg1_from_f32(src_f32: Ptr[F32], rows: Usize, cols: Usize) -> Slice[U8]
+fn hltensor.quant.validate_hlg1_stream(hlg_bytes: Ptr[U8], byte_len: Usize, n_elems: Usize) -> Bool @[nogc]
 fn hltensor.quant.unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -> Bool @[nogc]
 fn hltensor.quant.dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bool @[nogc]
 fn hltensor.quant.gemv_hlg1_f32_range(hlg_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void @[nogc]
@@ -8130,6 +8190,8 @@ fn hlwin.cocoa.cocoa_main_display(w: Ptr[CocoaWindow]) -> U32 @[nogc]
 fn hlwin.cocoa.cocoa_sync_cursor_visibility(w: Ptr[CocoaWindow], hide: Bool) -> Void @[nogc]
 fn hlwin.cocoa.cocoa_apply_cursor(w: Ptr[CocoaWindow], shape: CursorShape) -> Void @[nogc]
 fn hlwin.cocoa.cocoa_update_modifiers(w: Ptr[CocoaWindow], flags: U64) -> Void @[nogc]
+fn hlwin.cocoa.cocoa_window_really_closed(w: Ptr[CocoaWindow]) -> Bool @[nogc]
+fn hlwin.cocoa.cocoa_handle_mouse_button(w: Ptr[CocoaWindow], ev_p: Ptr[U8], btn: MouseButton, down: Bool) -> Void @[nogc]
 enum hlwin.events.DisplayBackend
 enum hlwin.events.CursorShape
 enum hlwin.events.MouseButton
@@ -8341,6 +8403,8 @@ const hlwin.wayland.prot_read_write: I32
 const hlwin.wayland.map_shared: I32
 const hlwin.wayland.mfd_cloexec: U32
 const hlwin.wayland.pollin: I16
+const hlwin.wayland.pollout: I16
+const hlwin.wayland.pollerr_mask: I16
 const hlwin.wayland.wl_display_id: U32
 const hlwin.wayland.sock_cloexec: I32
 const hlwin.wayland.sol_socket: I32
@@ -8350,6 +8414,10 @@ const hlwin.wayland.msg_cmsg_cloexec: I32
 const hlwin.wayland.wl_sun_path_cap: Usize
 const hlwin.wayland.cmsg_level_off: Usize
 const hlwin.wayland.cmsg_type_off: Usize
+const hlwin.wayland.cmsg_data_off: Usize
+const hlwin.wayland.cmsg_align_mask: Usize
+const hlwin.wayland.cmsg_fd_len: Usize
+const hlwin.wayland.cmsg_fd_space: Usize
 struct hlwin.wayland.SockAddrUn
 fn hlwin.wayland.wl_set_sun_addr(sa: Ptr[SockAddrUn], total_len: U32) -> Void @[nogc]
 fn hlwin.wayland.wl_af_unix() -> I32 @[nogc]
@@ -8359,7 +8427,24 @@ fn hlwin.wayland.wl_msg_dontwait() -> I32 @[nogc]
 fn hlwin.wayland.wl_sun_path_max() -> Usize @[nogc]
 struct hlwin.wayland.Iovec
 struct hlwin.wayland.Msghdr
+fn hlwin.wayland.wl_set_msg_control(msg: Ptr[Msghdr], ctrl: Ptr[U8]?, clen: Usize) -> Void @[nogc]
 struct hlwin.wayland.Pollfd
+fn hlwin.wayland.wl_socket(domain: I32, kind: I32, proto: I32) -> I32 @[nogc]
+fn hlwin.wayland.wl_connect(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 @[nogc]
+fn hlwin.wayland.wl_sendmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize @[nogc]
+fn hlwin.wayland.wl_recvmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize @[nogc]
+fn hlwin.wayland.wl_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize @[nogc]
+fn hlwin.wayland.wl_poll(fds: Ptr[Pollfd], nfds: Usize, timeout_ms: I32) -> I32 @[nogc]
+fn hlwin.wayland.wl_close(fd: I32) -> I32 @[nogc]
+fn hlwin.wayland.wl_pipe(fds: Ptr[I32]) -> I32 @[nogc]
+fn hlwin.wayland.wl_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize @[nogc]
+fn hlwin.wayland.wl_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize @[nogc]
+fn hlwin.wayland.wl_memfd_create(name: Ptr[U8], flags: U32) -> I32 @[nogc]
+fn hlwin.wayland.wl_ftruncate(fd: I32, length: I64) -> I32 @[nogc]
+fn hlwin.wayland.wl_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8]? @[nogc]
+fn hlwin.wayland.wl_munmap(addr: Ptr[U8], length: Usize) -> I32 @[nogc]
+fn hlwin.wayland.wl_signal(sig: I32, handler: Usize) -> Usize @[nogc]
+fn hlwin.wayland.wl_ignore_sigpipe() -> Void @[nogc]
 fn hlwin.wayland.wl_cstr_len(p: Ptr[U8]) -> Usize @[nogc]
 fn hlwin.wayland.wl_bytes_eq_cstr(buf: Ptr[U8], len: Usize, lit: Ptr[U8]) -> Bool @[nogc]
 fn hlwin.wayland.wl_put_u32(buf: Ptr[U8], off: Usize, v: U32) -> Void @[nogc]
@@ -8422,12 +8507,16 @@ const hlwin.win32.cf_text: U32
 const hlwin.win32.cf_unicodetext: U32
 const hlwin.win32.gmem_moveable: U32
 const hlwin.win32.cw_usedefault: I32
+const hlwin.win32.htclient: U32
+const hlwin.win32.qs_allinput: U32
+const hlwin.win32.idc_arrow: Usize
 const hlwin.win32.wm_destroy: U32
 const hlwin.win32.wm_size: U32
 const hlwin.win32.wm_setfocus: U32
 const hlwin.win32.wm_killfocus: U32
 const hlwin.win32.wm_paint: U32
 const hlwin.win32.wm_close: U32
+const hlwin.win32.wm_setcursor: U32
 const hlwin.win32.wm_nccreate: U32
 const hlwin.win32.wm_keydown: U32
 const hlwin.win32.wm_keyup: U32
@@ -8457,6 +8546,7 @@ struct hlwin.win32.Win32Window
 fn hlwin.win32.win32_window_empty() -> Win32Window @[nogc]
 fn hlwin.win32.win32_set_wnd_proc_hooks(active: Ptr[Win32Window]?, get_wlp: Ptr[Void]?, set_wlp: Ptr[Void]?) -> Void @[nogc]
 fn hlwin.win32.win32_is_available() -> Bool @[nogc]
+fn hlwin.win32.win32_cstr_len(s: Ptr[U8]) -> Usize @[nogc]
 fn hlwin.win32.win32_recreate_buffer(w: Ptr[Win32Window], width: I32, height: I32) -> Bool @[nogc]
 fn hlwin.win32.win32_sign_extend_i16(v: U32) -> I32 @[nogc]
 fn hlwin.win32.win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> Bool @[nogc]
@@ -8564,6 +8654,7 @@ const hlwin.window.win_key_f12: U8
 fn hlwin.window.choose_display_backend(requested: DisplayBackend, has_wayland: Bool, has_display: Bool) -> DisplayBackend @[nogc]
 fn hlwin.window.parse_backend_name(name: String) -> DisplayBackend
 fn hlwin.window.win_env_nonempty(name: Ptr[U8]) -> Bool @[nogc]
+fn hlwin.window.win_has_wayland_env() -> Bool @[nogc]
 struct hlwin.window.Window
 fn hlwin.window.win_ensure_fallback_clip(win: Ptr[Window]) -> Ptr[U8]? @[nogc]
 fn hlwin.window.window_empty() -> Window @[nogc]
@@ -8594,6 +8685,10 @@ fn hlwin.window.window_begin_frame_input(w: Ptr[Window]) -> Void @[nogc]
 fn hlwin.window.window_pump_events(w: Ptr[Window], timeout_ms: I32) -> Bool @[nogc]
 fn hlwin.window.window_close(w: Ptr[Window]) -> Void @[nogc]
 fn hlwin.window.window_backend_label(w: Ptr[Window]) -> String
+fn hlwin.x11.x11_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? @[nogc]
+fn hlwin.x11.x11_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? @[nogc]
+fn hlwin.x11.x11_dlclose(handle: Ptr[U8]) -> I32 @[nogc]
+fn hlwin.x11.x11_poll(fds: Ptr[X11Pollfd], nfds: Usize, timeout_ms: I32) -> I32 @[nogc]
 const hlwin.x11.x11_rtld_lazy: I32
 const hlwin.x11.x11_zpixmap: I32
 const hlwin.x11.x11_pollin: I16
@@ -8640,6 +8735,7 @@ fn hlwin.x11.x11_window_is_pointer_locked(w: Ptr[X11Window]) -> Bool @[nogc]
 fn hlwin.x11.x11_ensure_clipboard_buf(w: Ptr[X11Window]) -> Ptr[U8]? @[nogc]
 fn hlwin.x11.x11_window_set_clipboard(w: Ptr[X11Window], data: Ptr[U8], len: Usize) -> Bool @[nogc]
 fn hlwin.x11.x11_handle_selection_request(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -> Void @[nogc]
+fn hlwin.x11.x11_clear_clipboard_cache(w: Ptr[X11Window]) -> Void @[nogc]
 fn hlwin.x11.x11_handle_selection_notify(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -> Void @[nogc]
 fn hlwin.x11.x11_dispatch_event(w: Ptr[X11Window], dpy: Ptr[U8]?, ev: Ptr[U8]) -> Void @[nogc]
 fn hlwin.x11.x11_events_are_autorepeat(rel_ev: Ptr[U8], next_ev: Ptr[U8]) -> Bool @[nogc]

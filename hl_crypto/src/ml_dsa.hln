@@ -226,28 +226,38 @@ end
 
 @[nogc]
 def power2round(r: I32) -> MlDsaSplit
-  rem = r & 8191
-  r0 = rem
-  if rem > 4096
-    r0 = rem - 8192
-  end
-  r1 = (r - r0) >> 13
+  r1 = (r + 4095) >> 13
+  r0 = r - (r1 << 13)
   MlDsaSplit { hi: r1, lo: r0 }
 end
 
+# Constant-time FIPS 204 Decompose using Barrett reduction for standard gamma2 values.
 @[nogc]
 def decompose(r: I32, gamma2: I32) -> MlDsaSplit
-  alpha = 2 * gamma2
-  rem = r % alpha
-  r0 = rem
-  if rem > gamma2
-    r0 = rem - alpha
-  end
-  if (r - r0) == (ml_dsa_q - 1)
-    MlDsaSplit { hi: 0, lo: r0 - 1 }
+  r1 = (r + 127) >> 7
+  r0: I32 = 0
+  if gamma2 == 261888
+    r1 = (r1 * 1025 + (1 << 21)) >> 22
+    r1 &= 15
+    r0 = r - r1 * 523776
+  elsif gamma2 == 95232
+    r1 = (r1 * 11275 + (1 << 23)) >> 24
+    r1 ^= ((43 - r1) >> 31) & r1
+    r0 = r - r1 * 190464
   else
-    MlDsaSplit { hi: (r - r0) / alpha, lo: r0 }
+    alpha = 2 * gamma2
+    rem = r % alpha
+    r0 = rem
+    if rem > gamma2
+      r0 = rem - alpha
+    end
+    if (r - r0) == (ml_dsa_q - 1)
+      return MlDsaSplit { hi: 0, lo: r0 - 1 }
+    end
+    return MlDsaSplit { hi: (r - r0) / alpha, lo: r0 }
   end
+  r0 -= ((ml_dsa_q_half - r0) >> 31) & ml_dsa_q
+  MlDsaSplit { hi: r1, lo: r0 }
 end
 
 @[nogc]
@@ -449,6 +459,32 @@ def bit_unpack_signed(bytes: Slice[U8], b: I32, bits: Usize, out: Slice[I32]) ->
 end
 
 @[nogc]
+def bit_unpack_signed_checked(bytes: Slice[U8], b: I32, max_val: I32, bits: Usize, out: Slice[I32]) -> Bool
+  bit_buf: U64 = 0
+  bit_cnt: Usize = 0
+  in_idx: Usize = 0
+  mask = (1.to_u64 << bits.to_u64) - 1.to_u64
+  ok = true
+  i: Usize = 0
+  while i < 256
+    while bit_cnt < bits
+      bit_buf |= bytes[in_idx].to_u64 << bit_cnt.to_u64
+      in_idx += 1
+      bit_cnt += 8
+    end
+    val = (bit_buf & mask).to_i32
+    if val > max_val
+      ok = false
+    end
+    out[i] = sub_mod(b, val)
+    bit_buf >>= bits.to_u64
+    bit_cnt -= bits
+    i += 1
+  end
+  ok
+end
+
+@[nogc]
 def hint_bit_pack(h: Slice[U8], k: Usize, omega: Usize, out: Slice[U8]) -> Void
   zero_u8(out)
   index: Usize = 0
@@ -619,7 +655,7 @@ end
 def expand_mask(params: MlDsaParams, rho_pp: Slice[U8], kappa: U16, y: Slice[I32]) -> Void
   poly_bytes = 32 * params.gamma1_bits
   tmp = Heap.alloc_slice[U8](poly_bytes)
-  defer Heap.free_slice(tmp)
+  defer hmac.free_zeroed_u8(tmp)
   r: Usize = 0
   while r < params.l
     st = sha3.new_shake256_state()
@@ -678,6 +714,7 @@ def ml_dsa_keygen_from_seed_impl(params: MlDsaParams, seed: Slice[U8]) -> Result
   dom[1] = params.l.to_u8
   st.update(dom.as_slice)
   expanded = StaticArray[U8, 128].zero()
+  defer hmac.secure_zero(expanded.as_slice)
   st.squeeze(expanded.as_slice)
 
   rho = expanded.as_slice.slice(0, 32)
@@ -689,9 +726,9 @@ def ml_dsa_keygen_from_seed_impl(params: MlDsaParams, seed: Slice[U8]) -> Result
   expand_a(params, rho, a_hat)
 
   s1 = Heap.alloc_slice[I32](params.l * 256)
-  defer Heap.free_slice(s1)
+  defer hmac.free_zeroed_i32(s1)
   s1_hat = Heap.alloc_slice[I32](params.l * 256)
-  defer Heap.free_slice(s1_hat)
+  defer hmac.free_zeroed_i32(s1_hat)
   r: Usize = 0
   while r < params.l
     rej_bounded_poly(rho_prime, r.to_u16, params.eta, s1.slice(r * 256, (r + 1) * 256))
@@ -705,7 +742,7 @@ def ml_dsa_keygen_from_seed_impl(params: MlDsaParams, seed: Slice[U8]) -> Result
   end
 
   s2 = Heap.alloc_slice[I32](params.k * 256)
-  defer Heap.free_slice(s2)
+  defer hmac.free_zeroed_i32(s2)
   r = 0
   while r < params.k
     rej_bounded_poly(rho_prime, (params.l + r).to_u16, params.eta, s2.slice(r * 256, (r + 1) * 256))
@@ -741,7 +778,7 @@ def ml_dsa_keygen_from_seed_impl(params: MlDsaParams, seed: Slice[U8]) -> Result
   t1 = Heap.alloc_slice[I32](params.k * 256)
   defer Heap.free_slice(t1)
   t0 = Heap.alloc_slice[I32](params.k * 256)
-  defer Heap.free_slice(t0)
+  defer hmac.free_zeroed_i32(t0)
   idx: Usize = 0
   while idx < params.k * 256
     sp = power2round(t_vec[idx])
@@ -780,7 +817,7 @@ def ml_dsa_keygen_from_seed_impl(params: MlDsaParams, seed: Slice[U8]) -> Result
 
   # skEncode(rho, K, tr, s1, s2, t0)
   sk_buf = Heap.alloc_slice[U8](params.sk_len)
-  defer Heap.free_slice(sk_buf)
+  defer hmac.free_zeroed_u8(sk_buf)
   i = 0
   while i < 32
     sk_buf[i] = rho[i]
@@ -829,6 +866,7 @@ end
 
 def ml_dsa_keygen_impl(params: MlDsaParams) -> Result[MlDsaKeypair, String]
   seed = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(seed.as_slice)
   if !rand.fill_bytes(seed.as_slice)
     return Result[MlDsaKeypair, String].err("ml_dsa: OS CSPRNG failed")
   end
@@ -860,17 +898,20 @@ def ml_dsa_sign_internal(
 
   s_poly_bytes = 32 * params.eta_bits
   s1_hat = Heap.alloc_slice[I32](params.l * 256)
-  defer Heap.free_slice(s1_hat)
+  defer hmac.free_zeroed_i32(s1_hat)
   s2_hat = Heap.alloc_slice[I32](params.k * 256)
-  defer Heap.free_slice(s2_hat)
+  defer hmac.free_zeroed_i32(s2_hat)
   t0_hat = Heap.alloc_slice[I32](params.k * 256)
-  defer Heap.free_slice(t0_hat)
+  defer hmac.free_zeroed_i32(t0_hat)
 
+  max_eta_packed = 2 * params.eta
   off: Usize = 128
   r: Usize = 0
   while r < params.l
     poly = s1_hat.slice(r * 256, (r + 1) * 256)
-    bit_unpack_signed(sk.slice(off, off + s_poly_bytes), params.eta, params.eta_bits, poly)
+    if !bit_unpack_signed_checked(sk.slice(off, off + s_poly_bytes), params.eta, max_eta_packed, params.eta_bits, poly)
+      return Result[Array[U8], String].err("ml_dsa: invalid secret key s1 coefficient")
+    end
     ntt(poly)
     off += s_poly_bytes
     r += 1
@@ -878,7 +919,9 @@ def ml_dsa_sign_internal(
   r = 0
   while r < params.k
     poly = s2_hat.slice(r * 256, (r + 1) * 256)
-    bit_unpack_signed(sk.slice(off, off + s_poly_bytes), params.eta, params.eta_bits, poly)
+    if !bit_unpack_signed_checked(sk.slice(off, off + s_poly_bytes), params.eta, max_eta_packed, params.eta_bits, poly)
+      return Result[Array[U8], String].err("ml_dsa: invalid secret key s2 coefficient")
+    end
     ntt(poly)
     off += s_poly_bytes
     r += 1
@@ -918,12 +961,13 @@ def ml_dsa_sign_internal(
   rpp_st.update(rnd)
   rpp_st.update(mu.as_slice)
   rho_pp = StaticArray[U8, 64].zero()
+  defer hmac.secure_zero(rho_pp.as_slice)
   rpp_st.squeeze(rho_pp.as_slice)
 
   y = Heap.alloc_slice[I32](params.l * 256)
-  defer Heap.free_slice(y)
+  defer hmac.free_zeroed_i32(y)
   y_hat = Heap.alloc_slice[I32](params.l * 256)
-  defer Heap.free_slice(y_hat)
+  defer hmac.free_zeroed_i32(y_hat)
   w = Heap.alloc_slice[I32](params.k * 256)
   defer Heap.free_slice(w)
   w1 = Heap.alloc_slice[I32](params.k * 256)
@@ -935,22 +979,22 @@ def ml_dsa_sign_internal(
   c_hat = Heap.alloc_slice[I32](256)
   defer Heap.free_slice(c_hat)
   z_vec = Heap.alloc_slice[I32](params.l * 256)
-  defer Heap.free_slice(z_vec)
+  defer hmac.free_zeroed_i32(z_vec)
   cs2 = Heap.alloc_slice[I32](params.k * 256)
-  defer Heap.free_slice(cs2)
+  defer hmac.free_zeroed_i32(cs2)
   ct0 = Heap.alloc_slice[I32](params.k * 256)
-  defer Heap.free_slice(ct0)
+  defer hmac.free_zeroed_i32(ct0)
   h_vec = Heap.alloc_slice[U8](params.k * 256)
   defer Heap.free_slice(h_vec)
   tmp_poly = Heap.alloc_slice[I32](256)
-  defer Heap.free_slice(tmp_poly)
+  defer hmac.free_zeroed_i32(tmp_poly)
 
-  kappa: U16 = 0
+  kappa: U32 = 0
   max_z = params.gamma1 - params.beta
   max_r0 = params.gamma2 - params.beta
 
-  while true
-    expand_mask(params, rho_pp.as_slice, kappa, y)
+  while kappa + params.l.to_u32 <= 65536
+    expand_mask(params, rho_pp.as_slice, kappa.to_u16, y)
 
     # y_hat = NTT(y)
     i: Usize = 0
@@ -1013,7 +1057,7 @@ def ml_dsa_sign_internal(
     end
 
     if vec_inf_norm(z_vec) >= max_z
-      kappa = kappa + params.l.to_u16
+      kappa += params.l.to_u32
       next
     end
 
@@ -1040,7 +1084,7 @@ def ml_dsa_sign_internal(
       r += 1
     end
     if r0_bad
-      kappa = kappa + params.l.to_u16
+      kappa += params.l.to_u32
       next
     end
 
@@ -1053,7 +1097,7 @@ def ml_dsa_sign_internal(
       r += 1
     end
     if vec_inf_norm(ct0) >= params.gamma2
-      kappa = kappa + params.l.to_u16
+      kappa += params.l.to_u32
       next
     end
 
@@ -1069,7 +1113,7 @@ def ml_dsa_sign_internal(
       i += 1
     end
     if weight > params.omega
-      kappa = kappa + params.l.to_u16
+      kappa += params.l.to_u32
       next
     end
 
@@ -1099,11 +1143,12 @@ def ml_dsa_sign_internal(
     return Result[Array[U8], String].ok(slice_to_array(sig_buf))
   end
 
-  Result[Array[U8], String].err("ml_dsa: signing loop terminated unexpectedly")
+  Result[Array[U8], String].err("ml_dsa: signing nonce space exhausted")
 end
 
 def ml_dsa_sign_impl(params: MlDsaParams, sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
   rnd = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(rnd.as_slice)
   if !rand.fill_bytes(rnd.as_slice)
     return Result[Array[U8], String].err("ml_dsa: OS CSPRNG failed")
   end

@@ -348,12 +348,28 @@ def eval_source_digital(src: MappingSource, raw_buttons: U64, raw_axes: Slice[F3
     idx = src.index.to_usize
     if idx < raw_axes.len
       v = st.clamp_unit_f32(raw_axes[idx], -1.0.to_f32, 1.0.to_f32)
-      if src.invert
-        v = -v
-      end
-      if src.half_neg
-        pressed = v < -0.5.to_f32
+      if src.half_pos
+        mag: F32 = 0.0.to_f32
+        if v > 0.0.to_f32
+          mag = v
+        end
+        if src.invert
+          mag = 1.0.to_f32 - mag
+        end
+        pressed = mag > 0.5.to_f32
+      elsif src.half_neg
+        mag: F32 = 0.0.to_f32
+        if v < 0.0.to_f32
+          mag = -v
+        end
+        if src.invert
+          mag = 1.0.to_f32 - mag
+        end
+        pressed = mag > 0.5.to_f32
       else
+        if src.invert
+          v = -v
+        end
         pressed = v > 0.5.to_f32
       end
     end

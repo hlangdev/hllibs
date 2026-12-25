@@ -308,8 +308,14 @@ def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointM
 
   n_kv_heads = n_heads
   kv_opt = cfg_get_i64(cfg_obj, root, "num_key_value_heads")
-  if kv_opt != nil and kv_opt > 0
+  if kv_opt != nil
+    if kv_opt <= 0
+      return Result[CheckpointMeta, String].err("config.json has invalid 'num_key_value_heads'")
+    end
     n_kv_heads = kv_opt.to_usize
+  end
+  if n_heads < n_kv_heads or (n_heads % n_kv_heads) != 0
+    return Result[CheckpointMeta, String].err("num_attention_heads (#{n_heads}) must be a multiple of num_key_value_heads (#{n_kv_heads})")
   end
 
   explicit_hd: Usize = 0
@@ -654,6 +660,10 @@ def read_shard_tensor_f32(
     end
   elsif rec.kind >= safetensors.hlts_kind_q8_0 and rec.kind <= safetensors.hlts_kind_q4_k_rep
     rec_qm = (rec.kind - 1).to_i32
+    q_align = safetensors.quant_elem_alignment(rec_qm)
+    if q_align == 0 or n_elems < q_align or (n_elems % q_align) != 0
+      return Result[Slice[F32], String].err("HLTS quantized element count (#{n_elems}) not aligned to block size #{q_align} on '#{t.name}'")
+    end
     exp_qb = safetensors.quant_byte_len(rec_qm, n_elems)
     if rec.payload_len != exp_qb.to_u64
       return Result[Slice[F32], String].err("HLTS quantized payload size mismatch on '#{t.name}'")
@@ -895,6 +905,9 @@ def load_layer_tensor(
     else
       rows = q_dim
       cols = dim
+    end
+    if cols != dim or (rows != q_dim and rows != cfg.n_heads)
+      return "tensor '#{t.name}' attn_gate shape [#{rows},#{cols}] incompatible with dim=#{dim}, q_dim=#{q_dim}, n_heads=#{cfg.n_heads}"
     end
   else
     return nil

@@ -862,4 +862,20 @@ def test_hmac512_streaming_exports_argon2_verify_and_pbkdf2_overflow() -> Void
   when .err(e)
     t.fail("argon2id_hash_with_ad setup err: #{e}")
   end
+
+  # secure_zero wipes non-zero buffers completely
+  secret = StaticArray[U8, 64].zero()
+  si: Usize = 0
+  while si < 64
+    secret[si] = (si + 1).to_u8
+    si += 1
+  end
+  crypto.secure_zero(secret.as_slice)
+  acc_nz: U8 = 0
+  si = 0
+  while si < 64
+    acc_nz |= secret[si]
+    si += 1
+  end
+  t.assert_eq_i64(acc_nz.to_i64, 0, "crypto.secure_zero clears all bytes")
 end

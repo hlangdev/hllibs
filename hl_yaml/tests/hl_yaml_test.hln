@@ -1140,3 +1140,98 @@ def test_float_leading_zeros_unicode_escapes_folding_doc_marker_and_flow_colon()
     t.fail("flow mapping colon-newline err: #{e}")
   end
 end
+
+def test_doc_markers_folded_indent_escapes_bom_merge_dedup_and_hex() -> Void
+  # 1. Single-document parse rejects multi-document trailing content after '...' or empty '---'
+  t.assert(result.is_err(yaml.parse("---\n...\n---\nsecond: 1\n")), "parse rejects trailing second document after ...")
+  t.assert(result.is_err(yaml.parse("---\n---\nsecond: 1\n")), "parse rejects second --- after empty ---")
+
+  # Indented '---' and '...' are plain scalars, not document markers
+  match yaml.parse("  ---\n")
+  when .ok(ind_dash)
+    t.assert_eq_str(yaml.as_str(ind_dash) ?? "", "---", "indented --- is plain scalar")
+  when .err(e)
+    t.fail("indented --- parse failed: #{e}")
+  end
+  match yaml.parse("  ...\n")
+  when .ok(ind_dots)
+    t.assert_eq_str(yaml.as_str(ind_dots) ?? "", "...", "indented ... is plain scalar")
+  when .err(e)
+    t.fail("indented ... parse failed: #{e}")
+  end
+
+  # 2. Folded block scalar leading blank line before more-indented line, and next-line explicit block indent
+  match yaml.parse("a: >2\n\n   indented\n")
+  when .ok(fl)
+    t.assert_eq_str(yaml.map_get_str(fl, "a") ?? "", "\n indented\n", "folded leading blank before more-indented emits 1 newline")
+  when .err(e)
+    t.fail("folded leading blank parse failed: #{e}")
+  end
+
+  match yaml.parse("a:\n  |2\n  hello\n")
+  when .ok(bm)
+    t.assert_eq_str(yaml.map_get_str(bm, "a") ?? "", "hello\n", "map value next-line |2 uses map_indent")
+  when .err(e)
+    t.fail("map next-line |2 parse failed: #{e}")
+  end
+
+  match yaml.parse("-\n  |2\n  hello\n")
+  when .ok(bs)
+    t.assert_eq_str(yaml.as_str(yaml.seq_get(bs, 0) ?? yaml.y_null()) ?? "", "hello\n", "seq item next-line |2 uses seq_indent")
+  when .err(e)
+    t.fail("seq next-line |2 parse failed: #{e}")
+  end
+
+  # 3. \x20/\x09 fold protection, YAML 1.2 \N \_ \L \P escapes, and UTF-8 BOM stripping
+  match yaml.parse("a: \"x\\x20\ny\"\nb: \"x\\x09\ny\"\nc: \"\\N\\_\\L\\P\"\n")
+  when .ok(es)
+    t.assert_eq_str(yaml.map_get_str(es, "a") ?? "", "x  y", "\\x20 protects trailing space across fold")
+    t.assert_eq_str(yaml.map_get_str(es, "b") ?? "", "x\t y", "\\x09 protects trailing tab across fold")
+    expected_u = Array[U8].new()
+    # U+0085 (C2 85), U+00A0 (C2 A0), U+2028 (E2 80 A8), U+2029 (E2 80 A9)
+    expected_u.push(0xC2)
+    expected_u.push(0x85)
+    expected_u.push(0xC2)
+    expected_u.push(0xA0)
+    expected_u.push(0xE2)
+    expected_u.push(0x80)
+    expected_u.push(0xA8)
+    expected_u.push(0xE2)
+    expected_u.push(0x80)
+    expected_u.push(0xA9)
+    t.assert_eq_str(yaml.map_get_str(es, "c") ?? "", expected_u.as_slice.to_string, "YAML 1.2 \\N \\_ \\L \\P decode to UTF-8")
+  when .err(e)
+    t.fail("YAML 1.2 escapes parse failed: #{e}")
+  end
+
+  bom_arr = Array[U8].new()
+  bom_arr.push(0xEF)
+  bom_arr.push(0xBB)
+  bom_arr.push(0xBF)
+  bom_prefix = bom_arr.as_slice.to_string
+  match yaml.parse(bom_prefix + "---\nk: 42\n")
+  when .ok(bd)
+    t.assert_eq_i64(yaml.map_get_i64(bd, "k") ?? 0, 42, "UTF-8 BOM before --- parses cleanly at col 0")
+  when .err(e)
+    t.fail("UTF-8 BOM parse failed: #{e}")
+  end
+
+  # 4. Merge key last-wins deduplication and strict lowercase 0x hex core schema
+  merge_src = "base: &b\n  k: 1\n  k: 2\nderived:\n  <<: *b\nseq_derived:\n  <<: [*b]\n"
+  match yaml.parse(merge_src)
+  when .ok(md)
+    t.assert_eq_i64(yaml.get_path_i64(md, "derived.k") ?? 0, 2, "direct merge uses last duplicate key value")
+    t.assert_eq_i64(yaml.get_path_i64(md, "seq_derived.k") ?? 0, 2, "sequence merge uses last duplicate key value")
+  when .err(e)
+    t.fail("merge dedup parse failed: #{e}")
+  end
+
+  match yaml.parse("lo: 0x10\nhi: 0X10\n")
+  when .ok(hx)
+    t.assert_eq_i64(yaml.map_get_i64(hx, "lo") ?? 0, 16, "lowercase 0x10 parses as integer 16")
+    t.assert(yaml.map_get_i64(hx, "hi") == nil, "uppercase 0X10 is not parsed as integer")
+    t.assert_eq_str(yaml.map_get_str(hx, "hi") ?? "", "0X10", "uppercase 0X10 stays string per YAML 1.2 Core Schema")
+  when .err(e)
+    t.fail("hex core schema parse failed: #{e}")
+  end
+end

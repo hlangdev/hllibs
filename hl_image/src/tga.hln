@@ -144,15 +144,24 @@ def decode(data: Slice[U8]) -> Result[Image, String]
   wu = w.to_usize
   hu = h.to_usize
   total_px = wu * hu
+  avail = (data.len - pos).to_u64
+  if image_type == 2
+    need = total_px.to_u64 * bytes_per_px.to_u64
+    if need > avail
+      return Result[Image, String].err("tga decode: truncated uncompressed pixel payload")
+    end
+  else
+    # Each RLE packet encodes at most 128 pixels using at least (1 + bytes_per_px) bytes.
+    min_rle = ((total_px.to_u64 + 127) / 128) * (1 + bytes_per_px.to_u64)
+    if min_rle > avail
+      return Result[Image, String].err("tga decode: truncated RLE pixel payload")
+    end
+  end
 
   out_im = img.create_image(w, h)?
   dst = out_im.pixels.as_slice
 
   if image_type == 2
-    need = total_px.to_u64 * bytes_per_px.to_u64
-    if pos.to_u64 + need > data.len.to_u64
-      return Result[Image, String].err("tga decode: truncated uncompressed pixel payload")
-    end
     idx: Usize = 0
     while idx < total_px
       b = data[pos]

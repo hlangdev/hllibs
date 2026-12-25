@@ -349,6 +349,7 @@ end
 @[nogc]
 def kpke_keygen(params: MlKemParams, d: Slice[U8], ek_out: Slice[U8], dk_out: Slice[U8]) -> Void
   g_in = StaticArray[U8, 33].zero()
+  defer hmac.secure_zero(g_in.as_slice)
   i: Usize = 0
   while i < 32
     g_in[i] = d[i]
@@ -356,12 +357,15 @@ def kpke_keygen(params: MlKemParams, d: Slice[U8], ek_out: Slice[U8], dk_out: Sl
   end
   g_in[32] = params.k.to_u8
   g_out = sha3.sha3_512(g_in.as_slice)
+  defer hmac.secure_zero(g_out.as_slice)
   rho = g_out.as_slice.slice(0, 32)
   sigma = g_out.as_slice.slice(32, 64)
 
   k = params.k
   s_hat = StaticArray[I32, 1024].zero()
+  defer hmac.secure_zero_i32(s_hat.as_slice)
   e_hat = StaticArray[I32, 1024].zero()
+  defer hmac.secure_zero_i32(e_hat.as_slice)
   t_hat = StaticArray[I32, 1024].zero()
   a_ij = StaticArray[I32, 256].zero()
 
@@ -424,11 +428,15 @@ def kpke_encrypt(params: MlKemParams, ek: Slice[U8], m: Slice[U8], r: Slice[U8],
   rho = ek.slice(384 * k, 384 * k + 32)
 
   y_hat = StaticArray[I32, 1024].zero()
+  defer hmac.secure_zero_i32(y_hat.as_slice)
   e1 = StaticArray[I32, 1024].zero()
+  defer hmac.secure_zero_i32(e1.as_slice)
   e2 = StaticArray[I32, 256].zero()
+  defer hmac.secure_zero_i32(e2.as_slice)
   u = StaticArray[I32, 1024].zero()
   v = StaticArray[I32, 256].zero()
   mu = StaticArray[I32, 256].zero()
+  defer hmac.secure_zero_i32(mu.as_slice)
   a_ij = StaticArray[I32, 256].zero()
 
   nonce: U8 = 0
@@ -495,9 +503,12 @@ def kpke_decrypt(params: MlKemParams, dk_pke: Slice[U8], ct: Slice[U8], m_out: S
 
   u_poly = StaticArray[I32, 256].zero()
   s_poly = StaticArray[I32, 256].zero()
+  defer hmac.secure_zero_i32(s_poly.as_slice)
   acc = StaticArray[I32, 256].zero()
+  defer hmac.secure_zero_i32(acc.as_slice)
   v_poly = StaticArray[I32, 256].zero()
   w = StaticArray[I32, 256].zero()
+  defer hmac.secure_zero_i32(w.as_slice)
 
   idx: Usize = 0
   while idx < k
@@ -532,7 +543,7 @@ def ml_kem_keygen_from_seed(params: MlKemParams, d: Slice[U8], z: Slice[U8]) -> 
   ek_buf = Heap.alloc_slice[U8](params.ek_len)
   defer Heap.free_slice(ek_buf)
   dk_buf = Heap.alloc_slice[U8](params.dk_len)
-  defer Heap.free_slice(dk_buf)
+  defer hmac.free_zeroed_u8(dk_buf)
 
   pke_dk_len = 384 * params.k
   kpke_keygen(params, d, ek_buf, dk_buf.slice(0, pke_dk_len))
@@ -569,7 +580,9 @@ end
 
 def ml_kem_keygen_impl(params: MlKemParams) -> Result[MlKemKeypair, String]
   d = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(d.as_slice)
   z = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(z.as_slice)
   if !rand.fill_bytes(d.as_slice) or !rand.fill_bytes(z.as_slice)
     return Result[MlKemKeypair, String].err("OS CSPRNG failed")
   end
@@ -597,6 +610,7 @@ def ml_kem_encaps_deterministic(params: MlKemParams, ek: Slice[U8], m: Slice[U8]
 
   h_ek = sha3.sha3_256(ek)
   g_in = StaticArray[U8, 64].zero()
+  defer hmac.secure_zero(g_in.as_slice)
   i: Usize = 0
   while i < 32
     g_in[i] = m[i]
@@ -604,6 +618,7 @@ def ml_kem_encaps_deterministic(params: MlKemParams, ek: Slice[U8], m: Slice[U8]
     i += 1
   end
   g_out = sha3.sha3_512(g_in.as_slice)
+  defer hmac.secure_zero(g_out.as_slice)
   shared = StaticArray[U8, 32].zero()
   i = 0
   while i < 32
@@ -625,6 +640,7 @@ end
 
 def ml_kem_encaps_impl(params: MlKemParams, ek: Slice[U8]) -> Result[MlKemEncapsResult, String]
   m = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(m.as_slice)
   if !rand.fill_bytes(m.as_slice)
     return Result[MlKemEncapsResult, String].err("OS CSPRNG failed")
   end
@@ -653,9 +669,11 @@ def ml_kem_decaps_impl(params: MlKemParams, dk: Slice[U8], ct: Slice[U8]) -> Res
   end
 
   m_prime = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(m_prime.as_slice)
   kpke_decrypt(params, dk_pke, ct, m_prime.as_slice)
 
   g_in = StaticArray[U8, 64].zero()
+  defer hmac.secure_zero(g_in.as_slice)
   i: Usize = 0
   while i < 32
     g_in[i] = m_prime[i]
@@ -663,6 +681,7 @@ def ml_kem_decaps_impl(params: MlKemParams, dk: Slice[U8], ct: Slice[U8]) -> Res
     i += 1
   end
   g_out = sha3.sha3_512(g_in.as_slice)
+  defer hmac.secure_zero(g_out.as_slice)
   k_prime = g_out.as_slice.slice(0, 32)
   r_prime = g_out.as_slice.slice(32, 64)
 
@@ -671,6 +690,7 @@ def ml_kem_decaps_impl(params: MlKemParams, dk: Slice[U8], ct: Slice[U8]) -> Res
   ks.update(z)
   ks.update(ct)
   k_bar = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(k_bar.as_slice)
   ks.squeeze(k_bar.as_slice)
 
   ct_prime = Heap.alloc_slice[U8](params.ct_len)
@@ -679,16 +699,19 @@ def ml_kem_decaps_impl(params: MlKemParams, dk: Slice[U8], ct: Slice[U8]) -> Res
     return Result[StaticArray[U8, 32], String].err("invalid ML-KEM decapsulation key: embedded ek non-canonical")
   end
 
-  # Constant-time equality mask: 0xFF if ct == ct_prime else 0x00
+  # Constant-time equality mask: 0xFF if ct == ct_prime else 0x00.
+  # Barrier through a volatile slot prevents lowering the byte blend to a pointer select.
   diff: U32 = 0
   i = 0
   while i < params.ct_len
     diff = diff | (ct[i] ^ ct_prime[i]).to_u32
     i += 1
   end
-  # zero -> 0xFF, nonzero -> 0x00
   is_zero = ((diff | (0.to_u32 - diff)) >> 31) ^ 1.to_u32
-  mask_eq = (0.to_u32 - is_zero).to_u8
+  mask_slot = StaticArray[U8, 1].zero()
+  defer hmac.secure_zero(mask_slot.as_slice)
+  (&mask_slot[0]).volatile_store((0.to_u32 - is_zero).to_u8)
+  mask_eq = (&mask_slot[0]).volatile_load()
   mask_neq = ~mask_eq
 
   out = StaticArray[U8, 32].zero()

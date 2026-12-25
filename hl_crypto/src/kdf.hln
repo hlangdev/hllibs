@@ -27,30 +27,21 @@ def hkdf_sha512_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Resul
   end
 
   n_blocks = (okm_len + 63) / 64
-  prev = Array[U8].new()
+  prev = StaticArray[U8, 64].zero()
+  defer hmac.secure_zero(prev.as_slice)
   counter: U32 = 1
   while counter.to_usize <= n_blocks
-    msg = Array[U8].new()
-    i: Usize = 0
-    while i < prev.len
-      msg.push(prev[i])
-      i += 1
+    st = hmac.hmac_sha512_init(prk)
+    if counter > 1
+      st.update(prev.as_slice)
     end
-    j: Usize = 0
-    while j < info.len
-      msg.push(info[j])
-      j += 1
-    end
-    msg.push(counter.to_u8)
-
-    t = hmac.hmac_sha512(prk, msg.as_slice)
-    prev = Array[U8].new()
+    st.update(info)
+    ctr_byte: StaticArray[U8, 1] = [counter.to_u8]
+    st.update(ctr_byte.as_slice)
+    prev = st.finish()
     k: Usize = 0
-    while k < 64
-      prev.push(t[k])
-      if out.len < okm_len
-        out.push(t[k])
-      end
+    while k < 64 and out.len < okm_len
+      out.push(prev[k])
       k += 1
     end
     counter += 1
@@ -60,6 +51,7 @@ end
 
 def hkdf_sha512(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
   prk = hkdf_sha512_extract(salt, ikm)
+  defer hmac.secure_zero(prk.as_slice)
   hkdf_sha512_expand(prk.as_slice, info, okm_len)
 end
 
@@ -90,7 +82,7 @@ def pbkdf2_hmac_sha256(
     end
     binary.put_u32_be(seed, salt.len, blk_idx)
     u = hmac.hmac_sha256(password, seed)
-    Heap.free_slice(seed)
+    hmac.free_zeroed_u8(seed)
 
     acc = u
     it: U32 = 1
@@ -108,6 +100,8 @@ def pbkdf2_hmac_sha256(
       out.push(acc[k2])
       k2 += 1
     end
+    hmac.secure_zero(u.as_slice)
+    hmac.secure_zero(acc.as_slice)
     blk_idx += 1
   end
   Result[Array[U8], String].ok(out)
@@ -140,7 +134,7 @@ def pbkdf2_hmac_sha512(
     end
     binary.put_u32_be(seed, salt.len, blk_idx)
     u = hmac.hmac_sha512(password, seed)
-    Heap.free_slice(seed)
+    hmac.free_zeroed_u8(seed)
 
     acc = u
     it: U32 = 1
@@ -158,6 +152,8 @@ def pbkdf2_hmac_sha512(
       out.push(acc[k2])
       k2 += 1
     end
+    hmac.secure_zero(u.as_slice)
+    hmac.secure_zero(acc.as_slice)
     blk_idx += 1
   end
   Result[Array[U8], String].ok(out)

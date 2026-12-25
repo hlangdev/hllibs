@@ -322,6 +322,120 @@ def pow10_step_f64(bit: I64) -> F64
   10.0
 end
 
+priv struct Fp128
+  hi: U64
+  lo: U64
+  exp: I64
+end
+
+@[nogc]
+priv def fp128_norm(hi_in: U64, lo_in: U64, exp_in: I64) -> Fp128
+  hi = hi_in
+  lo = lo_in
+  exp = exp_in
+  if hi == 0 and lo == 0
+    return Fp128.new(0, 0, 0)
+  end
+  top_bit: U64 = 0x8000000000000000
+  while (hi & top_bit) == 0
+    hi = (hi << 1) | (lo >> 63)
+    lo = lo << 1
+    exp -= 1
+  end
+  Fp128.new(hi, lo, exp)
+end
+
+@[nogc]
+priv def u64_mul_wide_hi(a: U64, b: U64) -> U64
+  mask32: U64 = 0xFFFFFFFF
+  a_lo = a & mask32
+  a_hi = a >> 32
+  b_lo = b & mask32
+  b_hi = b >> 32
+  p0 = a_lo * b_lo
+  p1 = a_lo * b_hi
+  p2 = a_hi * b_lo
+  p3 = a_hi * b_hi
+  mid = (p0 >> 32) + (p1 & mask32) + (p2 & mask32)
+  p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+end
+
+@[nogc]
+priv def fp128_mul(a: Fp128, b: Fp128) -> Fp128
+  mask32: U64 = 0xFFFFFFFF
+  a_lo = a.hi & mask32
+  a_hi = a.hi >> 32
+  b_lo = b.hi & mask32
+  b_hi = b.hi >> 32
+  p0 = a_lo * b_lo
+  p1 = a_lo * b_hi
+  p2 = a_hi * b_lo
+  p3 = a_hi * b_hi
+  mid = (p0 >> 32) + (p1 & mask32) + (p2 & mask32)
+  hh_lo = ((mid & mask32) << 32) | (p0 & mask32)
+  hh_hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+
+  hl_hi = u64_mul_wide_hi(a.hi, b.lo)
+  lh_hi = u64_mul_wide_hi(a.lo, b.hi)
+
+  lo1 = hh_lo + hl_hi
+  c1: U64 = 0
+  if lo1 < hh_lo
+    c1 = 1
+  end
+  lo2 = lo1 + lh_hi
+  c2: U64 = 0
+  if lo2 < lo1
+    c2 = 1
+  end
+  hi = hh_hi + c1 + c2
+  fp128_norm(hi, lo2, a.exp + b.exp + 128)
+end
+
+@[nogc]
+priv def fp128_to_f64(v: Fp128) -> F64?
+  unb = v.exp + 127
+  if unb > 1023
+    return nil
+  end
+  if unb >= -1022
+    sig = v.hi >> 11
+    rem_hi = v.hi & 0x7FF
+    if rem_hi > 0x400 or (rem_hi == 0x400 and (v.lo != 0 or (sig & 1) != 0))
+      sig += 1
+      if sig == (1.to_u64 << 53)
+        sig >>= 1
+        unb += 1
+        if unb > 1023
+          return nil
+        end
+      end
+    end
+    ebits = (unb + 1023).to_u64 << 52
+    fbits = sig & 0x000FFFFFFFFFFFFF.to_u64
+    return bitcast[F64](ebits | fbits)
+  end
+  if unb >= -1075
+    shift = (-1022 - unb + 11).to_u32
+    if shift == 64
+      half: U64 = 0x8000000000000000
+      if v.hi > half or (v.hi == half and v.lo != 0)
+        return bitcast[F64](1.to_u64)
+      end
+      return 0.0
+    end
+    sig = v.hi >> shift
+    half = 1.to_u64 << (shift - 1)
+    rem_mask = (1.to_u64 << shift) - 1
+    rem = v.hi & rem_mask
+    if rem > half or (rem == half and (v.lo != 0 or (sig & 1) != 0))
+      sig += 1
+    end
+    return bitcast[F64](sig)
+  end
+  0.0
+end
+
 @[nogc]
 def scale_pow10_f64(mant: U64, exp10: I64) -> F64?
   if mant == 0
@@ -333,31 +447,34 @@ def scale_pow10_f64(mant: U64, exp10: I64) -> F64?
   if exp10 < -350
     return 0.0
   end
-  val = mant.to_f64
-  e = exp10
-  if e > 0
-    step: I64 = 256
-    while step >= 1
-      if (e & step) != 0
-        val *= pow10_step_f64(step)
+  # Scale in normalized 128-bit binary floating point to avoid multi-step F64 rounding overflow near DBL_MAX.
+  cur = fp128_norm(mant, 0, -64)
+  if exp10 > 0
+    p = Fp128.new(0xA000000000000000.to_u64, 0, -124)
+    e = exp10
+    while e > 0
+      if (e & 1) != 0
+        cur = fp128_mul(cur, p)
       end
-      step >>= 1
+      e >>= 1
+      if e > 0
+        p = fp128_mul(p, p)
+      end
     end
-  elsif e < 0
-    ne = -e
-    step: I64 = 256
-    while step >= 1
-      if (ne & step) != 0
-        val /= pow10_step_f64(step)
+  elsif exp10 < 0
+    p = Fp128.new(0xCCCCCCCCCCCCCCCC.to_u64, 0xCCCCCCCCCCCCCCCD.to_u64, -131)
+    e = -exp10
+    while e > 0
+      if (e & 1) != 0
+        cur = fp128_mul(cur, p)
       end
-      step >>= 1
+      e >>= 1
+      if e > 0
+        p = fp128_mul(p, p)
+      end
     end
   end
-  bits = bitcast[U64](val)
-  if ((bits >> 52) & 0x7FF) == 0x7FF
-    return nil
-  end
-  val
+  fp128_to_f64(cur)
 end
 
 @[nogc]

@@ -45,6 +45,7 @@ struct SqliteApi
   fn_free: Ptr[Void]?
   fn_last_insert_rowid: Ptr[Void]?
   fn_changes: Ptr[Void]?
+  fn_total_changes: Ptr[Void]?
   fn_prepare_v2: Ptr[Void]?
   fn_step: Ptr[Void]?
   fn_reset: Ptr[Void]?
@@ -173,6 +174,7 @@ def ensure_sqlite_api() -> Result[Bool, String]
   api.fn_free = load_sqlite_sym(lib, "sqlite3_free")?
   api.fn_last_insert_rowid = load_sqlite_sym(lib, "sqlite3_last_insert_rowid")?
   api.fn_changes = load_sqlite_sym(lib, "sqlite3_changes")?
+  api.fn_total_changes = try_load_sqlite_sym(lib, "sqlite3_total_changes")
   api.fn_prepare_v2 = load_sqlite_sym(lib, "sqlite3_prepare_v2")?
   api.fn_step = load_sqlite_sym(lib, "sqlite3_step")?
   api.fn_reset = load_sqlite_sym(lib, "sqlite3_reset")?
@@ -230,6 +232,61 @@ end
 @[nogc]
 def sqlite_transient_ptr() -> Ptr[Void]?
   bitcast[Ptr[Void]?]((-1).to_isize)
+end
+
+@[nogc]
+priv def has_nul_byte(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def sql_tail_has_statement(tail_ptr: Ptr[U8]?) -> Bool
+  if tail_ptr == nil
+    return false
+  end
+  p = tail_ptr
+  i: Usize = 0
+  while true
+    b = p[i]
+    if b == 0
+      return false
+    end
+    if b == ' ' or b == '\t' or b == '\r' or b == '\n'
+      i += 1
+      next
+    end
+    if b == '-' and p[i + 1] == '-'
+      i += 2
+      while p[i] != 0 and p[i] != '\n'
+        i += 1
+      end
+      next
+    end
+    if b == '/' and p[i + 1] == '*'
+      i += 2
+      closed = false
+      while p[i] != 0
+        if p[i] == '*' and p[i + 1] == '/'
+          i += 2
+          closed = true
+          break
+        end
+        i += 1
+      end
+      if !closed
+        return true
+      end
+      next
+    end
+    return true
+  end
+  false
 end
 
 def raw_db_errmsg(db_ptr: Ptr[Void]?) -> String
@@ -395,6 +452,7 @@ struct SqlContext
     f(@ptr, cstr, -1, sqlite_transient_ptr())
   end
 
+  @[nogc]
   def result_text(val: String) -> Void
     if val.len > 2147483647
       self.result_error_cstr("SQLite result text exceeds 32-bit length limit")
@@ -419,6 +477,7 @@ struct SqlContext
     f(@ptr, cstr, -1)
   end
 
+  @[nogc]
   def result_error(msg: String) -> Void
     if msg.len > 2147483647
       self.result_error_cstr("SQLite error message exceeds 32-bit length limit")
@@ -513,6 +572,9 @@ class SqliteStmt
     end
     if name.len == 0
       return Result[I32, String].err("empty SQL parameter name")
+    end
+    if has_nul_byte(name)
+      return Result[I32, String].err("invalid NUL byte in SQL parameter name")
     end
     f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32](g_sqlite_api.fn_bind_param_index)
     idx = f(h, name.cstr)
@@ -994,7 +1056,7 @@ class SqliteDb
 
   def is_readonly(db_name: String = "main") -> Bool
     h = @handle
-    if h == nil
+    if h == nil or has_nul_byte(db_name)
       return false
     end
     f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32](g_sqlite_api.fn_db_readonly)
@@ -1005,6 +1067,9 @@ class SqliteDb
     h = @handle
     if h == nil
       return Result[Bool, String].err("SQLite database is closed")
+    end
+    if has_nul_byte(sql)
+      return Result[Bool, String].err("invalid NUL byte in SQL string")
     end
     fexec = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[U8]?]) -> I32](g_sqlite_api.fn_exec)
     ffree = bitcast[@[nogc] Fn(Ptr[Void]?) -> Void](g_sqlite_api.fn_free)
@@ -1031,12 +1096,16 @@ class SqliteDb
     if h == nil
       return Result[SqliteStmt, String].err("SQLite database is closed")
     end
+    if has_nul_byte(sql)
+      return Result[SqliteStmt, String].err("invalid NUL byte in SQL string")
+    end
     if sql.len > 2147483647
       return Result[SqliteStmt, String].err("SQLite SQL statement exceeds 32-bit length limit")
     end
     fprep = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, Ptr[Ptr[Void]?], Ptr[Ptr[U8]?]?) -> I32](g_sqlite_api.fn_prepare_v2)
     stmt_ptr: Ptr[Void]? = nil
-    rc = fprep(h, sql.cstr, sql.len.to_i32, &stmt_ptr, nil)
+    tail_ptr: Ptr[U8]? = nil
+    rc = fprep(h, sql.cstr, sql.len.to_i32, &stmt_ptr, &tail_ptr)
     if rc != sqlite_ok
       if stmt_ptr != nil
         ffinal = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_finalize)
@@ -1044,10 +1113,16 @@ class SqliteDb
       end
       return Result[SqliteStmt, String].err(raw_db_errmsg(h))
     end
-    if stmt_ptr == nil
+    st_raw = stmt_ptr
+    if st_raw == nil
       return Result[SqliteStmt, String].err("SQL string produced no statement")
     end
-    Result[SqliteStmt, String].ok(SqliteStmt.new(stmt_ptr, h))
+    if sql_tail_has_statement(tail_ptr)
+      ffinal = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_finalize)
+      _ = ffinal(st_raw)
+      return Result[SqliteStmt, String].err("SQL string contains multiple statements")
+    end
+    Result[SqliteStmt, String].ok(SqliteStmt.new(st_raw, h))
   end
 
   def begin() -> Result[Bool, String]
@@ -1148,6 +1223,9 @@ class SqliteDb
     if src_h == dst_h
       return Result[Bool, String].err("source and destination SQLite databases must differ")
     end
+    if has_nul_byte(dst_name) or has_nul_byte(src_name)
+      return Result[Bool, String].err("invalid NUL byte in SQLite database name")
+    end
     finit = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Void], Ptr[U8]) -> Ptr[Void]?](g_sqlite_api.fn_backup_init)
     fstep = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_backup_step)
     ffin = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_backup_finish)
@@ -1181,6 +1259,15 @@ class SqliteDb
       return 0
     end
     f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_changes)
+    f(h)
+  end
+
+  priv def total_changes_raw() -> I32
+    h = @handle
+    if h == nil or g_sqlite_api.fn_total_changes == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_total_changes)
     f(h)
   end
 
@@ -1287,9 +1374,14 @@ class SqliteDb
     st = self.prepare(sql)?
     defer st.finalize()
     _ = bind_sql_params(st, params)?
+    has_tc = g_sqlite_api.fn_total_changes != nil
+    tc_before = self.total_changes_raw()
     has_row = st.step()?
     while has_row
       has_row = st.step()?
+    end
+    if has_tc and self.total_changes_raw() == tc_before
+      return Result[I32, String].ok(0)
     end
     Result[I32, String].ok(self.changes())
   end
@@ -1366,6 +1458,8 @@ class SqliteDb
       when .ok(_)
       end
 
+      has_tc = g_sqlite_api.fn_total_changes != nil
+      tc_before = self.total_changes_raw()
       step_res = st.step()
       while true
         match step_res
@@ -1382,7 +1476,9 @@ class SqliteDb
         end
       end
 
-      total += self.changes().to_i64
+      if !has_tc or self.total_changes_raw() != tc_before
+        total += self.changes().to_i64
+      end
       i += 1
     end
 
@@ -1538,6 +1634,9 @@ class SqliteDb
     if column.len == 0
       return Result[SqliteBlob, String].err("empty SQLite column name")
     end
+    if has_nul_byte(db_name) or has_nul_byte(table) or has_nul_byte(column)
+      return Result[SqliteBlob, String].err("invalid NUL byte in SQLite blob identifier")
+    end
     if g_sqlite_api.fn_blob_open == nil
       return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_open'")
     end
@@ -1588,6 +1687,9 @@ class SqliteDb
     if name.len == 0
       return Result[Bool, String].err("empty SQL function name")
     end
+    if has_nul_byte(name)
+      return Result[Bool, String].err("invalid NUL byte in SQL function name")
+    end
     if g_sqlite_api.fn_aggregate_context == nil
       return Result[Bool, String].err("missing SQLite3 symbol 'sqlite3_aggregate_context'")
     end
@@ -1610,6 +1712,9 @@ class SqliteDb
     end
     if name.len == 0
       return Result[Bool, String].err("empty SQL function name")
+    end
+    if has_nul_byte(name)
+      return Result[Bool, String].err("invalid NUL byte in SQL function name")
     end
     flags = sqlite_utf8
     if deterministic
@@ -1634,6 +1739,9 @@ class SqliteDb
     end
     if name.len == 0
       return Result[Bool, String].err("empty SQL function name")
+    end
+    if has_nul_byte(name)
+      return Result[Bool, String].err("invalid NUL byte in SQL function name")
     end
     f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> I32](g_sqlite_api.fn_create_function_v2)
     rc = f(h, name.cstr, n_args, sqlite_utf8, nil, nil, nil, nil, nil)
@@ -1964,6 +2072,9 @@ def with_transaction[T](db: SqliteDb, work: Fn(SqliteDb) -> Result[T, String]) -
 end
 
 def open_flags(path: String, flags: I32) -> Result[SqliteDb, String]
+  if has_nul_byte(path)
+    return Result[SqliteDb, String].err("invalid NUL byte in SQLite database path")
+  end
   _ = ensure_sqlite_api()?
   fopen = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Ptr[Void]?], I32, Ptr[U8]?) -> I32](g_sqlite_api.fn_open_v2)
   db_ptr: Ptr[Void]? = nil

@@ -116,12 +116,57 @@ def split_lines(src: String) -> Array[String]
   lines
 end
 
+def skip_str_interp(s: String, start: Usize) -> Usize
+  i = start + 2
+  interp_d: I64 = 1
+  interp_str = false
+  interp_char = false
+  while i < s.len and interp_d > 0
+    ic = s[i]
+    if interp_str
+      if ic == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if ic == '#' and i + 1 < s.len and s[i + 1] == 123
+        i = skip_str_interp(s, i)
+        next
+      end
+      if ic == '"'
+        interp_str = false
+      end
+    elsif interp_char
+      if ic == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if ic == '\''
+        interp_char = false
+      end
+    else
+      if ic == '"'
+        interp_str = true
+      elsif ic == '\''
+        interp_char = true
+      elsif ic == 123
+        interp_d += 1
+      elsif ic == 125
+        interp_d -= 1
+      end
+    end
+    i += 1
+  end
+  i
+end
+
 def scan_line(raw: String, start_in_str: Bool) -> LineScan
   toks = Array[String].new()
   i: Usize = 0
   in_str = start_in_str
   in_char = false
+  code_start: Usize = 0
   code_end = raw.len
+  closed_start_str = !start_in_str
 
   while i < raw.len
     c = raw[i]
@@ -131,45 +176,15 @@ def scan_line(raw: String, start_in_str: Bool) -> LineScan
         next
       end
       if c == '#' and i + 1 < raw.len and raw[i + 1] == 123
-        i += 2
-        interp_d: I64 = 1
-        interp_str = false
-        interp_char = false
-        while i < raw.len and interp_d > 0
-          ic = raw[i]
-          if interp_str
-            if ic == '\\' and i + 1 < raw.len
-              i += 2
-              next
-            end
-            if ic == '"'
-              interp_str = false
-            end
-          elsif interp_char
-            if ic == '\\' and i + 1 < raw.len
-              i += 2
-              next
-            end
-            if ic == '\''
-              interp_char = false
-            end
-          else
-            if ic == '"'
-              interp_str = true
-            elsif ic == '\''
-              interp_char = true
-            elsif ic == 123
-              interp_d += 1
-            elsif ic == 125
-              interp_d -= 1
-            end
-          end
-          i += 1
-        end
+        i = skip_str_interp(raw, i)
         next
       end
       if c == '"'
         in_str = false
+        if !closed_start_str
+          closed_start_str = true
+          code_start = i + 1
+        end
       end
       i += 1
       next
@@ -213,7 +228,10 @@ def scan_line(raw: String, start_in_str: Bool) -> LineScan
     i += 1
   end
 
-  code = str.trim(raw.slice(0, code_end).to_string)
+  code = ""
+  if closed_start_str and code_start < code_end
+    code = str.trim(raw.slice(code_start, code_end).to_string)
+  end
   LineScan.new(code, toks, in_str)
 end
 
@@ -227,6 +245,10 @@ def count_paren_delta(code: String) -> I64
     if in_str
       if c == '\\' and i + 1 < code.len
         i += 2
+        next
+      end
+      if c == '#' and i + 1 < code.len and code[i + 1] == 123
+        i = skip_str_interp(code, i)
         next
       end
       if c == '"'
@@ -271,8 +293,18 @@ def normalize_sig_ws(s: String) -> String
   while i < s.len
     c = s[i]
     if in_str
-      out.push(c)
       prev_is_open = false
+      if c == '#' and i + 1 < s.len and s[i + 1] == 123
+        end_i = skip_str_interp(s, i)
+        k = i
+        while k < end_i
+          out.push(s[k])
+          k += 1
+        end
+        i = end_i
+        next
+      end
+      out.push(c)
       if c == '\\' and i + 1 < s.len
         out.push(s[i + 1])
         i += 2
@@ -440,6 +472,10 @@ def peel_prefixes(code: String, init_priv: Bool, init_nogc: Bool, init_export: S
             j += 2
             next
           end
+          if c == '#' and j + 1 < code.len and code[j + 1] == 123
+            j = skip_str_interp(code, j)
+            next
+          end
           if c == '"'
             in_str = false
           end
@@ -486,6 +522,10 @@ def find_top_char(s: String, target: U8) -> I64
         i += 2
         next
       end
+      if c == '#' and i + 1 < s.len and s[i + 1] == 123
+        i = skip_str_interp(s, i)
+        next
+      end
       if c == '"'
         in_str = false
       end
@@ -527,6 +567,14 @@ def find_top_char(s: String, target: U8) -> I64
   -1
 end
 
+def strip_trailing_end_kw(s: String) -> String
+  t = str.trim(s)
+  if t.len >= 4 and str.ends_with(t, "end") and is_ws(t[t.len - 4])
+    return str.trim(t.slice(0, t.len - 3).to_string)
+  end
+  t
+end
+
 def extract_base_type_name(type_hdr: String) -> String
   i: Usize = 0
   while i < type_hdr.len and is_ident_char(type_hdr[i])
@@ -537,69 +585,134 @@ end
 
 def parse_def_sig(raw_sig: String) -> DefSig
   sig = str.trim(raw_sig)
-  open_pos = find_top_char(sig, '(')
-  if open_pos <= 0
-    return DefSig.new("", "", "", false)
-  end
-  name = normalize_sig_ws(sig.slice(0, open_pos.to_usize).to_string)
-  if name.len == 0
+  if sig.len == 0
     return DefSig.new("", "", "", false)
   end
 
-  # Find matching ')' for the parameter list.
-  pd: I64 = 0
-  in_str = false
-  in_char = false
-  close_pos: I64 = -1
-  i = open_pos.to_usize
-  while i < sig.len
-    c = sig[i]
-    if in_str
-      if c == '\\' and i + 1 < sig.len
-        i += 2
+  # Locate the parameter list '(' before any top-level '->', ';', or trailing 'end'.
+  open_pos: I64 = -1
+  zero_paren_end: Usize = sig.len
+  bd: I64 = 0
+  si: Usize = 0
+  while si < sig.len
+    sc = sig[si]
+    if sc == '['
+      bd += 1
+    elsif sc == ']'
+      if bd > 0
+        bd -= 1
+      end
+    elsif bd == 0
+      if sc == '('
+        open_pos = si.to_i64
+        break
+      elsif sc == ';'
+        zero_paren_end = si
+        break
+      elsif sc == '-' and si + 1 < sig.len and sig[si + 1] == '>'
+        zero_paren_end = si
+        break
+      elsif is_ws(sc)
+        k = si
+        while k < sig.len and is_ws(sig[k])
+          k += 1
+        end
+        if k < sig.len
+          rem = sig.slice(k, sig.len).to_string
+          if starts_with_kw(rem, "end")
+            zero_paren_end = si
+            break
+          end
+        end
+      end
+    end
+    si += 1
+  end
+
+  name = ""
+  params = ""
+  tail = ""
+
+  if open_pos >= 0
+    if open_pos == 0
+      return DefSig.new("", "", "", false)
+    end
+    name = normalize_sig_ws(sig.slice(0, open_pos.to_usize).to_string)
+    if name.len == 0
+      return DefSig.new("", "", "", false)
+    end
+
+    # Find matching ')' for the parameter list.
+    pd: I64 = 0
+    in_str = false
+    in_char = false
+    close_pos: I64 = -1
+    i = open_pos.to_usize
+    while i < sig.len
+      c = sig[i]
+      if in_str
+        if c == '\\' and i + 1 < sig.len
+          i += 2
+          next
+        end
+        if c == '#' and i + 1 < sig.len and sig[i + 1] == 123
+          i = skip_str_interp(sig, i)
+          next
+        end
+        if c == '"'
+          in_str = false
+        end
+        i += 1
+        next
+      end
+      if in_char
+        if c == '\\' and i + 1 < sig.len
+          i += 2
+          next
+        end
+        if c == '\''
+          in_char = false
+        end
+        i += 1
         next
       end
       if c == '"'
-        in_str = false
+        in_str = true
+      elsif c == '\''
+        in_char = true
+      elsif c == '('
+        pd += 1
+      elsif c == ')'
+        pd -= 1
+        if pd == 0
+          close_pos = i.to_i64
+          break
+        end
       end
       i += 1
-      next
     end
-    if in_char
-      if c == '\\' and i + 1 < sig.len
-        i += 2
-        next
-      end
-      if c == '\''
-        in_char = false
-      end
-      i += 1
-      next
+
+    if close_pos < 0
+      return DefSig.new("", "", "", false)
     end
-    if c == '"'
-      in_str = true
-    elsif c == '\''
-      in_char = true
-    elsif c == '('
-      pd += 1
-    elsif c == ')'
-      pd -= 1
-      if pd == 0
-        close_pos = i.to_i64
-        break
-      end
+
+    params = normalize_sig_ws(sig.slice(open_pos.to_usize + 1, close_pos.to_usize).to_string)
+    if close_pos.to_usize + 1 < sig.len
+      tail = str.trim(sig.slice(close_pos.to_usize + 1, sig.len).to_string)
     end
-    i += 1
+  else
+    name = normalize_sig_ws(sig.slice(0, zero_paren_end).to_string)
+    if name.len == 0
+      return DefSig.new("", "", "", false)
+    end
+    if zero_paren_end < sig.len
+      tail = str.trim(sig.slice(zero_paren_end, sig.len).to_string)
+    end
   end
 
-  if close_pos < 0
-    return DefSig.new("", "", "", false)
-  end
-
-  params = normalize_sig_ws(sig.slice(open_pos.to_usize + 1, close_pos.to_usize).to_string)
-  tail = ""
-  if close_pos.to_usize + 1 < sig.len
-    tail = str.trim(sig.slice(close_pos.to_usize + 1, sig.len).to_string)
+  semi_pos = find_top_char(tail, ';')
+  if semi_pos >= 0
+    tail = str.trim(tail.slice(0, semi_pos.to_usize).to_string)
   end
 
   ret = "Void"
@@ -610,6 +723,7 @@ def parse_def_sig(raw_sig: String) -> DefSig
     if eq_pos >= 0
       after_arrow = str.trim(after_arrow.slice(0, eq_pos.to_usize).to_string)
     end
+    after_arrow = strip_trailing_end_kw(after_arrow)
     if after_arrow.len > 0
       ret = normalize_sig_ws(after_arrow)
     end
@@ -627,6 +741,10 @@ def find_extern_def_tail(s: String) -> String?
     if in_str
       if c == '\\' and i + 1 < s.len
         i += 2
+        next
+      end
+      if c == '#' and i + 1 < s.len and s[i + 1] == 123
+        i = skip_str_interp(s, i)
         next
       end
       if c == '"'
@@ -781,12 +899,21 @@ def index_file(mf: ModFile, out: io.ByteBuf) -> Usize
 
       if is_method
         sig_buf = def_tail
+        sig_delta = token_depth_delta(ls.toks)
         pd = count_paren_delta(sig_buf)
         while pd > 0 and idx + 1 < lines.len
           idx += 1
+          was_in_str = in_str
           cont = scan_line(lines[idx], in_str)
           in_str = cont.in_str
-          if cont.code.len > 0
+          sig_delta += token_depth_delta(cont.toks)
+          if was_in_str and !in_str
+            sig_buf = sig_buf + "\""
+            if cont.code.len > 0
+              sig_buf = sig_buf + cont.code
+              pd += count_paren_delta(cont.code)
+            end
+          elsif cont.code.len > 0
             sig_buf = sig_buf + " " + cont.code
             pd += count_paren_delta(cont.code)
           end
@@ -810,7 +937,14 @@ def index_file(mf: ModFile, out: io.ByteBuf) -> Usize
         end
 
         if !container_is_interface
-          depth += 1
+          depth += sig_delta
+          if depth <= 0
+            depth = 0
+            in_container = false
+            container_name = ""
+            container_priv = false
+            container_is_interface = false
+          end
         end
         idx += 1
         next
@@ -836,17 +970,28 @@ def index_file(mf: ModFile, out: io.ByteBuf) -> Usize
         kw_end += 1
       end
       kw = rest.slice(0, kw_end).to_string
-      hdr = normalize_sig_ws(rest.slice(kw_end, rest.len).to_string)
+      hdr_raw = str.trim(rest.slice(kw_end, rest.len).to_string)
+      semi_pos = find_top_char(hdr_raw, ';')
+      if semi_pos >= 0
+        hdr_raw = str.trim(hdr_raw.slice(0, semi_pos.to_usize).to_string)
+      end
+      hdr_raw = strip_trailing_end_kw(hdr_raw)
+      hdr = normalize_sig_ws(hdr_raw)
       if !is_priv and hdr.len > 0
         count += emit_unique(out, seen, "#{kw} #{mf.pkg}.#{mf.mod_name}.#{hdr}")
       end
-      if kw == "struct" or kw == "class" or kw == "interface"
-        in_container = true
-        container_name = extract_base_type_name(hdr)
-        container_priv = is_priv
-        container_is_interface = (kw == "interface")
+      type_delta = token_depth_delta(ls.toks)
+      if type_delta > 0
+        if kw == "struct" or kw == "class" or kw == "interface" or kw == "union"
+          in_container = true
+          container_name = extract_base_type_name(hdr)
+          container_priv = is_priv
+          container_is_interface = (kw == "interface")
+        end
+        depth = type_delta
+      else
+        depth = 0
       end
-      depth = 1
       idx += 1
       next
     end
@@ -927,12 +1072,21 @@ def index_file(mf: ModFile, out: io.ByteBuf) -> Usize
 
     if is_fn
       sig_buf = fn_tail
+      sig_delta = token_depth_delta(ls.toks)
       pd = count_paren_delta(sig_buf)
       while pd > 0 and idx + 1 < lines.len
         idx += 1
+        was_in_str = in_str
         cont = scan_line(lines[idx], in_str)
         in_str = cont.in_str
-        if cont.code.len > 0
+        sig_delta += token_depth_delta(cont.toks)
+        if was_in_str and !in_str
+          sig_buf = sig_buf + "\""
+          if cont.code.len > 0
+            sig_buf = sig_buf + cont.code
+            pd += count_paren_delta(cont.code)
+          end
+        elsif cont.code.len > 0
           sig_buf = sig_buf + " " + cont.code
           pd += count_paren_delta(cont.code)
         end
@@ -955,7 +1109,11 @@ def index_file(mf: ModFile, out: io.ByteBuf) -> Usize
         end
       end
 
-      depth = 1
+      if sig_delta > 0
+        depth = sig_delta
+      else
+        depth = 0
+      end
       idx += 1
       next
     end
@@ -989,7 +1147,7 @@ def collect_src_modules(pkg: String, dir: String, mod_prefix: String, out: Array
       full = path.join(dir, ent.name)
       match ent.kind
       when .dir
-        if !is_skipped_dir(ent.name)
+        if ent.name.len > 0 and ent.name[0] != '.'
           next_prefix = ent.name
           if mod_prefix.len > 0
             next_prefix = mod_prefix + "." + ent.name

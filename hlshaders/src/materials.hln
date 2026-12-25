@@ -71,6 +71,11 @@ def pbr_preset_by_index(idx: I32) -> PbrMaterial
   end
 end
 
+# Pack a PushFrame matching hlsh_pbr_vert / hlsh_pbr_frag in spv_pack.hln:
+#   p1.xyz, p2.xyz, p3.xyz = 3x3 model/normal rotation matrix rows (identity here)
+#   (p1.w, p2.w, p3.w)     = world light direction
+#   p4                     = (metallic, roughness, 0.0, tex_style)
+# Albedo RGB is supplied per-vertex via Vertex3D (cr, cg, cb).
 @[nogc]
 def pbr_to_push_frame(
   mat: PbrMaterial,
@@ -82,24 +87,27 @@ def pbr_to_push_frame(
   light_y: F32,
   light_z: F32
 ) -> ty.PushFrame
+  _ = cam_x
+  _ = cam_y
+  _ = cam_z
   pf = ty.PushFrame.zero()
   pf.mvp = mvp
-  pf.p1[0] = cam_x
-  pf.p1[1] = cam_y
-  pf.p1[2] = cam_z
-  pf.p1[3] = 1.0.to_f32
-  pf.p2[0] = light_x
-  pf.p2[1] = light_y
-  pf.p2[2] = light_z
-  pf.p2[3] = 1.0.to_f32
-  pf.p3[0] = mat.metallic
-  pf.p3[1] = mat.roughness
-  pf.p3[2] = mat.tex_style
-  pf.p3[3] = 1.0.to_f32
-  pf.p4[0] = mat.r
-  pf.p4[1] = mat.g
-  pf.p4[2] = mat.b
-  pf.p4[3] = 1.0.to_f32
+  pf.p1[0] = 1.0.to_f32
+  pf.p1[1] = 0.0.to_f32
+  pf.p1[2] = 0.0.to_f32
+  pf.p1[3] = light_x
+  pf.p2[0] = 0.0.to_f32
+  pf.p2[1] = 1.0.to_f32
+  pf.p2[2] = 0.0.to_f32
+  pf.p2[3] = light_y
+  pf.p3[0] = 0.0.to_f32
+  pf.p3[1] = 0.0.to_f32
+  pf.p3[2] = 1.0.to_f32
+  pf.p3[3] = light_z
+  pf.p4[0] = mat.metallic
+  pf.p4[1] = mat.roughness
+  pf.p4[2] = 0.0.to_f32
+  pf.p4[3] = mat.tex_style
   pf
 end
 

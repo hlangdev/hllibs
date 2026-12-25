@@ -73,12 +73,14 @@ struct Vec2d
 
   @[nogc]
   def normalize() -> Vec2d
-    len = self.length()
-    if len <= 0.000000000000000000000000000000000000000000000000000000000001
+    m = @x.fabs().max(@y.fabs())
+    if !(m > 0.000000000000000000000000000000000000000000000000000000000001) or !math.is_finite_f64(m)
       return Vec2d.new(0.0, 0.0)
     end
-    inv = 1.0 / len
-    Vec2d.new(@x * inv, @y * inv)
+    sx = @x / m
+    sy = @y / m
+    inv = 1.0 / (sx * sx + sy * sy).sqrt()
+    Vec2d.new(sx * inv, sy * inv)
   end
 
   @[nogc]
@@ -164,12 +166,15 @@ struct Vec3d
 
   @[nogc]
   def normalize() -> Vec3d
-    len = self.length()
-    if len <= 0.000000000000000000000000000000000000000000000000000000000001
+    m = @x.fabs().max(@y.fabs()).max(@z.fabs())
+    if !(m > 0.000000000000000000000000000000000000000000000000000000000001) or !math.is_finite_f64(m)
       return Vec3d.new(0.0, 0.0, 0.0)
     end
-    inv = 1.0 / len
-    Vec3d.new(@x * inv, @y * inv, @z * inv)
+    sx = @x / m
+    sy = @y / m
+    sz = @z / m
+    inv = 1.0 / (sx * sx + sy * sy + sz * sz).sqrt()
+    Vec3d.new(sx * inv, sy * inv, sz * inv)
   end
 
   @[nogc]
@@ -251,12 +256,16 @@ struct Vec4d
 
   @[nogc]
   def normalize() -> Vec4d
-    len = self.length()
-    if len <= 0.000000000000000000000000000000000000000000000000000000000001
+    m = @x.fabs().max(@y.fabs()).max(@z.fabs()).max(@w.fabs())
+    if !(m > 0.000000000000000000000000000000000000000000000000000000000001) or !math.is_finite_f64(m)
       return Vec4d.new(0.0, 0.0, 0.0, 0.0)
     end
-    inv = 1.0 / len
-    Vec4d.new(@x * inv, @y * inv, @z * inv, @w * inv)
+    sx = @x / m
+    sy = @y / m
+    sz = @z / m
+    sw = @w / m
+    inv = 1.0 / (sx * sx + sy * sy + sz * sz + sw * sw).sqrt()
+    Vec4d.new(sx * inv, sy * inv, sz * inv, sw * inv)
   end
 
   @[nogc]
@@ -523,7 +532,17 @@ end
 @[nogc]
 def mat4d_look_at(eye: Vec3d, target: Vec3d, up: Vec3d) -> Mat4d
   f = (target - eye).normalize()
+  if f.length_sq() == 0.0
+    f = Vec3d.new(0.0, 0.0, -1.0)
+  end
   s = f.cross(up).normalize()
+  if s.length_sq() == 0.0
+    alt = Vec3d.new(1.0, 0.0, 0.0)
+    if f.x.fabs() > 0.9
+      alt = Vec3d.new(0.0, 0.0, 1.0)
+    end
+    s = f.cross(alt).normalize()
+  end
   u = s.cross(f)
   r = mat4d_identity()
   r.m[0] = s.x
@@ -560,12 +579,16 @@ struct Quatd
 
   @[nogc]
   def normalize() -> Quatd
-    len = self.length()
-    if len <= 0.000000000000000000000000000000000000000000000000000000000001
+    m = @x.fabs().max(@y.fabs()).max(@z.fabs()).max(@w.fabs())
+    if !(m > 0.000000000000000000000000000000000000000000000000000000000001) or !math.is_finite_f64(m)
       return Quatd.new(0.0, 0.0, 0.0, 1.0)
     end
-    inv = 1.0 / len
-    Quatd.new(@x * inv, @y * inv, @z * inv, @w * inv)
+    sx = @x / m
+    sy = @y / m
+    sz = @z / m
+    sw = @w / m
+    inv = 1.0 / (sx * sx + sy * sy + sz * sz + sw * sw).sqrt()
+    Quatd.new(sx * inv, sy * inv, sz * inv, sw * inv)
   end
 
   @[nogc]

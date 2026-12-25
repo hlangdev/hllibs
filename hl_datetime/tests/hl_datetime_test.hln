@@ -1206,3 +1206,66 @@ def test_overflow_bounds_duration_and_unix_sec() -> Void
     t.fail("pre-1970 %s err: #{e}")
   end
 end
+
+def test_unix_sec_crosscheck_duration_min_and_extended_year() -> Void
+  # 1. %s combined with explicit date/time/weekday fields rejects mismatches and invalid dates.
+  t.assert(result.is_err(dt.parse_pattern("0 2020-01-01", "%s %Y-%m-%d")), "reject %s with mismatched %Y")
+  t.assert(result.is_err(dt.parse_pattern("0 1970-02-01", "%s %Y-%m-%d")), "reject %s with mismatched %m")
+  t.assert(result.is_err(dt.parse_pattern("0 1970-01-02", "%s %Y-%m-%d")), "reject %s with mismatched %d")
+  t.assert(result.is_err(dt.parse_pattern("0 12:00:00", "%s %H:%M:%S")), "reject %s with mismatched %H")
+  t.assert(result.is_err(dt.parse_pattern("0 00:01:00", "%s %H:%M:%S")), "reject %s with mismatched %M")
+  t.assert(result.is_err(dt.parse_pattern("0 00:00:01", "%s %H:%M:%S")), "reject %s with mismatched %S")
+  t.assert(result.is_err(dt.parse_pattern("0 Monday", "%s %A")), "reject %s with mismatched weekday")
+  t.assert(result.is_err(dt.parse_pattern("0 2020-02-30", "%s %Y-%m-%d")), "reject %s with invalid calendar day")
+
+  match dt.parse_pattern("0 1970-01-01 00:00:00 Thu", "%s %Y-%m-%d %H:%M:%S %a")
+  when .ok(ep)
+    t.assert_eq_i64(dt.to_unix_ms(ep), 0, "consistent %s with explicit fields succeeds")
+  when .err(e)
+    t.fail("consistent %s failed: #{e}")
+  end
+
+  match dt.parse_pattern("1704067200 2024-01-01 02:00:00 +02:00", "%s %Y-%m-%d %H:%M:%S %:z")
+  when .ok(off_dt)
+    t.assert_eq_i64(dt.to_unix_ms(off_dt), 1704067200000, "consistent %s with offset and local wall time succeeds")
+  when .err(e)
+    t.fail("consistent %s with offset failed: #{e}")
+  end
+
+  # 2. Duration I64::MIN ISO-8601 round-trip, abs() clamping, and component ordering/duplicates.
+  i64_min: I64 = -9223372036854775807 - 1
+  d_min = dt.duration_ms(i64_min)
+  iso_min = dt.format_iso_duration(d_min)
+  match dt.parse_iso_duration(iso_min)
+  when .ok(rt_min)
+    t.assert_eq_i64(rt_min.total_ms, i64_min, "I64::MIN ISO duration round-trips cleanly")
+  when .err(e)
+    t.fail("I64::MIN ISO duration round-trip failed (#{iso_min}): #{e}")
+  end
+
+  t.assert_eq_i64(d_min.abs().total_ms, 9223372036854775807, "Duration.abs() clamps I64::MIN to I64::MAX")
+
+  t.assert(result.is_err(dt.parse_iso_duration("PT1M2H")), "reject out-of-order PT1M2H")
+  t.assert(result.is_err(dt.parse_iso_duration("PT1S2M")), "reject out-of-order PT1S2M")
+  t.assert(result.is_err(dt.parse_iso_duration("PT1H2H")), "reject duplicate PT1H2H")
+  t.assert(result.is_err(dt.parse_iso_duration("P1D2D")), "reject duplicate P1D2D")
+
+  # 3. Extended >4-digit years with delimiter vs compact %Y%m%d.
+  match dt.parse_pattern("12345-06-07", "%Y-%m-%d")
+  when .ok(y5)
+    t.assert_eq_i64(y5.year.to_i64, 12345, "extended 5-digit year parsed when delimited")
+    t.assert_eq_i64(y5.month.to_i64, 6, "extended year month")
+    t.assert_eq_i64(y5.day.to_i64, 7, "extended year day")
+  when .err(e)
+    t.fail("extended year parse failed: #{e}")
+  end
+
+  match dt.parse_pattern("20260405", "%Y%m%d")
+  when .ok(yc)
+    t.assert_eq_i64(yc.year.to_i64, 2026, "compact %Y%m%d year")
+    t.assert_eq_i64(yc.month.to_i64, 4, "compact %Y%m%d month")
+    t.assert_eq_i64(yc.day.to_i64, 5, "compact %Y%m%d day")
+  when .err(e)
+    t.fail("compact %Y%m%d parse failed: #{e}")
+  end
+end

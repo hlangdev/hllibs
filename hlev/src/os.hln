@@ -727,7 +727,11 @@ def hlev_os_sock_read(fd: I64, buf: Ptr[U8], len: Usize) -> I64
   if fd < 0
     return types.hlev_err_inval.to_i64
   end
-  n = win_recv(fd.to_u64, buf, len.to_i32, 0)
+  chunk: I32 = 0x7FFFFFFF
+  if len < 0x7FFFFFFF
+    chunk = len.to_i32
+  end
+  n = win_recv(fd.to_u64, buf, chunk, 0)
   if n >= 0
     return n.to_i64
   end
@@ -761,7 +765,11 @@ def hlev_os_sock_write(fd: I64, buf: Ptr[U8], len: Usize) -> I64
   if fd < 0
     return types.hlev_err_inval.to_i64
   end
-  n = win_send(fd.to_u64, buf, len.to_i32, 0)
+  chunk: I32 = 0x7FFFFFFF
+  if len < 0x7FFFFFFF
+    chunk = len.to_i32
+  end
+  n = win_send(fd.to_u64, buf, chunk, 0)
   if n >= 0
     return n.to_i64
   end
@@ -818,6 +826,9 @@ end
 @[cfg(os = "linux")]
 @[nogc]
 def hlev_os_udp_send(fd: I64, ip_cstr: Ptr[U8], port: U16, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
   sa = HlevSockAddrIn.zero()
   if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
     return types.hlev_err_inval.to_i64
@@ -836,6 +847,9 @@ end
 @[cfg(os = "windows")]
 @[nogc]
 def hlev_os_udp_send(fd: I64, ip_cstr: Ptr[U8], port: U16, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0 or len > 0x7FFFFFFF
+    return types.hlev_err_inval.to_i64
+  end
   sa = HlevSockAddrIn.zero()
   if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
     return types.hlev_err_inval.to_i64
@@ -854,6 +868,9 @@ end
 @[cfg(os = "linux")]
 @[nogc]
 def hlev_os_udp_recv(fd: I64, buf: Ptr[U8], len: Usize, out_port: Ptr[U16]?) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
   sa = HlevSockAddrIn.zero()
   salen: U32 = 16
   n = lin_recvfrom(fd.to_i32, buf, len, 0, &sa, &salen)
@@ -874,9 +891,16 @@ end
 @[cfg(os = "windows")]
 @[nogc]
 def hlev_os_udp_recv(fd: I64, buf: Ptr[U8], len: Usize, out_port: Ptr[U16]?) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
   sa = HlevSockAddrIn.zero()
   salen: I32 = 16
-  n = win_recvfrom(fd.to_u64, buf, len.to_i32, 0, &sa, &salen)
+  chunk: I32 = 0x7FFFFFFF
+  if len < 0x7FFFFFFF
+    chunk = len.to_i32
+  end
+  n = win_recvfrom(fd.to_u64, buf, chunk, 0, &sa, &salen)
   if n >= 0
     if out_port != nil
       pp = out_port
@@ -1188,6 +1212,9 @@ end
 @[cfg(any(os = "freebsd", os = "macos"))]
 @[nogc]
 def hlev_os_udp_send(fd: I64, ip_cstr: Ptr[U8], port: U16, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
   sa = HlevSockAddrIn.zero()
   if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
     return types.hlev_err_inval.to_i64
@@ -1206,6 +1233,9 @@ end
 @[cfg(any(os = "freebsd", os = "macos"))]
 @[nogc]
 def hlev_os_udp_recv(fd: I64, buf: Ptr[U8], len: Usize, out_port: Ptr[U16]?) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
   sa = HlevSockAddrIn.zero()
   salen: U32 = 16
   n = bsd_recvfrom(fd.to_i32, buf, len, 0, &sa, &salen)

@@ -6,12 +6,15 @@
 # (matching hltensor/src/quant.hln block layouts directly with zero repacking),
 # RMSNorm, Softmax, SwiGLU, and RoPE directly on the GPU.
 
+import "std/sync" as sync
 import "std/time" as time
 import "hlgpu/device"
 import "hlgpu/kernels"
 import "hlgpu/kernels_hlg2"
 import plane
 import quant
+
+g_next_tensor_gpu_id: AtomicI64 = AtomicI64.new(1)
 
 struct TensorGpuDeviceInfo
   index: U32
@@ -95,10 +98,13 @@ class GpuWeightBuffer
   cols: Usize
   mode: I32
   byte_size: U64
+  owner_id: U64
+  reg_idx: I64
   valid: Bool
 
-  def initialize(@buf: GpuBuffer, @rows: Usize, @cols: Usize, @mode: I32)
+  def initialize(@buf: GpuBuffer, @rows: Usize, @cols: Usize, @mode: I32, @owner_id: U64 = 0)
     @byte_size = @buf.size_bytes()
+    @reg_idx = -1
     @valid = @buf.is_valid()
   end
 
@@ -108,6 +114,14 @@ class GpuWeightBuffer
 
   def size_bytes() -> U64
     @byte_size
+  end
+
+  def owner() -> U64
+    @owner_id
+  end
+
+  def belongs_to(gpu_id: U64) -> Bool
+    self.is_valid() and @owner_id != 0 and @owner_id == gpu_id
   end
 
   def destroy() -> Void
@@ -120,6 +134,7 @@ end
 
 class TensorGpu
   dev: GpuDevice
+  id: U64
   valid: Bool
   act_x_buf: GpuBuffer?
   act_y_buf: GpuBuffer?
@@ -127,8 +142,10 @@ class TensorGpu
   act_y_cap: U64
   vram_used_bytes: U64
   vram_budget_bytes: U64
+  live_weight_bufs: Array[GpuWeightBuffer]
 
   def initialize(@dev: GpuDevice)
+    @id = g_next_tensor_gpu_id.fetch_add(1).to_u64
     @valid = @dev.is_valid()
     @act_x_buf = nil
     @act_y_buf = nil
@@ -136,6 +153,7 @@ class TensorGpu
     @act_y_cap = 0
     @vram_used_bytes = 0
     @vram_budget_bytes = 0
+    @live_weight_bufs = Array[GpuWeightBuffer].new()
     if @valid
       total_vram = @dev.info().vram_bytes
       if total_vram > 0
@@ -143,6 +161,21 @@ class TensorGpu
         @vram_budget_bytes = (total_vram / 100.to_u64) * 85.to_u64
       end
     end
+  end
+
+  def gpu_id() -> U64
+    @id
+  end
+
+  def register_weight_buffer(wb: GpuWeightBuffer) -> GpuWeightBuffer
+    wb.owner_id = @id
+    wb.reg_idx = @live_weight_bufs.len.to_i64
+    @live_weight_bufs.push(wb)
+    wb
+  end
+
+  def owns_weight_buffer(wb: GpuWeightBuffer) -> Bool
+    self.is_valid() and wb.is_valid() and wb.owner_id == @id
   end
 
   def ensure_act_buffers(x_bytes: U64, y_bytes: U64) -> Bool
@@ -279,13 +312,24 @@ class TensorGpu
   end
 
   def release_weight_buffer(wb: GpuWeightBuffer) -> Void
-    if wb.valid
+    if wb.valid and (wb.owner_id == 0 or wb.owner_id == @id)
       sz = wb.size_bytes()
       if sz <= @vram_used_bytes
         @vram_used_bytes -= sz
       else
         @vram_used_bytes = 0
       end
+      if wb.reg_idx >= 0 and wb.reg_idx.to_usize < @live_weight_bufs.len
+        idx = wb.reg_idx.to_usize
+        last_idx = @live_weight_bufs.len - 1
+        if idx != last_idx
+          tail = @live_weight_bufs[last_idx]
+          @live_weight_bufs[idx] = tail
+          tail.reg_idx = idx.to_i64
+        end
+        _ = @live_weight_bufs.pop()
+      end
+      wb.reg_idx = -1
       wb.destroy()
     end
   end
@@ -318,21 +362,14 @@ class TensorGpu
     if !self.is_valid() or rows == 0 or cols == 0 or (cols & 255) != 0
       return nil
     end
-    if byte_len > 0 and byte_len < 32
+    if byte_len < 32
       return nil
     end
-    if plane.read_u32_le(hlg_bytes, 0) != quant.hlg1_magic
-      return nil
-    end
-    n_sb = rows * (cols >> 8)
-    if plane.read_u32_le(hlg_bytes, 4).to_usize != n_sb
+    if !quant.validate_hlg1_stream(hlg_bytes, byte_len, rows * cols)
       return nil
     end
     hdr_bytes = plane.read_u32_le(hlg_bytes, 12).to_usize * 4
-    if hdr_bytes < 32 + n_sb * 4
-      return nil
-    end
-    if byte_len > 0 and byte_len != hdr_bytes
+    if byte_len != hdr_bytes
       return nil
     end
     bytes = hdr_bytes.to_u64
@@ -349,7 +386,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_hlt1)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_hlt1, @id))
   end
 
   def upload_weights_f32(w: Ptr[F32], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -370,7 +407,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_f32)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_f32, @id))
   end
 
   def upload_weights_q8_0(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -392,7 +429,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8, @id))
   end
 
   def upload_weights_q4_0(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -414,7 +451,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4, @id))
   end
 
   def upload_weights_q8_k(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -436,7 +473,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8k)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8k, @id))
   end
 
   def upload_weights_q4_k(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -458,7 +495,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4k)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4k, @id))
   end
 
   def upload_weights_q8_k_rep(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -480,7 +517,7 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8k_rep)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8k_rep, @id))
   end
 
   def upload_weights_q4_k_rep(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
@@ -502,11 +539,11 @@ class TensorGpu
       return nil
     end
     @vram_used_bytes += bytes
-    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4k_rep)
+    self.register_weight_buffer(GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4k_rep, @id))
   end
 
   def gemv_resident(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32]) -> Bool
-    if !self.is_valid() or !w.is_valid()
+    if !self.owns_weight_buffer(w)
       return false
     end
     x_bytes = (w.cols * 4).to_u64
@@ -542,7 +579,7 @@ class TensorGpu
   end
 
   def gemv_resident_bench_ms(w: GpuWeightBuffer, x: Ptr[F32], warmup: U32, runs: U32) -> F64
-    if !self.is_valid() or !w.is_valid() or runs == 0
+    if !self.owns_weight_buffer(w) or runs == 0
       return 0.0
     end
     x_bytes = (w.cols * 4).to_u64
@@ -604,7 +641,7 @@ class TensorGpu
 
   # End-to-end single-matrix GEMV timing including host->GPU x upload, submit, fence wait, and GPU->host y download.
   def gemv_resident_e2e_bench_ms(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32], warmup: U32, runs: U32) -> F64
-    if !self.is_valid() or !w.is_valid() or runs == 0
+    if !self.owns_weight_buffer(w) or runs == 0
       return 0.0
     end
     wi: U32 = 0
@@ -632,10 +669,14 @@ class TensorGpu
     if !self.is_valid() or layers.len == 0 or passes == 0
       return 0.0
     end
-    w0 = layers[0]
-    if !w0.is_valid()
-      return 0.0
+    chk_i: Usize = 0
+    while chk_i < layers.len
+      if !self.owns_weight_buffer(layers[chk_i])
+        return 0.0
+      end
+      chk_i += 1
     end
+    w0 = layers[0]
     x_bytes = (w0.cols * 4).to_u64
     y_bytes = (w0.rows * 4).to_u64
     if !self.ensure_act_buffers(x_bytes, y_bytes)
@@ -762,7 +803,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -772,7 +813,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -782,7 +823,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -792,7 +833,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -802,7 +843,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -812,7 +853,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -822,7 +863,7 @@ class TensorGpu
       return false
     end
     wb = wb_opt
-    defer wb.destroy()
+    defer self.release_weight_buffer(wb)
     self.gemv_resident(wb, x, y)
   end
 
@@ -1147,6 +1188,16 @@ class TensorGpu
   end
 
   def destroy() -> Void
+    while @live_weight_bufs.len > 0
+      wb_opt = @live_weight_bufs.pop()
+      if wb_opt != nil
+        wb_opt.reg_idx = -1
+        if wb_opt.valid
+          wb_opt.destroy()
+        end
+      end
+    end
+    @vram_used_bytes = 0
     old_x = @act_x_buf
     if old_x != nil
       old_x.destroy()

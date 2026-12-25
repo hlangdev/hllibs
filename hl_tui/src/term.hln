@@ -197,7 +197,7 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
     elsif b == ';'
       param_idx += 1
       i += 1
-    elsif b >= 0x20 and b <= 0x2F
+    elsif (b >= 0x20 and b <= 0x2F) or b == ':' or (b >= 0x3C and b <= 0x3F)
       has_private = true
       i += 1
     elsif b >= 0x40 and b <= 0x7E
@@ -232,7 +232,7 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
       elsif b == 'Q'
         return ParseKeyResult { event: key_code(KeyCode.f2, ct, al, sh), consumed: consumed, ok: true }
       elsif b == 'R'
-        if has_p0 and has_p1 and p0 != 1
+        if has_p0 and has_p1 and (p0 != 1 or p1 < 2 or p1 > 16)
           return ParseKeyResult { event: key_none(), consumed: consumed, ok: false }
         end
         return ParseKeyResult { event: key_code(KeyCode.f3, ct, al, sh), consumed: consumed, ok: true }
@@ -284,8 +284,14 @@ priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
         return ParseKeyResult { event: key_none(), consumed: consumed, ok: false }
       end
     else
+      if b == 0x1B and i > 2
+        return ParseKeyResult { event: key_none(), consumed: i, ok: false }
+      end
       break
     end
+  end
+  if i >= 64
+    return ParseKeyResult { event: key_none(), consumed: i, ok: false }
   end
   ParseKeyResult { event: key_code(KeyCode.escape), consumed: 1, ok: true }
 end
@@ -772,6 +778,25 @@ extern "C" def ioctl(fd: I32, request: U64, ...) -> I32 = "ioctl"
 extern "C" def read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
 extern "C" def write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
 
+@[cfg(os = "linux")]
+extern "C" def posix_errno_location() -> Ptr[I32] = "__errno_location"
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def posix_errno_location() -> Ptr[I32] = "__error"
+
+@[cfg(any(os = "linux", os = "freebsd", os = "macos"))]
+priv def posix_last_errno() -> I32
+  p = posix_errno_location()
+  p.*
+end
+
+@[cfg(not(any(os = "linux", os = "freebsd", os = "macos")))]
+priv def posix_last_errno() -> I32
+  0
+end
+
+const posix_eintr: I32 = 4
+
 @[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_tiocgwinsz: U64 = 0x5413
 @[cfg(not(any(os = "freebsd", os = "macos")))]
@@ -941,7 +966,12 @@ class Terminal
     off: Usize = 0
     while off < sl.len
       n = write(@stdout_fd, sl.ptr.offset(off.to_isize), sl.len - off)
-      if n <= 0
+      if n < 0
+        if posix_last_errno() == posix_eintr
+          next
+        end
+        break
+      elsif n == 0
         break
       end
       off += n.to_usize
@@ -970,7 +1000,15 @@ class Terminal
     raw.c_cflag = (raw.c_cflag & (~posix_cflag_csize_parenb)) | posix_cflag_cs8
     raw.c_cc[posix_vmin_idx] = 1
     raw.c_cc[posix_vtime_idx] = 0
-    if tcsetattr(@stdin_fd, posix_tcsaflush, bitcast[Ptr[Void]](&raw)) != 0
+    rc: I32 = -1
+    while true
+      rc = tcsetattr(@stdin_fd, posix_tcsaflush, bitcast[Ptr[Void]](&raw))
+      if rc != 0 and posix_last_errno() == posix_eintr
+        next
+      end
+      break
+    end
+    if rc != 0
       return false
     end
     @raw_active = true
@@ -990,9 +1028,19 @@ class Terminal
       return false
     end
     saved = @saved_termios
-    rc = tcsetattr(@stdin_fd, posix_tcsaflush, bitcast[Ptr[Void]](&saved))
-    @raw_active = false
-    rc == 0
+    rc: I32 = -1
+    while true
+      rc = tcsetattr(@stdin_fd, posix_tcsaflush, bitcast[Ptr[Void]](&saved))
+      if rc != 0 and posix_last_errno() == posix_eintr
+        next
+      end
+      break
+    end
+    if rc == 0
+      @raw_active = false
+      return true
+    end
+    false
   end
 
   def enter_alt_screen() -> Void
@@ -1127,27 +1175,38 @@ class Terminal
     if isatty(@stdin_fd) == 0
       return nil
     end
-    if @pending_off > 0
-      comp = Array[U8].new()
-      ci = @pending_off
-      while ci < @pending_in.len
-        comp.push(@pending_in[ci])
-        ci += 1
+    while true
+      if @pending_off > 0
+        comp = Array[U8].new()
+        ci = @pending_off
+        while ci < @pending_in.len
+          comp.push(@pending_in[ci])
+          ci += 1
+        end
+        @pending_in = comp
+        @pending_off = 0
       end
-      @pending_in = comp
-      @pending_off = 0
+      buf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+      n = read(@stdin_fd, &buf[0], 32)
+      if n < 0
+        if posix_last_errno() == posix_eintr
+          next
+        end
+        return nil
+      elsif n == 0
+        return nil
+      end
+      i: Usize = 0
+      while i < n.to_usize
+        @pending_in.push(buf[i])
+        i += 1
+      end
+      ev = self.pop_pending_key()
+      if ev != nil
+        return ev
+      end
     end
-    buf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
-    n = read(@stdin_fd, &buf[0], 32)
-    if n <= 0
-      return nil
-    end
-    i: Usize = 0
-    while i < n.to_usize
-      @pending_in.push(buf[i])
-      i += 1
-    end
-    self.pop_pending_key()
+    nil
   end
 
   def pop_pending_event() -> TermEvent?
@@ -1186,27 +1245,38 @@ class Terminal
     if isatty(@stdin_fd) == 0
       return nil
     end
-    if @pending_off > 0
-      comp = Array[U8].new()
-      ci = @pending_off
-      while ci < @pending_in.len
-        comp.push(@pending_in[ci])
-        ci += 1
+    while true
+      if @pending_off > 0
+        comp = Array[U8].new()
+        ci = @pending_off
+        while ci < @pending_in.len
+          comp.push(@pending_in[ci])
+          ci += 1
+        end
+        @pending_in = comp
+        @pending_off = 0
       end
-      @pending_in = comp
-      @pending_off = 0
+      buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+      n = read(@stdin_fd, &buf[0], 256)
+      if n < 0
+        if posix_last_errno() == posix_eintr
+          next
+        end
+        return nil
+      elsif n == 0
+        return nil
+      end
+      i: Usize = 0
+      while i < n.to_usize
+        @pending_in.push(buf[i])
+        i += 1
+      end
+      ev = self.pop_pending_event()
+      if ev != nil
+        return ev
+      end
     end
-    buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
-    n = read(@stdin_fd, &buf[0], 256)
-    if n <= 0
-      return nil
-    end
-    i: Usize = 0
-    while i < n.to_usize
-      @pending_in.push(buf[i])
-      i += 1
-    end
-    self.pop_pending_event()
+    nil
   end
 
   def close() -> Void

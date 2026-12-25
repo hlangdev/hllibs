@@ -661,12 +661,15 @@ def clip_segment_2d_plane(
   end
   if (d0 <= 0.00001.to_f32 and d1 > 0.00001.to_f32) or (d1 <= 0.00001.to_f32 and d0 > 0.00001.to_f32)
     denom = d0 - d1
-    if denom.fabs() > phys_eps
-      t = d0 / denom
-      if cnt < 2
-        out_pts[cnt] = p0 + (p1 - p0) * t
-        cnt += 1
-      end
+    t: F32 = 0.0.to_f32
+    if denom.fabs() > 0.0000000001.to_f32
+      t = f32_clamp(d0 / denom, 0.0.to_f32, 1.0.to_f32)
+    elsif d0 > 0.00001.to_f32
+      t = 1.0.to_f32
+    end
+    if cnt < 2
+      out_pts[cnt] = p0 + (p1 - p0) * t
+      cnt += 1
     end
   end
   cnt
@@ -1006,27 +1009,130 @@ def capsule_sphere(cap: Capsule3D, s: Sphere) -> ContactManifold
 end
 
 @[nogc]
+priv def local_box_clearance(p: Vec3, he: Vec3) -> F32
+  cx = he.x - p.x.fabs()
+  cy = he.y - p.y.fabs()
+  cz = he.z - p.z.fabs()
+  cx.min(cy).min(cz)
+end
+
+@[nogc]
 def capsule_obb(cap: Capsule3D, b: Obb3D) -> ContactManifold
-  # Distance from segment point to OBB is unimodal; ternary search finds exact minimum.
-  lo: F32 = 0.0.to_f32
-  hi: F32 = 1.0.to_f32
-  ab = cap.b - cap.a
-  it: Usize = 0
-  while it < 14
-    t1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
-    t2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
-    p1 = cap.a + ab * t1
-    p2 = cap.a + ab * t2
-    d1 = (b.closest_point(p1) - p1).length_sq()
-    d2 = (b.closest_point(p2) - p2).length_sq()
-    if d1 < d2
-      hi = t2
+  ax = b.axes()
+  da = cap.a - b.center
+  db = cap.b - b.center
+  la = Vec3.new(da.dot(ax[0]), da.dot(ax[1]), da.dot(ax[2]))
+  lb = Vec3.new(db.dot(ax[0]), db.dot(ax[1]), db.dot(ax[2]))
+  lab = lb - la
+  he = b.half_extents
+  local_box = Aabb.new(he.neg(), he)
+
+  # Slab test for segment intersection against the OBB in local space.
+  t_in: F32 = 0.0.to_f32
+  t_out: F32 = 1.0.to_f32
+  seg_hits_box = true
+  k: Usize = 0
+  while k < 3
+    p0 = vec3_at(la, k)
+    dp = vec3_at(lab, k)
+    h = vec3_at(he, k)
+    if dp.fabs() <= 0.00000001.to_f32
+      if p0 < -h or p0 > h
+        seg_hits_box = false
+        break
+      end
     else
-      lo = t1
+      inv = 1.0.to_f32 / dp
+      s0 = (-h - p0) * inv
+      s1 = (h - p0) * inv
+      if s0 > s1
+        tmp = s0
+        s0 = s1
+        s1 = tmp
+      end
+      if s0 > t_in
+        t_in = s0
+      end
+      if s1 < t_out
+        t_out = s1
+      end
+      if t_in > t_out
+        seg_hits_box = false
+        break
+      end
     end
-    it += 1
+    k += 1
   end
-  best_p = cap.a + ab * ((lo + hi) * 0.5.to_f32)
+
+  best_t: F32 = 0.5.to_f32
+  if seg_hits_box
+    # Segment penetrates the OBB: maximize concave interior clearance over [t_in, t_out].
+    lo = t_in
+    hi = t_out
+    it: Usize = 0
+    while it < 24
+      t1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
+      t2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
+      c1 = local_box_clearance(la + lab * t1, he)
+      c2 = local_box_clearance(la + lab * t2, he)
+      if (c1 - c2).fabs() <= 0.0000001.to_f32
+        lo = t1
+        hi = t2
+      elsif c1 > c2
+        hi = t2
+      else
+        lo = t1
+      end
+      it += 1
+    end
+    best_t = (lo + hi) * 0.5.to_f32
+    c_mid = local_box_clearance(la + lab * best_t, he)
+    c_in = local_box_clearance(la + lab * t_in, he)
+    c_out = local_box_clearance(la + lab * t_out, he)
+    if c_in > c_mid + 0.0000001.to_f32
+      best_t = t_in
+      c_mid = c_in
+    end
+    if c_out > c_mid + 0.0000001.to_f32
+      best_t = t_out
+    end
+  else
+    # Segment lies outside the OBB: minimize convex squared distance with symmetric plateau tie-breaking.
+    lo: F32 = 0.0.to_f32
+    hi: F32 = 1.0.to_f32
+    it: Usize = 0
+    while it < 24
+      t1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
+      t2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
+      p1 = la + lab * t1
+      p2 = la + lab * t2
+      d1 = (p1.clamp(local_box.min, local_box.max) - p1).length_sq()
+      d2 = (p2.clamp(local_box.min, local_box.max) - p2).length_sq()
+      if (d1 - d2).fabs() <= 0.000000001.to_f32
+        lo = t1
+        hi = t2
+      elsif d1 < d2
+        hi = t2
+      else
+        lo = t1
+      end
+      it += 1
+    end
+    best_t = (lo + hi) * 0.5.to_f32
+    pm = la + lab * best_t
+    dm = (pm.clamp(local_box.min, local_box.max) - pm).length_sq()
+    d0 = (la.clamp(local_box.min, local_box.max) - la).length_sq()
+    d1_end = (lb.clamp(local_box.min, local_box.max) - lb).length_sq()
+    if d0 + 0.000000001.to_f32 < dm
+      best_t = 0.0.to_f32
+      dm = d0
+    end
+    if d1_end + 0.000000001.to_f32 < dm
+      best_t = 1.0.to_f32
+    end
+  end
+
+  best_p = cap.a + (cap.b - cap.a) * best_t
   sphere_obb(Sphere.new(best_p, cap.radius), b)
 end
 
@@ -1062,7 +1168,11 @@ def clip_poly_against_plane(
     curr_d = (curr - plane_origin).dot(plane_normal)
     if curr_d <= 0.00001.to_f32
       if prev_d > 0.00001.to_f32
-        t = prev_d / (prev_d - curr_d)
+        denom = prev_d - curr_d
+        t: F32 = 1.0.to_f32
+        if denom.fabs() > 0.0000000001.to_f32
+          t = f32_clamp(prev_d / denom, 0.0.to_f32, 1.0.to_f32)
+        end
         if out_cnt < 16
           out_pts[out_cnt] = prev + (curr - prev) * t
           out_cnt += 1
@@ -1073,7 +1183,11 @@ def clip_poly_against_plane(
         out_cnt += 1
       end
     elsif prev_d <= 0.00001.to_f32
-      t = prev_d / (prev_d - curr_d)
+      denom = prev_d - curr_d
+      t: F32 = 0.0.to_f32
+      if denom.fabs() > 0.0000000001.to_f32
+        t = f32_clamp(prev_d / denom, 0.0.to_f32, 1.0.to_f32)
+      end
       if out_cnt < 16
         out_pts[out_cnt] = prev + (curr - prev) * t
         out_cnt += 1
@@ -2228,7 +2342,7 @@ struct Bvh
   end
 
   @[nogc]
-  mut def build_range(start: Usize, end_idx: Usize) -> I32
+  mut def build_range_depth(start: Usize, end_idx: Usize, depth: Usize) -> I32
     idx = self.node_count
     self.node_count += 1
     cnt = end_idx - start
@@ -2264,8 +2378,10 @@ struct Bvh
       axis = 2
     end
 
+    # Bound maximum tree height strictly below phys_bvh_stack_cap by switching
+    # to balanced half-splits once depth reaches 24 (24 + ceil(log2(N)) < 64).
     mid = start + cnt / 2
-    if vec3_at(extent, axis) > 0.000001.to_f32
+    if depth < 24 and vec3_at(extent, axis) > 0.000001.to_f32
       split_pos = (vec3_at(cmin, axis) + vec3_at(cmax, axis)) * 0.5.to_f32
       lo = start
       hi = end_idx - 1
@@ -2289,11 +2405,16 @@ struct Bvh
     end
 
     self.nodes[idx] = BvhNode.new(bounds, -1, -1, 0, 0)
-    left_id = self.build_range(start, mid)
-    right_id = self.build_range(mid, end_idx)
+    left_id = self.build_range_depth(start, mid, depth + 1)
+    right_id = self.build_range_depth(mid, end_idx, depth + 1)
     self.nodes[idx].left = left_id
     self.nodes[idx].right = right_id
     idx.to_i32
+  end
+
+  @[nogc]
+  mut def build_range(start: Usize, end_idx: Usize) -> I32
+    self.build_range_depth(start, end_idx, 0)
   end
 
   @[nogc]
@@ -3021,7 +3142,7 @@ class PhysicsWorld2D
   end
 
   def step(dt: F32) -> Void
-    if dt <= 0.0.to_f32
+    if !(dt > 0.0.to_f32) or !math.is_finite_f32(dt)
       return
     end
     n = @bodies.len
@@ -4022,7 +4143,7 @@ class PhysicsWorld3D
   end
 
   def step(dt: F32) -> Void
-    if dt <= 0.0.to_f32
+    if !(dt > 0.0.to_f32) or !math.is_finite_f32(dt)
       return
     end
     n = @bodies.len

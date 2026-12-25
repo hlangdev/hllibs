@@ -6,6 +6,7 @@
 # rejection, reserved mode 3 rejection, HlavStream chunked/seek/loop parity,
 # and format auto-detection via decode_audio_bytes / load_audio_file.
 
+import "std/binary" as binary
 import "std/fs" as fs
 import "std/math" as math
 import "std/process" as proc
@@ -535,4 +536,110 @@ def test_load_audio_file_autodetect_hlav_wav_flac_qoa() -> Void
   _ = fs.remove(p_wav)
   _ = fs.remove(p_qoa)
   _ = fs.remove(p_flac)
+end
+
+def test_set_u16_le(a: Array[U8], off: Usize, v: U16) -> Void
+  a[off] = (v & 0xFF).to_u8
+  a[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+def test_set_u32_le(a: Array[U8], off: Usize, v: U32) -> Void
+  a[off] = (v & 0xFF).to_u8
+  a[off + 1] = ((v >> 8) & 0xFF).to_u8
+  a[off + 2] = ((v >> 16) & 0xFF).to_u8
+  a[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+def test_set_u64_le(a: Array[U8], off: Usize, v: U64) -> Void
+  test_set_u32_le(a, off, (v & 0xFFFFFFFF).to_u32)
+  test_set_u32_le(a, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+def test_clone_bytes(src: Array[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+  out
+end
+
+def test_hlav_malformed_overflow_wraparound_and_loop_bounds() -> Void
+  pcm = make_test_stereo_s16(64, 44100)
+  match audio.hlav_encode_s16(pcm.as_slice, 44100, 2, audio.hlav_default_opts(audio.hlav_mode_lossless))
+  when .err(e)
+    t.fail("encode baseline HLAV err: #{e}")
+  when .ok(valid)
+    # 1. total_frames * channels U64 wraparound (0x8000000000000001 * 2 == 2) with valid CRC32
+    ov = test_clone_bytes(valid)
+    test_set_u64_le(ov, 16, 0x8000000000000001.to_u64)
+    t.assert(result.is_err(audio.hlav_decode_s16(ov.as_slice, true)), "hlav_decode_s16 rejects total_frames * ch U64 overflow")
+
+    # 2. seek_table_offset Usize wraparound (0xFFFFFFFFFFFFFFFC + 4 == 0) with valid CRC32
+    sow = test_clone_bytes(valid)
+    test_set_u64_le(sow, 40, 0xFFFFFFFFFFFFFFFC.to_u64)
+    crc_sow = audio.hlav_crc32(sow.as_slice, 64, sow.len - 64)
+    test_set_u32_le(sow, 60, crc_sow)
+    t.assert(result.is_err(audio.hlav_stream_open(sow.as_slice)), "hlav_stream_open rejects wrapping seek_table_offset")
+
+    # 3. HSKT byte_offset Usize wraparound (0xFFFFFFFFFFFFFFF4 + 12 == 0) with untouched valid CRC32
+    hskt_bad = test_clone_bytes(valid)
+    so = binary.get_u64_le(hskt_bad.as_slice, 40).to_usize
+    test_set_u64_le(hskt_bad, so + 4 + 8, 0xFFFFFFFFFFFFFFF4.to_u64)
+    t.assert(result.is_err(audio.hlav_stream_open(hskt_bad.as_slice)), "hlav_stream_open rejects wrapping HSKT byte_offset")
+
+    # 4. total_frames == 2^32 must not truncate remaining frame count to 0 in HlavStream.read_s16
+    u32_edge = test_clone_bytes(valid)
+    test_set_u64_le(u32_edge, 16, 0x100000000.to_u64)
+    match audio.hlav_stream_open(u32_edge.as_slice)
+    when .err(e)
+      t.fail("stream_open 2^32 edge err: #{e}")
+    when .ok(st)
+      out = Array[I16].new()
+      k: I32 = 0
+      while k < 32
+        out.push(0.to_i16)
+        k += 1
+      end
+      match st.read_s16(out.as_slice)
+      when .err(e)
+        t.fail("read_s16 2^32 edge err: #{e}")
+      when .ok(got)
+        t.assert_eq_u64(got.to_u64, 16, "HlavStream.read_s16 reads 16 frames without U64->U32 truncation at 2^32")
+      end
+    end
+  end
+
+  # 5. Looping HLAV with total_frames > 0 and packet_count == 0 must return error instead of looping forever
+  loop_empty = Array[U8].new()
+  i: I32 = 0
+  while i < 64
+    loop_empty.push(0)
+    i += 1
+  end
+  test_set_u32_le(loop_empty, 0, 0x56414C48.to_u32) # "HLAV"
+  test_set_u16_le(loop_empty, 4, 1)                 # version 1
+  test_set_u16_le(loop_empty, 6, 2)                 # lossless
+  test_set_u16_le(loop_empty, 8, 2)                 # 2 channels
+  test_set_u16_le(loop_empty, 10, 1)                # hlav_flag_loop
+  test_set_u32_le(loop_empty, 12, 44100)
+  test_set_u64_le(loop_empty, 16, 100)              # total_frames = 100
+  test_set_u64_le(loop_empty, 24, 0)                # loop_start = 0
+  test_set_u64_le(loop_empty, 32, 100)              # loop_end = 100
+  test_set_u64_le(loop_empty, 40, 0)                # seek_table_offset = 0
+  test_set_u32_le(loop_empty, 48, 0)                # packet_count = 0
+  test_set_u32_le(loop_empty, 60, audio.hlav_crc32(loop_empty.as_slice, 64, 0))
+  match audio.hlav_stream_open(loop_empty.as_slice)
+  when .err(_)
+    t.assert(true, "hlav_stream_open rejected zero-packet looping HLAV")
+  when .ok(st)
+    out = Array[I16].new()
+    k: I32 = 0
+    while k < 16
+      out.push(0.to_i16)
+      k += 1
+    end
+    t.assert(result.is_err(st.read_s16(out.as_slice)), "HlavStream.read_s16 terminates with error on zero-packet looping HLAV")
+  end
 end

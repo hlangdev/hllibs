@@ -852,7 +852,7 @@ def main() -> I32
     a = args[ai]
     if a == "--headless"
       headless = true
-      if ai + 1 < args.len and args[ai + 1][0] != 45
+      if ai + 1 < args.len and args[ai + 1].len > 0 and args[ai + 1][0] != 45
         headless_out = args[ai + 1]
         ai += 1
       end

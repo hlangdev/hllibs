@@ -105,8 +105,16 @@ def test_materials_contracts_and_push_blocks() -> Void
 
   mvp: StaticArray[F32, 16] = StaticArray[F32, 16].zero()
   mvp[0] = 1.0.to_f32
-  pf = pbr_to_push_frame(pbr_gold(), mvp, 0.0.to_f32, 1.0.to_f32, 3.0.to_f32, 2.0.to_f32, 5.0.to_f32, 4.0.to_f32)
-  t.assert(pf.mvp[0] == 1.0.to_f32 and pf.p3[0] > 0.9.to_f32 and pf.p4[0] == 1.0.to_f32, "PushFrame packed cleanly")
+  gold = pbr_gold()
+  pf = pbr_to_push_frame(gold, mvp, 0.0.to_f32, 1.0.to_f32, 3.0.to_f32, 2.0.to_f32, 5.0.to_f32, 4.0.to_f32)
+  t.assert(pf.mvp[0] == 1.0.to_f32, "PushFrame mvp preserved")
+  t.assert(pf.p1[0] == 1.0.to_f32 and pf.p1[1] == 0.0.to_f32 and pf.p1[2] == 0.0.to_f32 and pf.p1[3] == 2.0.to_f32, "PushFrame p1 = row0 + light.x")
+  t.assert(pf.p2[0] == 0.0.to_f32 and pf.p2[1] == 1.0.to_f32 and pf.p2[2] == 0.0.to_f32 and pf.p2[3] == 5.0.to_f32, "PushFrame p2 = row1 + light.y")
+  t.assert(pf.p3[0] == 0.0.to_f32 and pf.p3[1] == 0.0.to_f32 and pf.p3[2] == 1.0.to_f32 and pf.p3[3] == 4.0.to_f32, "PushFrame p3 = row2 + light.z")
+  t.assert(pf.p4[0] == gold.metallic and pf.p4[1] == gold.roughness and pf.p4[2] == 0.0.to_f32 and pf.p4[3] == gold.tex_style, "PushFrame p4 = metallic/roughness/0/tex_style")
+
+  pf_terra = pbr_to_push_frame(terra, mvp, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  t.assert(pf_terra.p4[0] == terra.metallic and pf_terra.p4[1] == terra.roughness and pf_terra.p4[3] == terra.tex_style, "PushFrame preserves terracotta style")
   tm = tonemap_default()
   t.assert(tm.exposure == 1.0.to_f32 and tm.gamma > 2.1.to_f32, "tonemap_default valid")
 end
@@ -299,4 +307,47 @@ def test_ocean_overflow_guard_and_cloth_sphere_center() -> Void
   dz = sim.pz[idx] - cz
   dist = (dx * dx + dy * dy + dz * dz).sqrt()
   t.assert((dist - 0.5.to_f32).fabs() < 0.001.to_f32, "vertex at sphere center pushed to surface")
+end
+
+def test_spv_builder_glsl_dot_lowering() -> Void
+  b = SpvBuilder.new()
+  b.cap(spv_builder.spv_cap_shader)
+  glsl = b.ext_glsl450()
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  f32_t = b.t_f32()
+  vec3_t = b.t_vec(f32_t, 3)
+  c1 = b.const_f32(f32_t, 1.0.to_f32)
+  v1 = b.const_vec3_splat(vec3_t, c1)
+
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  _ = b.ext2(f32_t, glsl, spv_builder.glsl_dot, v1, v1)
+  b.ret()
+  b.fn_end()
+
+  ifaces = Array[U32].new()
+  b.entry_point(spv_builder.spv_exec_fragment, fn_id, "main", ifaces.as_slice)
+  b.exec_mode(fn_id, spv_builder.spv_mode_origin_upper_left)
+  words = b.build()
+  t.assert(spv_validate_structure(words.as_slice), "SpvBuilder ext2(glsl_dot) valid SPIR-V")
+
+  found_op_dot = false
+  found_bad_ext_dot = false
+  pos: Usize = 5
+  while pos < words.len
+    w0 = words[pos]
+    wc = (w0 >> 16).to_usize
+    op = w0 & 0xFFFF
+    if op == 148 and wc == 5
+      found_op_dot = true
+    elsif op == 12 and wc >= 5 and words[pos + 4] == 148
+      found_bad_ext_dot = true
+    end
+    pos += wc
+  end
+  t.assert(found_op_dot, "ext2(glsl_dot) lowers to core OpDot (148)")
+  t.assert(!found_bad_ext_dot, "ext2(glsl_dot) does not emit invalid OpExtInst 148")
 end

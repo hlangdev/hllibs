@@ -4,6 +4,7 @@
 # Live GPU vs CPU parity tests for hl_image hlgpu filters.
 
 import "std/test" as t
+import "std/result" as result
 import "lib" as imglib
 import "image"
 import "gpu_ops"
@@ -91,5 +92,8 @@ def test_hlgpu_image_filters_parity() -> Void
     when .err(_)
       t.assert(false, "cpu box_blur ok")
     end
+
+    # 4. Oversized box_blur radius rejected cleanly without GPU dispatch
+    t.assert(result.is_err(gpu.box_blur(src, 0x80000000)), "gpu.box_blur rejects oversized radius")
   end
 end

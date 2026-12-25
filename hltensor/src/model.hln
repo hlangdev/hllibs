@@ -502,6 +502,9 @@ def gqa_attention_decode_window(
   h: Usize = 0
   while h < n_heads
     kv_h = h / kv_mul
+    if kv_h >= n_kv_heads
+      kv_h = n_kv_heads - 1
+    end
     q_h = &q[h * head_dim]
     kv_h_off = kv_h * head_dim
 
@@ -662,10 +665,18 @@ class LinearStorage
   cols: Usize
   eff_mode: I32
   gpu_buf: GpuWeightBuffer?
+  gpu_owner: TensorGpu?
   gpu_upload_attempted: Bool
+  gpu_attempted_id: U64
 
   def initialize(@f32_data: Slice[F32], @q_data: Slice[U8], @rows: Usize, @cols: Usize, @eff_mode: I32 = -1, @gpu_buf: GpuWeightBuffer? = nil)
+    @gpu_owner = nil
     @gpu_upload_attempted = (@gpu_buf != nil)
+    @gpu_attempted_id = 0
+    gb = @gpu_buf
+    if gb != nil
+      @gpu_attempted_id = gb.owner()
+    end
   end
 
   def byte_len() -> I64
@@ -673,17 +684,29 @@ class LinearStorage
   end
 
   def attach_gpu(tgpu: TensorGpu, fallback_mode: I32) -> Bool
-    gb = @gpu_buf
-    if gb != nil and gb.is_valid()
-      return true
-    end
-    if @gpu_upload_attempted
-      return false
-    end
-    @gpu_upload_attempted = true
     if !tgpu.is_valid() or @rows == 0 or @cols == 0
       return false
     end
+    gb = @gpu_buf
+    if gb != nil
+      if tgpu.owns_weight_buffer(gb)
+        return true
+      end
+      if gb.is_valid()
+        # Buffer is still owned by another live TensorGpu; do not dispatch cross-device.
+        return false
+      end
+      # Prior owning TensorGpu was destroyed and invalidated gb; clear stale binding.
+      @gpu_buf = nil
+      @gpu_owner = nil
+      @gpu_upload_attempted = false
+      @gpu_attempted_id = 0
+    end
+    if @gpu_upload_attempted and @gpu_attempted_id == tgpu.gpu_id()
+      return false
+    end
+    @gpu_upload_attempted = true
+    @gpu_attempted_id = tgpu.gpu_id()
     eff = fallback_mode
     if @eff_mode >= 0
       eff = @eff_mode
@@ -693,25 +716,45 @@ class LinearStorage
       return false
     end
     @gpu_buf = wb_opt
+    @gpu_owner = tgpu
     true
   end
 
   def detach_gpu(tgpu: TensorGpu) -> Void
     gb = @gpu_buf
     if gb != nil
-      tgpu.release_weight_buffer(gb)
-      @gpu_buf = nil
+      if tgpu.owns_weight_buffer(gb)
+        tgpu.release_weight_buffer(gb)
+        @gpu_buf = nil
+        @gpu_owner = nil
+        @gpu_upload_attempted = false
+        @gpu_attempted_id = 0
+      elsif !gb.is_valid()
+        @gpu_buf = nil
+        @gpu_owner = nil
+        @gpu_upload_attempted = false
+        @gpu_attempted_id = 0
+      end
+    elsif @gpu_attempted_id == tgpu.gpu_id()
+      @gpu_upload_attempted = false
+      @gpu_attempted_id = 0
     end
-    @gpu_upload_attempted = false
   end
 
   def free_mem() -> Void
     gb = @gpu_buf
+    ow = @gpu_owner
     if gb != nil
-      gb.destroy()
+      if ow != nil and ow.is_valid() and ow.owns_weight_buffer(gb)
+        ow.release_weight_buffer(gb)
+      elsif ow == nil and gb.is_valid()
+        gb.destroy()
+      end
       @gpu_buf = nil
+      @gpu_owner = nil
     end
     @gpu_upload_attempted = false
+    @gpu_attempted_id = 0
     if @f32_data.len > 0
       Heap.free_slice(@f32_data)
     end
@@ -1085,11 +1128,12 @@ def run_linear(qpool: QuantPool, mode: I32, mat: LinearStorage, x: Ptr[F32], y: 
     eff = mat.eff_mode
   end
   if tgpu != nil and tgpu.is_valid()
-    if mat.gpu_buf == nil and !mat.gpu_upload_attempted
-      _ = mat.attach_gpu(tgpu, eff)
-    end
     gb = mat.gpu_buf
-    if gb != nil and gb.is_valid()
+    if gb == nil or !gb.is_valid()
+      _ = mat.attach_gpu(tgpu, eff)
+      gb = mat.gpu_buf
+    end
+    if gb != nil and tgpu.owns_weight_buffer(gb)
       if tgpu.gemv_resident(gb, x, y)
         return
       end
@@ -1138,11 +1182,23 @@ def forward_token(
   hidden_dim = cfg.hidden_dim
   eps = cfg.rms_norm_eps.to_f32
   layer_kv_stride = cfg.max_seq * kv_dim
+  attn_scale: F32 = 0.0.to_f32
+  if cfg.qk_scale_factor > 0.0 and cfg.qk_scale_factor != 1.0 and head_dim > 0
+    attn_scale = (cfg.qk_scale_factor / math.sqrt(head_dim.to_f64)).to_f32
+  end
+
+  if cfg.use_embed_norm
+    rmsnorm_noscale(x_in, x_in, dim, eps)
+  end
 
   l: Usize = 0
   while l < layers.len
     lw = layers[l]
-    rmsnorm(x_in, lw.attn_norm.ptr, xb.ptr, dim, eps)
+    if cfg.rmsnorm_unit_offset
+      rmsnorm_unit_offset(x_in, lw.attn_norm.ptr, xb.ptr, dim, eps)
+    else
+      rmsnorm(x_in, lw.attn_norm.ptr, xb.ptr, dim, eps)
+    end
 
     kv_off = l * layer_kv_stride + pos * kv_dim
     k_pos = &k_cache.ptr[kv_off]
@@ -1151,6 +1207,14 @@ def forward_token(
     run_linear(qpool, mode, lw.wq, xb.ptr, q_buf.ptr, tgpu)
     run_linear(qpool, mode, lw.wk, xb.ptr, k_pos, tgpu)
     run_linear(qpool, mode, lw.wv, xb.ptr, v_pos, tgpu)
+
+    has_gate = lw.attn_gate.rows > 0 and lw.attn_gate.cols == dim and (lw.attn_gate.rows == q_dim or lw.attn_gate.rows == cfg.n_heads)
+    gate_buf = Heap.alloc_slice[F32](0)
+    if has_gate
+      Heap.free_slice(gate_buf)
+      gate_buf = Heap.alloc_slice[F32](lw.attn_gate.rows)
+      run_linear(qpool, mode, lw.attn_gate, xb.ptr, gate_buf.ptr, tgpu)
+    end
 
     if lw.bq.len == q_dim
       vec_add_inplace(q_buf.ptr, lw.bq.ptr, q_dim)
@@ -1162,21 +1226,49 @@ def forward_token(
       vec_add_inplace(v_pos, lw.bv.ptr, kv_dim)
     end
 
-    if cfg.rope_neox
-      apply_rope_neox(q_buf.ptr, k_pos, cfg.n_heads, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta)
-    else
-      apply_rope(q_buf.ptr, k_pos, cfg.n_heads, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta)
+    if cfg.use_weightless_qk_norm
+      qh: Usize = 0
+      while qh < cfg.n_heads
+        rmsnorm_noscale(&q_buf.ptr[qh * head_dim], &q_buf.ptr[qh * head_dim], head_dim, eps)
+        qh += 1
+      end
+      kh: Usize = 0
+      while kh < cfg.n_kv_heads
+        rmsnorm_noscale(&k_pos[kh * head_dim], &k_pos[kh * head_dim], head_dim, eps)
+        kh += 1
+      end
+    end
+
+    if lw.use_rope
+      if cfg.rope_neox
+        apply_rope_neox(q_buf.ptr, k_pos, cfg.n_heads, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta)
+      else
+        apply_rope(q_buf.ptr, k_pos, cfg.n_heads, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta)
+      end
     end
 
     layer_k = &k_cache.ptr[l * layer_kv_stride]
     layer_v = &v_cache.ptr[l * layer_kv_stride]
-    # Note: gqa_attention_decode expects q_buf output in xb[0..q_dim] (make sure xb has max(dim, q_dim))
-    gqa_attention_decode(q_buf.ptr, layer_k, layer_v, xb.ptr, cfg.n_heads, cfg.n_kv_heads, head_dim, pos + 1, scores.ptr)
+    win: Usize = 0
+    if lw.is_sliding and cfg.sliding_window > 0
+      win = cfg.sliding_window
+    end
+    # Note: gqa_attention_decode_window writes output into xb[0..q_dim] (xb has max(dim, q_dim))
+    gqa_attention_decode_window(q_buf.ptr, layer_k, layer_v, xb.ptr, cfg.n_heads, cfg.n_kv_heads, head_dim, pos + 1, win, attn_scale, scores.ptr)
+
+    if has_gate
+      sigmoid_gate_inplace(xb.ptr, gate_buf.ptr, cfg.n_heads, head_dim, lw.attn_gate.rows)
+    end
+    Heap.free_slice(gate_buf)
 
     run_linear(qpool, mode, lw.wo, xb.ptr, xb2.ptr, tgpu)
     vec_add_inplace(x_in, xb2.ptr, dim)
 
-    rmsnorm(x_in, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+    if cfg.rmsnorm_unit_offset
+      rmsnorm_unit_offset(x_in, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+    else
+      rmsnorm(x_in, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+    end
     run_linear(qpool, mode, lw.w1, xb.ptr, hb.ptr, tgpu)
     run_linear(qpool, mode, lw.w3, xb.ptr, hb2.ptr, tgpu)
     swiglu_inplace(hb.ptr, hb2.ptr, hidden_dim)
@@ -1186,8 +1278,13 @@ def forward_token(
     l += 1
   end
 
-  rmsnorm(x_in, out_norm.ptr, xb.ptr, dim, eps)
+  if cfg.rmsnorm_unit_offset
+    rmsnorm_unit_offset(x_in, out_norm.ptr, xb.ptr, dim, eps)
+  else
+    rmsnorm(x_in, out_norm.ptr, xb.ptr, dim, eps)
+  end
   run_linear(qpool, mode, lm_head, xb.ptr, logits.ptr, tgpu)
+  apply_logit_softcap_inplace(logits.ptr, cfg.vocab_size, cfg.output_multiplier, cfg.final_logit_softcapping)
 end
 
 def eval_one_model_mode(
@@ -1256,30 +1353,39 @@ def eval_one_model_mode(
     _ = attach_model_to_gpu(layers, lm_head, mode, tgpu)
   end
 
+  if cfg.max_seq == 0
+    return TransformerBenchReport.new(mode, w_bytes, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, false)
+  end
+  eff_prefill = prefill_toks
+  if eff_prefill >= cfg.max_seq
+    eff_prefill = cfg.max_seq - 1
+  end
+
   # Deterministic input embedding vector per token step
   rng = seed
   t0 = time.monotonic_ns()
   p: Usize = 0
-  while p < prefill_toks and p < cfg.max_seq
+  while p < eff_prefill
     fill_scaled_norm_weights(x, &rng, 0.02.to_f32)
     forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, p, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits, tgpu)
     p += 1
   end
   warmup_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
 
+  max_steps = cfg.max_seq - eff_prefill
   timed_steps = bench_toks
-  if prefill_toks + timed_steps > cfg.max_seq
-    timed_steps = cfg.max_seq - prefill_toks
-  end
   if timed_steps == 0
     timed_steps = 1
+  end
+  if timed_steps > max_steps
+    timed_steps = max_steps
   end
 
   b0 = time.monotonic_ns()
   s: Usize = 0
   while s < timed_steps
     fill_scaled_norm_weights(x, &rng, 0.02.to_f32)
-    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, prefill_toks + s, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits, tgpu)
+    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, eff_prefill + s, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits, tgpu)
     s += 1
   end
   decode_ns = time.monotonic_ns() - b0

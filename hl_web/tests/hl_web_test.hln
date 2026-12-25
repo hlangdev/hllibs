@@ -1567,3 +1567,199 @@ def test_cookie_rfc6265_gzip_ranges_and_app_serve_conn_http10() -> Void
     _ = srv.join()
   end
 end
+
+def test_serve_conn_hardening_chunk_amp_multipart_path_norm_and_cookies() -> Void
+  # 1. App.serve_conn rejects compound Transfer-Encoding, folds duplicate headers,
+  #    and enforces max_body_bytes on decoded length (not wire chunked length)
+  app = web.App.new()
+  app.post("/echo", fn(ctx: web.Context) -> web.WebResponse do
+    ck = ctx.header("cookie") ?? ""
+    web.text("body=#{ctx.body()}|ck=#{ck}")
+  end)
+  app.get("/ping", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("pong")
+  end)
+
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    err_gzip = AtomicCounter.new()
+    srv = thread.spawn(fn() -> Void do
+      match ln.accept()
+      when .ok(c1)
+        if result.is_err(app.serve_conn(c1, 4, 2000, 4096, 16))
+          _ = err_gzip.inc()
+        end
+        c1.close()
+      when .err(_)
+      end
+      match ln.accept()
+      when .ok(c2)
+        _ = app.serve_conn(c2, 4, 2000, 4096, 16)
+        c2.close()
+      when .err(_)
+      end
+      match ln.accept()
+      when .ok(c3)
+        _ = app.serve_conn(c3, 4, 2000, 4096, 16)
+        c3.close()
+      when .err(_)
+      end
+    end)
+
+    # 1a) Compound Transfer-Encoding: gzip, chunked rejected by App.serve_conn
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(c1)
+      defer c1.close()
+      _ = c1.write_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+      raw1 = read_all_from_stream(c1)
+      t.assert(!str.contains(raw1, "200 OK"), "App.serve_conn does not serve gzip, chunked")
+    when .err(e)
+      t.fail("c1 connect: #{e}")
+    end
+
+    # 1b) Duplicate Cookie folded with '; ' and Connection: close + Connection: foo closes connection
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(c2)
+      defer c2.close()
+      _ = c2.write_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: a=1\r\nCookie: b=2\r\nConnection: close\r\nConnection: foo\r\nContent-Length: 2\r\n\r\nokGET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+      raw2 = read_all_from_stream(c2)
+      t.assert(str.contains(raw2, "body=ok|ck=a=1; b=2"), "duplicate Cookie headers folded in App.serve_conn")
+      t.assert(str.contains(raw2, "Connection: close\r\n"), "duplicate Connection: close honored")
+      t.assert(!str.contains(raw2, "pong"), "connection closed before serving pipelined 2nd request")
+    when .err(e)
+      t.fail("c2 connect: #{e}")
+    end
+
+    # 1c) Valid 10-byte decoded chunked body (20 wire bytes) accepted when max_body_bytes = 16
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(c3)
+      defer c3.close()
+      _ = c3.write_str("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n")
+      raw3 = read_all_from_stream(c3)
+      t.assert(str.contains(raw3, "200 OK") and str.contains(raw3, "body=0123456789"), "10-byte decoded chunked body accepted under max_body_bytes=16")
+    when .err(e)
+      t.fail("c3 connect: #{e}")
+    end
+
+    _ = srv.join()
+    t.assert_eq(err_gzip.get(), 1, "App.serve_conn returned Err on gzip, chunked")
+  when .err(e)
+    t.fail("tcp_listen serve_conn test: #{e}")
+  end
+
+  # 2. BufferedConnReader rejects chunked extension amplification with 413
+  cfg = web.ServerConfig {
+    max_workers: 1,
+    read_timeout_ms: 2000,
+    write_timeout_ms: 2000,
+    keep_alive_max: 1,
+    max_header_bytes: 256,
+    max_body_bytes: 64,
+  }
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln2)
+    defer ln2.close()
+    port2 = ln2.local_port()
+    srv2 = thread.spawn(fn() -> Void do
+      match ln2.accept()
+      when .ok(c)
+        _ = web.serve_conn_with_config(app, c, cfg, nil)
+        c.close()
+      when .err(_)
+      end
+    end)
+    match net.tcp_connect("127.0.0.1", port2)
+    when .ok(c)
+      defer c.close()
+      ext = str.repeat("x", 240)
+      chunk = "1;#{ext}\r\nA\r\n"
+      wire = "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + str.repeat(chunk, 64) + "0\r\n\r\n"
+      _ = c.write_str(wire)
+      resp_amp = read_all_from_stream(c)
+      t.assert(str.contains(resp_amp, "HTTP/1.1 413 Payload Too Large"), "chunked extension amplification rejected with 413")
+    when .err(e)
+      t.fail("chunk amp connect: #{e}")
+    end
+    _ = srv2.join()
+  when .err(e)
+    t.fail("tcp_listen chunk amp: #{e}")
+  end
+
+  # 3. Repeated rapid ServerHandle.shutdown() cycles under threaded listener pool
+  sh_i: I64 = 0
+  while sh_i < 4
+    match net.tcp_listen("127.0.0.1", 0)
+    when .ok(ln_sh)
+      h = web.ServerHandle.new()
+      st = thread.spawn(fn() -> Void do
+        _ = web.serve_listener_threaded(app, ln_sh, cfg, h)
+      end)
+      time.sleep_ms(5)
+      h.shutdown()
+      h.shutdown()
+      _ = st.join()
+      ln_sh.close()
+    when .err(e)
+      t.fail("shutdown cycle listen: #{e}")
+    end
+    sh_i += 1
+  end
+  t.assert(true, "rapid ServerHandle.shutdown cycles joined cleanly")
+
+  # 4. parse_multipart preserves LF header boundary when body contains \r\n\r\n
+  mp_lf = "--b\nContent-Disposition: form-data; name=\"msg\"\n\nContent-Type: text/evil\r\n\r\nsecond\n--b--\n"
+  match web.parse_multipart("multipart/form-data; boundary=b", mp_lf)
+  when .ok(parts)
+    t.assert_eq(parts.len.to_i64, 1, "LF multipart part count")
+    t.assert_eq_str(parts[0].content_type, "text/plain", "body Content-Type cannot spoof part header")
+    t.assert_eq_str(parts[0].data, "Content-Type: text/evil\r\n\r\nsecond", "LF part body with CRLFCRLF intact")
+  when .err(e)
+    t.fail("LF multipart err: #{e}")
+  end
+
+  # 5. extract_multipart_boundary checks media type only
+  t.assert(web.extract_multipart_boundary("text/plain; note=\"multipart/\"; boundary=abc") == nil, "non-multipart media type rejected")
+
+  # 6. Path normalization keeps ctx.path() consistent across middleware, router, and static_dir
+  base = path.join(fs.temp_dir(), "hl_web_norm_test")
+  _ = fs.remove_all(base)
+  t.assert(fs.mkdir_all(base), "create norm static dir")
+  defer fs.remove_all(base)
+  t.assert(fs.write_file(path.join(base, "index.html"), "static-ok"), "write norm index.html")
+
+  app_sec = web.App.new()
+  app_sec.use(fn(ctx: web.Context, call_next: web.Next) -> web.WebResponse do
+    if ctx.path() == "/secret" or str.starts_with(ctx.path(), "/admin")
+      return web.text("denied", 403)
+    end
+    call_next(ctx)
+  end)
+  app_sec.get("/secret", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("TOP_SECRET")
+  end)
+  app_sec.get("/admin/panel", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("ADMIN_PANEL")
+  end)
+  app_sec.mount_static("/static", base)
+
+  t.assert_eq(app_sec.handle_request(web.make_request("GET", "/secret")).status.to_i64, 403, "/secret blocked")
+  t.assert_eq(app_sec.handle_request(web.make_request("GET", "//secret")).status.to_i64, 403, "//secret normalized and blocked")
+  t.assert_eq(app_sec.handle_request(web.make_request("GET", "/secret/")).status.to_i64, 403, "/secret/ normalized and blocked")
+  t.assert_eq(app_sec.handle_request(web.make_request("GET", "//admin///panel")).status.to_i64, 403, "//admin///panel normalized and blocked")
+  r_st = app_sec.handle_request(web.make_request("GET", "//static/index.html"))
+  t.assert_eq(r_st.status.to_i64, 200, "//static/index.html normalized and served")
+  t.assert_eq_str(r_st.body, "static-ok", "//static/index.html body")
+
+  # 7. sanitize_static_rel_path rejects drive-letter prefixes
+  t.assert(web.sanitize_static_rel_path("C:/Windows/win.ini") == nil, "drive-letter prefix rejected")
+  t.assert(web.sanitize_static_rel_path("./C:/Windows/win.ini") == nil, "dot-prefixed drive-letter rejected")
+  t.assert_eq_str(web.sanitize_static_rel_path("dir/file.txt") ?? "", "dir/file.txt", "normal relative path preserved")
+
+  # 8. format_set_cookie enforces strict RFC 6265 token characters in cookie names
+  t.assert_eq_str(web.format_set_cookie(web.default_cookie("bad:name", "v")), "", "format_set_cookie rejects ':' in name")
+  t.assert_eq_str(web.format_set_cookie(web.default_cookie("bad/name", "v")), "", "format_set_cookie rejects '/' in name")
+  t.assert_eq_str(web.format_set_cookie(web.default_cookie("bad(name", "v")), "", "format_set_cookie rejects '(' in name")
+  t.assert(str.starts_with(web.format_set_cookie(web.default_cookie("sess_1.a~!", "v")), "sess_1.a~!=v;"), "format_set_cookie accepts RFC 6265 token name")
+end

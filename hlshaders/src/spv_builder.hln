@@ -40,6 +40,8 @@ const glsl_fmax: U32 = 40
 const glsl_fclamp: U32 = 43
 const glsl_fmix: U32 = 46
 const glsl_length: U32 = 66
+# Core SPIR-V OpDot opcode (retained under glsl_dot for API compatibility;
+# use SpvBuilder.dot() directly, or pass to ext2() which lowers it to OpDot).
 const glsl_dot: U32 = 148
 
 class SpvBuilder
@@ -453,6 +455,9 @@ class SpvBuilder
   end
 
   def ext2(ty: U32, set_id: U32, inst: U32, a: U32, b: U32) -> U32
+    if inst == glsl_dot
+      return self.dot(ty, a, b)
+    end
     id = self.fresh()
     @code.push((7 << 16) | 12)
     @code.push(ty)

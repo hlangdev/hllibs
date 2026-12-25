@@ -626,6 +626,21 @@ end
 #   followed per tensor (in header order) by:
 #     [kind: u8 (0=raw, 1=HLT1, 2=Q8_0, 3=Q4_0, 4=Q8_K, 5=Q4_K, 6=Q8_K_REP, 7=Q4_K_REP)]
 #     + [payload_len: u64 LE] + payload_bytes
+priv class OptOutFile
+  file: File?
+
+  def initialize(@file: File? = nil)
+  end
+
+  def close() -> Void
+    f = @file
+    if f != nil
+      f.close()
+      @file = nil
+    end
+  end
+end
+
 def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String?, quant_mode: I32, threads: I32) -> Result[PackSafetensorsStats, String]
   if quant_mode < 0 or quant_mode > quant.gemv_mode_q4k_rep
     return Result[PackSafetensorsStats, String].err("unsupported quant_mode #{quant_mode}")
@@ -644,9 +659,12 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
   qpool = QuantPool.new(nw)
   defer qpool.shutdown()
 
+  out_holder = OptOutFile.new(nil)
+  defer out_holder.close()
   out_file: File? = nil
   if out_path != nil
     of = fs.open_create(out_path)?
+    out_holder.file = of
     out_file = of
     magic_hdr = Heap.alloc_slice[U8](12)
     magic_hdr[0] = hlts_magic0
@@ -654,8 +672,13 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
     magic_hdr[2] = hlts_magic2
     magic_hdr[3] = hlts_magic3
     plane.write_u64_le(magic_hdr.ptr, 4, hdr.hdr_len_u64)
-    _ = of.write_all(magic_hdr)?
+    w_hdr_res = of.write_all(magic_hdr)
     Heap.free_slice(magic_hdr)
+    match w_hdr_res
+    when .err(e)
+      return Result[PackSafetensorsStats, String].err(e)
+    when .ok(_)
+    end
     _ = of.write_all(hdr.hdr_buf)?
   end
 
@@ -682,9 +705,6 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
   while ti < summary.tensors.len
     t = summary.tensors[ti]
     if summary.data_offset < 0 or t.start_off < 0 or t.end_off < t.start_off or total_sz < summary.data_offset or t.end_off > total_sz - summary.data_offset
-      if out_file != nil
-        out_file.close()
-      end
       return Result[PackSafetensorsStats, String].err("invalid tensor bounds for #{t.name}")
     end
     blen = t.byte_len()
@@ -693,7 +713,7 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
     elem_b = float_dtype_elem_bytes(t.dtype)
     use_quant = false
     n_elems: Usize = 0
-    if quant_mode > 0 and elem_b > 0 and blen > 0
+    if quant_mode > 0 and elem_b > 0 and blen > 0 and (blen % elem_b) == 0
       n_elems = (blen / elem_b).to_usize
       if n_elems >= q_align and (n_elems % q_align) == 0
         use_quant = true
@@ -704,7 +724,12 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
       quant_cnt += 1
       quant_raw += blen
       raw_sl = Heap.alloc_slice[U8](u_len)
-      _ = f.read_exact_at(raw_sl, summary.data_offset + t.start_off)?
+      match f.read_exact_at(raw_sl, summary.data_offset + t.start_off)
+      when .err(e)
+        Heap.free_slice(raw_sl)
+        return Result[PackSafetensorsStats, String].err(e)
+      when .ok(_)
+      end
       crc.update(raw_sl)
 
       f32_sl = Heap.alloc_slice[F32](n_elems)
@@ -736,30 +761,42 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
           Heap.free_slice(q_out)
           Heap.free_slice(f32_sl)
           Heap.free_slice(raw_sl)
-          if out_file != nil
-            out_file.close()
-          end
           return Result[PackSafetensorsStats, String].err("quant verify failed on #{t.name} (cos=#{m.cosine_sim})")
         end
       end
 
+      Heap.free_slice(f32_sl)
+      Heap.free_slice(raw_sl)
       if out_file != nil
         rec_hdr[0] = (1 + quant_mode).to_u8
         plane.write_u64_le(rec_hdr.ptr, 1, q_bytes.to_u64)
-        _ = out_file.write_all(rec_hdr)?
+        match out_file.write_all(rec_hdr)
+        when .err(e)
+          Heap.free_slice(q_out)
+          return Result[PackSafetensorsStats, String].err(e)
+        when .ok(_)
+        end
         if q_bytes > 0
-          _ = out_file.write_all(q_out)?
+          match out_file.write_all(q_out)
+          when .err(e)
+            Heap.free_slice(q_out)
+            return Result[PackSafetensorsStats, String].err(e)
+          when .ok(_)
+          end
         end
       end
       Heap.free_slice(q_out)
-      Heap.free_slice(f32_sl)
-      Heap.free_slice(raw_sl)
     elsif t.dtype == "BF16"
       bf16_cnt += 1
       bf16_raw += blen
       raw_sl = Heap.alloc_slice[U8](u_len)
       if u_len > 0
-        _ = f.read_exact_at(raw_sl, summary.data_offset + t.start_off)?
+        match f.read_exact_at(raw_sl, summary.data_offset + t.start_off)
+        when .err(e)
+          Heap.free_slice(raw_sl)
+          return Result[PackSafetensorsStats, String].err(e)
+        when .ok(_)
+        end
         crc.update(raw_sl)
       end
 
@@ -776,43 +813,44 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
         when .err(e)
           Heap.free_slice(packed_sl)
           Heap.free_slice(raw_sl)
-          if out_file != nil
-            out_file.close()
-          end
           return Result[PackSafetensorsStats, String].err("verify failed on #{t.name}: #{e}")
         when .ok(dec)
           if dec.len != u_len
             Heap.free_slice(dec)
             Heap.free_slice(packed_sl)
             Heap.free_slice(raw_sl)
-            if out_file != nil
-              out_file.close()
-            end
             return Result[PackSafetensorsStats, String].err("verify length mismatch on #{t.name}")
           end
           if u_len > 0 and plane.hlt_memcmp(dec.ptr, raw_sl.ptr, u_len) != 0
             Heap.free_slice(dec)
             Heap.free_slice(packed_sl)
             Heap.free_slice(raw_sl)
-            if out_file != nil
-              out_file.close()
-            end
             return Result[PackSafetensorsStats, String].err("verify mismatch on #{t.name}")
           end
           Heap.free_slice(dec)
         end
       end
 
+      Heap.free_slice(raw_sl)
       if out_file != nil
         rec_hdr[0] = hlts_kind_hlt1
         plane.write_u64_le(rec_hdr.ptr, 1, packed_sl.len.to_u64)
-        _ = out_file.write_all(rec_hdr)?
+        match out_file.write_all(rec_hdr)
+        when .err(e)
+          Heap.free_slice(packed_sl)
+          return Result[PackSafetensorsStats, String].err(e)
+        when .ok(_)
+        end
         if packed_sl.len > 0
-          _ = out_file.write_all(packed_sl)?
+          match out_file.write_all(packed_sl)
+          when .err(e)
+            Heap.free_slice(packed_sl)
+            return Result[PackSafetensorsStats, String].err(e)
+          when .ok(_)
+          end
         end
       end
       Heap.free_slice(packed_sl)
-      Heap.free_slice(raw_sl)
     else
       other_cnt += 1
       other_raw += blen
@@ -826,9 +864,7 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
     ti += 1
   end
 
-  if out_file != nil
-    out_file.close()
-  end
+  out_holder.close()
 
   Result[PackSafetensorsStats, String].ok(PackSafetensorsStats.new(
       summary.tensors.len,
@@ -964,7 +1000,12 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
       hlt1_cnt += 1
       p_sl = Heap.alloc_slice[U8](payload_len_u64.to_usize)
       if payload_len_i64 > 0
-        _ = in_f.read_exact_at(p_sl, cur_off)?
+        match in_f.read_exact_at(p_sl, cur_off)
+        when .err(e)
+          Heap.free_slice(p_sl)
+          return Result[UnpackSafetensorsStats, String].err(e)
+        when .ok(_)
+        end
       end
       u0 = time.monotonic_ns()
       dec_res = pool.hlt1_unpack_slice(p_sl)
@@ -980,7 +1021,12 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
         end
         crc.update(dec)
         if dec.len > 0
-          _ = out_f.write_all_at(dec, dst_off)?
+          match out_f.write_all_at(dec, dst_off)
+          when .err(e)
+            Heap.free_slice(dec)
+            return Result[UnpackSafetensorsStats, String].err(e)
+          when .ok(_)
+          end
         end
         restored_bytes += dec.len.to_i64
         Heap.free_slice(dec)
@@ -994,13 +1040,22 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
         return Result[UnpackSafetensorsStats, String].err("incompatible target dtype '#{t.dtype}' for quantized record #{t.name}")
       end
       n_elems = (expected_blen / elem_b).to_usize
+      q_align = quant_elem_alignment(qmode)
+      if q_align == 0 or n_elems < q_align or (n_elems % q_align) != 0
+        return Result[UnpackSafetensorsStats, String].err("quantized element count (#{n_elems}) not aligned to block size #{q_align} on #{t.name}")
+      end
       exp_q_bytes = quant_byte_len(qmode, n_elems)
       if payload_len_u64 != exp_q_bytes.to_u64
         return Result[UnpackSafetensorsStats, String].err("quantized payload size mismatch on #{t.name}")
       end
       q_sl = Heap.alloc_slice[U8](exp_q_bytes)
       if payload_len_i64 > 0
-        _ = in_f.read_exact_at(q_sl, cur_off)?
+        match in_f.read_exact_at(q_sl, cur_off)
+        when .err(e)
+          Heap.free_slice(q_sl)
+          return Result[UnpackSafetensorsStats, String].err(e)
+        when .ok(_)
+        end
       end
       f32_sl = Heap.alloc_slice[F32](n_elems)
       out_sl = Heap.alloc_slice[U8](expected_blen.to_usize)
@@ -1011,7 +1066,12 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
       Heap.free_slice(f32_sl)
       Heap.free_slice(q_sl)
       crc.update(out_sl)
-      _ = out_f.write_all_at(out_sl, dst_off)?
+      match out_f.write_all_at(out_sl, dst_off)
+      when .err(e)
+        Heap.free_slice(out_sl)
+        return Result[UnpackSafetensorsStats, String].err(e)
+      when .ok(_)
+      end
       restored_bytes += expected_blen
       Heap.free_slice(out_sl)
       cur_off += payload_len_i64

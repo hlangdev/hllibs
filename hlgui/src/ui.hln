@@ -648,6 +648,7 @@ class Ui
   deferred_tooltips: Array[wx.DeferredTooltip]
   open_menu_id: String
   open_menu_width: I32
+  open_menu_height: I32
   in_menu_bar: Bool
   in_menu_group: Bool
   menu_group_x: I32
@@ -704,6 +705,7 @@ class Ui
     @deferred_tooltips = Array[wx.DeferredTooltip].new()
     @open_menu_id = ""
     @open_menu_width = 160
+    @open_menu_height = 0
     @in_menu_bar = false
     @in_menu_group = false
     @menu_group_x = 0
@@ -829,12 +831,23 @@ class Ui
     cur = self.current_clip()
     inter = rect_intersect(cur, r)
     @clip_stack.push(inter)
-    canvas_push_clip(&@canvas, inter)
+    if @canvas.clip_depth < 16
+      canvas_push_clip(&@canvas, inter)
+    else
+      @canvas.clip_stack[15] = inter
+    end
   end
 
   def pop_clip() -> Void
     if @clip_stack.len > 1
+      was_over = @clip_stack.len > 16
       _ = @clip_stack.pop()
+      if was_over
+        if @canvas.clip_depth >= 16
+          @canvas.clip_stack[15] = @clip_stack[@clip_stack.len - 1]
+        end
+        return
+      end
     end
     canvas_pop_clip(&@canvas)
   end
@@ -1033,7 +1046,15 @@ class Ui
 
     canvas_clear_gradient(&@canvas, @theme.bg, @theme.bg_bottom)
     pad: I32 = self.scaled_i32(22)
-    root = Rect.new(pad, pad, @canvas.width - pad * 2, @canvas.height - pad * 2)
+    root_w = @canvas.width - pad * 2
+    root_h = @canvas.height - pad * 2
+    if root_w < 0
+      root_w = 0
+    end
+    if root_h < 0
+      root_h = 0
+    end
+    root = Rect.new(pad, pad, root_w, root_h)
     @layouts.push(LayoutFrame.new(root, self.scaled_i32(12), LayoutDir.vertical))
   end
 
@@ -1227,11 +1248,11 @@ class Ui
     sb_reserve: I32 = 12
     inner_w = vp.w - pad * 2 - sb_reserve
     inner_h = vp.h - pad * 2
-    if inner_w < 16
-      inner_w = 16
+    if inner_w < 0
+      inner_w = 0
     end
-    if inner_h < 16
-      inner_h = 16
+    if inner_h < 0
+      inner_h = 0
     end
     inner = Rect.new(vp.x + pad, vp.y + pad, inner_w, inner_h)
 
@@ -1552,7 +1573,8 @@ class Ui
       menu_r = Rect.new(box.x, menu_y, box.w, menu_h)
 
       hov_idx: I32 = -1
-      if !@prev_modal_open and rect_contains(menu_r, @input.mouse_x, @input.mouse_y)
+      modal_allows = !@prev_modal_open or @in_modal
+      if modal_allows and rect_contains(menu_r, @input.mouse_x, @input.mouse_y)
         @cursor_hint = CursorShape.pointer
         rel = @input.mouse_y - (menu_r.y + 4)
         if rel >= 0
@@ -1563,7 +1585,7 @@ class Ui
         end
       end
 
-      if !@prev_modal_open
+      if modal_allows
         if @input.escape_pressed or @input.key_escape
           @open_combo_id = ""
           is_open = false
@@ -1658,10 +1680,11 @@ class Ui
     if items.len == 0
       return -1
     end
-    if @input.right_pressed and !@modal_open and !@prev_modal_open and rect_contains(target, @input.mouse_x, @input.mouse_y) and rect_contains(self.current_clip(), @input.mouse_x, @input.mouse_y)
+    if @input.right_pressed and (@in_modal or (!@modal_open and !@prev_modal_open)) and rect_contains(target, @input.mouse_x, @input.mouse_y) and rect_contains(self.current_clip(), @input.mouse_x, @input.mouse_y)
       @open_ctx_id = id
       @open_combo_id = ""
       @open_menu_id = ""
+      @open_menu_height = 0
       @ctx_x = @input.mouse_x
       @ctx_y = @input.mouse_y
     end
@@ -1698,7 +1721,8 @@ class Ui
     mr = Rect.new(mx, my, max_w, menu_h)
 
     hov_idx: I32 = -1
-    if !@prev_modal_open and rect_contains(mr, @input.mouse_x, @input.mouse_y)
+    modal_allows = !@prev_modal_open or @in_modal
+    if modal_allows and rect_contains(mr, @input.mouse_x, @input.mouse_y)
       @cursor_hint = CursorShape.pointer
       rel = @input.mouse_y - (mr.y + 4)
       if rel >= 0
@@ -1709,7 +1733,7 @@ class Ui
       end
     end
 
-    if !@prev_modal_open
+    if modal_allows
       if @input.escape_pressed or @input.key_escape
         @open_ctx_id = ""
         return -1
@@ -1759,37 +1783,48 @@ class Ui
     if dlg_w > @canvas.width - 48
       dlg_w = @canvas.width - 48
     end
+    if dlg_w < 0
+      dlg_w = 0
+    end
     dlg_h: I32 = 280
     if dlg_h > @canvas.height - 48
       dlg_h = @canvas.height - 48
+    end
+    if dlg_h < 0
+      dlg_h = 0
     end
     dlg_x = (@canvas.width - dlg_w) / 2
     dlg_y = (@canvas.height - dlg_h) / 2
     dlg = Rect.new(dlg_x, dlg_y, dlg_w, dlg_h)
 
-    canvas_fill_shadow(&@canvas, dlg, 12, 16, 6, @theme.shadow)
-    canvas_fill_rounded_gradient(
-      &@canvas, dlg, 12,
-      @theme.panel_header_bg, @theme.panel_bg,
-      false, 1, @theme.accent, @theme.panel_highlight
-    )
+    if dlg.w > 0 and dlg.h > 0
+      canvas_fill_shadow(&@canvas, dlg, 12, 16, 6, @theme.shadow)
+      canvas_fill_rounded_gradient(
+        &@canvas, dlg, 12,
+        @theme.panel_header_bg, @theme.panel_bg,
+        false, 1, @theme.accent, @theme.panel_highlight
+      )
+    end
 
     # Title bar and close button
     pad: I32 = 16
-    canvas_draw_text_px(&@canvas, dlg.x + pad, dlg.y + 14, title, 16, true, @theme.text)
-    close_r = Rect.new(dlg.x + dlg.w - pad - 26, dlg.y + 10, 26, 26)
-    close_hov = rect_contains(close_r, @input.mouse_x, @input.mouse_y)
-    if close_hov
-      @cursor_hint = CursorShape.pointer
+    close_hov = false
+    if dlg.w > pad * 2 and dlg.h > 36
+      canvas_draw_text_px(&@canvas, dlg.x + pad, dlg.y + 14, title, 16, true, @theme.text)
+      close_r = Rect.new(dlg.x + dlg.w - pad - 26, dlg.y + 10, 26, 26)
+      close_hov = rect_contains(close_r, @input.mouse_x, @input.mouse_y)
+      if close_hov
+        @cursor_hint = CursorShape.pointer
+      end
+      close_bg = @theme.surface
+      if close_hov
+        close_bg = @theme.danger
+      end
+      canvas_fill_rounded_rect(&@canvas, close_r, 6, close_bg, 1, @theme.panel_border)
+      xw = canvas_measure_text_px(&@canvas, "X", 12, true)
+      xh = canvas_text_height_px(&@canvas, 12, true)
+      canvas_draw_text_px(&@canvas, close_r.x + (close_r.w - xw) / 2, close_r.y + (close_r.h - xh) / 2 + 1, "X", 12, true, @theme.text)
     end
-    close_bg = @theme.surface
-    if close_hov
-      close_bg = @theme.danger
-    end
-    canvas_fill_rounded_rect(&@canvas, close_r, 6, close_bg, 1, @theme.panel_border)
-    xw = canvas_measure_text_px(&@canvas, "X", 12, true)
-    xh = canvas_text_height_px(&@canvas, 12, true)
-    canvas_draw_text_px(&@canvas, close_r.x + (close_r.w - xw) / 2, close_r.y + (close_r.h - xh) / 2 + 1, "X", 12, true, @theme.text)
 
     if @input.escape_pressed or @input.key_escape
       still_open = false
@@ -1801,9 +1836,19 @@ class Ui
     end
 
     sep_y = dlg.y + 44
-    canvas_fill_rect(&@canvas, Rect.new(dlg.x + pad, sep_y, dlg.w - pad * 2, 1), @theme.panel_border)
+    inner_w = dlg.w - pad * 2
+    if inner_w < 0
+      inner_w = 0
+    end
+    inner_h = dlg.h - 44 - 12 - pad
+    if inner_h < 0
+      inner_h = 0
+    end
+    if inner_w > 0 and dlg.h > 45
+      canvas_fill_rect(&@canvas, Rect.new(dlg.x + pad, sep_y, inner_w, 1), @theme.panel_border)
+    end
 
-    inner = Rect.new(dlg.x + pad, sep_y + 12, dlg.w - pad * 2, dlg.h - 44 - 12 - pad)
+    inner = Rect.new(dlg.x + pad, sep_y + 12, inner_w, inner_h)
     self.push_clip(inner)
     @layouts.push(LayoutFrame.new(inner, 10, LayoutDir.vertical))
     @in_modal = true
@@ -2144,16 +2189,24 @@ class Ui
     id = self.alloc_widget_id()
     self.register_focusable(id)
     r = self.allocate(0, 40)
+    lo = min_v
+    hi = max_v
+    if !wx.is_finite_f32(lo)
+      lo = 0.0.to_f32
+    end
+    if !wx.is_finite_f32(hi) or hi < lo
+      hi = lo
+    end
     val = value
-    if val < min_v
-      val = min_v
-    elsif val > max_v
-      val = max_v
+    if val != val or val < lo
+      val = lo
+    elsif val > hi
+      val = hi
     end
 
     track = Rect.new(r.x, r.y + 22, r.w, 10)
     hit = Rect.new(track.x - 8, track.y - 10, track.w + 16, track.h + 20)
-    hovered = self.is_hovered(hit)
+    hovered = track.w > 0 and self.is_hovered(hit)
     if hovered or @active_id == id
       @cursor_hint = CursorShape.pointer
     end
@@ -2168,10 +2221,15 @@ class Ui
       elsif t > 1.0.to_f32
         t = 1.0.to_f32
       end
-      val = min_v + (max_v - min_v) * t
+      val = lo + (hi - lo) * t
     end
 
-    pct_i = (val + 0.5.to_f32).to_i32
+    pct_i: I32 = 0
+    if val >= 0.0.to_f32
+      pct_i = (val + 0.5.to_f32).to_i32
+    else
+      pct_i = (val - 0.5.to_f32).to_i32
+    end
     val_str = "#{pct_i}"
     canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 13, false, @theme.text)
     vw = canvas_measure_text_px(&@canvas, val_str, 13, true)
@@ -2180,26 +2238,36 @@ class Ui
     canvas_fill_rounded_rect(&@canvas, track, 5, @theme.input_bg, 1, @theme.panel_border)
 
     frac: F32 = 0.0.to_f32
-    if max_v > min_v
-      frac = (val - min_v) / (max_v - min_v)
+    if hi > lo
+      frac = (val - lo) / (hi - lo)
+      if frac != frac or frac < 0.0.to_f32
+        frac = 0.0.to_f32
+      elsif frac > 1.0.to_f32
+        frac = 1.0.to_f32
+      end
     end
-    fill_w = (track.w.to_f32 * frac + 0.5.to_f32).to_i32
+    fill_w: I32 = 0
+    if track.w > 0
+      fill_w = (track.w.to_f32 * frac + 0.5.to_f32).to_i32
+    end
     if fill_w > 0
       canvas_fill_rounded_gradient(&@canvas, Rect.new(track.x, track.y, fill_w, track.h), 5, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 50))
     end
-    knob_x = track.x + fill_w
-    knob_y = track.y + track.h / 2
-    if hovered or @active_id == id or @focused_id == id
-      canvas_fill_circle(&@canvas, knob_x, knob_y, 12, color_with_alpha(@theme.accent, 65))
+    if track.w > 0
+      knob_x = track.x + fill_w
+      knob_y = track.y + track.h / 2
+      if hovered or @active_id == id or @focused_id == id
+        canvas_fill_circle(&@canvas, knob_x, knob_y, 12, color_with_alpha(@theme.accent, 65))
+      end
+      canvas_fill_circle(&@canvas, knob_x, knob_y, 8, rgb(255, 255, 255))
+      canvas_fill_circle(&@canvas, knob_x, knob_y, 4, @theme.accent)
     end
-    canvas_fill_circle(&@canvas, knob_x, knob_y, 8, rgb(255, 255, 255))
-    canvas_fill_circle(&@canvas, knob_x, knob_y, 4, @theme.accent)
     val
   end
 
   def progress_bar(label_text: String, fraction: F32) -> Void
     f = fraction
-    if f < 0.0.to_f32
+    if !(f >= 0.0.to_f32)
       f = 0.0.to_f32
     elsif f > 1.0.to_f32
       f = 1.0.to_f32
@@ -2213,7 +2281,10 @@ class Ui
 
     bar = Rect.new(r.x, r.y + 18, r.w, 14)
     canvas_fill_rounded_rect(&@canvas, bar, 7, @theme.input_bg, 1, @theme.panel_border)
-    fw = (bar.w.to_f32 * f + 0.5.to_f32).to_i32
+    fw: I32 = 0
+    if bar.w > 0
+      fw = (bar.w.to_f32 * f + 0.5.to_f32).to_i32
+    end
     if fw > 0
       canvas_fill_rounded_gradient(&@canvas, Rect.new(bar.x, bar.y, fw, bar.h), 7, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 65))
     end
@@ -3669,16 +3740,23 @@ class Ui
     gutter_w: I32 = 0
     if show_line_numbers
       gutter_w = self.scaled_i32(40)
+      if box.w > 4
+        if gutter_w > box.w - 4
+          gutter_w = box.w - 4
+        end
+      else
+        gutter_w = 0
+      end
     end
     text_x = box.x + gutter_w + 8
     text_y = box.y + 6
     text_w = box.w - gutter_w - 22
     text_h = box.h - 12
-    if text_w < 16
-      text_w = 16
+    if text_w < 0
+      text_w = 0
     end
-    if text_h < line_h
-      text_h = line_h
+    if text_h < 0
+      text_h = 0
     end
     text_area = Rect.new(text_x, text_y, text_w, text_h)
 
@@ -3965,7 +4043,7 @@ class Ui
     cur_line = wx.ml_pos_to_line_idx(spans, st.cursor)
 
     # Keep cursor line visible when focused
-    if focused and (@input.enter_pressed or @input.key_enter or @input.key_up or @input.key_down or @input.typed_chars.len > 0)
+    if focused and text_h > 0 and (@input.enter_pressed or @input.key_enter or @input.key_up or @input.key_down or @input.typed_chars.len > 0)
       cy_rel = cur_line.to_i32 * line_h
       if cy_rel < st.scroll_y
         st.scroll_y = cy_rel
@@ -3996,7 +4074,7 @@ class Ui
     canvas_fill_rounded_rect(&@canvas, box, 8, @theme.input_bg, bw, border)
 
     # Optional line-number gutter
-    if show_line_numbers
+    if show_line_numbers and gutter_w > 2 and box.h > 4
       gutter_r = Rect.new(box.x + 2, box.y + 2, gutter_w - 2, box.h - 4)
       self.push_clip(gutter_r)
       canvas_fill_rect(&@canvas, gutter_r, @theme.panel_header_bg)
@@ -4120,14 +4198,17 @@ class Ui
 
     is_open = (@open_menu_id == title)
     just_opened = false
+    modal_allows = !@prev_modal_open or @in_modal
 
     # Smooth hover switch across menus in the same bar when another menu is open
-    if !is_open and @open_menu_id.len > 0 and @in_menu_bar and hovered_btn and !@prev_modal_open
+    if !is_open and @open_menu_id.len > 0 and @in_menu_bar and hovered_btn and modal_allows
       @open_menu_id = title
+      @open_menu_height = 0
       is_open = true
       just_opened = true
-    elsif !is_open and hovered_btn and @input.mouse_pressed and !@prev_modal_open
+    elsif !is_open and hovered_btn and @input.mouse_pressed and modal_allows
       @open_menu_id = title
+      @open_menu_height = 0
       @open_combo_id = ""
       @open_ctx_id = ""
       @focused_id = wid
@@ -4189,7 +4270,7 @@ class Ui
       mr = Rect.new(mx, my, max_w, menu_h)
 
       hov_idx: I32 = -1
-      if !@prev_modal_open and rect_contains(mr, @input.mouse_x, @input.mouse_y)
+      if modal_allows and rect_contains(mr, @input.mouse_x, @input.mouse_y)
         @cursor_hint = CursorShape.pointer
         rel = @input.mouse_y - (mr.y + 4)
         if rel >= 0
@@ -4200,17 +4281,20 @@ class Ui
         end
       end
 
-      if !just_opened and !@prev_modal_open
+      if !just_opened and modal_allows
         if @input.escape_pressed or @input.key_escape
           @open_menu_id = ""
+          @open_menu_height = 0
           is_open = false
         elsif @input.mouse_pressed
           if hov_idx >= 0
             picked = hov_idx
             @open_menu_id = ""
+            @open_menu_height = 0
             is_open = false
           else
             @open_menu_id = ""
+            @open_menu_height = 0
             is_open = false
           end
         end
@@ -4251,12 +4335,17 @@ class Ui
 
     is_open = (@open_menu_id == title)
     just_opened = false
-    if !is_open and @open_menu_id.len > 0 and @in_menu_bar and hovered_btn and !@prev_modal_open
+    modal_allows = !@prev_modal_open or @in_modal
+    if !is_open and @open_menu_id.len > 0 and @in_menu_bar and hovered_btn and modal_allows
       @open_menu_id = title
+      @open_menu_width = 160
+      @open_menu_height = 0
       is_open = true
       just_opened = true
-    elsif !is_open and hovered_btn and @input.mouse_pressed and !@prev_modal_open
+    elsif !is_open and hovered_btn and @input.mouse_pressed and modal_allows
       @open_menu_id = title
+      @open_menu_width = 160
+      @open_menu_height = 0
       @open_combo_id = ""
       @open_ctx_id = ""
       @focused_id = wid
@@ -4283,6 +4372,28 @@ class Ui
       end
       if mx < gm_x
         mx = gm_x
+      end
+      if @open_menu_height > 0
+        mh = @open_menu_height
+        if @canvas.height > 0 and mh > @canvas.height
+          mh = @canvas.height
+        end
+        gm_y: I32 = 4
+        if @canvas.height < mh + 8
+          gm_y = 0
+        end
+        gmax_y = @canvas.height - mh - gm_y
+        if my > gmax_y
+          above_y = btn.y - mh - 4
+          if above_y >= gm_y and above_y <= gmax_y
+            my = above_y
+          else
+            my = gmax_y
+          end
+        end
+        if my < gm_y
+          my = gm_y
+        end
       end
       @in_menu_group = true
       @menu_group_x = mx
@@ -4312,6 +4423,7 @@ class Ui
       if menu_h < 32
         menu_h = 32
       end
+      @open_menu_height = menu_h
       if @canvas.width > 0 and max_w > @canvas.width
         max_w = @canvas.width
       end
@@ -4326,6 +4438,8 @@ class Ui
       if @canvas.height < menu_h + 8
         margin_y = 0
       end
+      mx = btn.x
+      my = btn.y + btn.h + 4
       max_x = @canvas.width - max_w - margin_x
       max_y = @canvas.height - menu_h - margin_y
       if mx > max_x
@@ -4347,15 +4461,29 @@ class Ui
       end
       mr = Rect.new(mx, my, max_w, menu_h)
 
+      if @menu_group_hov < 0 and modal_allows and rect_contains(mr, @input.mouse_x, @input.mouse_y)
+        rel_h = @input.mouse_y - (mr.y + 4)
+        if rel_h >= 0
+          cand_h = rel_h / item_h
+          if cand_h >= 0 and cand_h < @menu_group_items.len.to_i32
+            @menu_group_hov = cand_h
+            @cursor_hint = CursorShape.pointer
+          end
+        end
+      end
+
       if @menu_group_consumed
         @open_menu_id = ""
+        @open_menu_height = 0
         is_open = false
-      elsif !just_opened and !@prev_modal_open
+      elsif !just_opened and modal_allows
         if @input.escape_pressed or @input.key_escape
           @open_menu_id = ""
+          @open_menu_height = 0
           is_open = false
         elsif @input.mouse_pressed
           @open_menu_id = ""
+          @open_menu_height = 0
           is_open = false
         end
       end
@@ -4392,7 +4520,7 @@ class Ui
       @menu_group_items.push(disp)
       item_h: I32 = 28
       ir = Rect.new(@menu_group_x + 4, @menu_group_y + 4 + idx * item_h, @menu_group_w - 8, item_h - 2)
-      if !@prev_modal_open and rect_contains(ir, @input.mouse_x, @input.mouse_y)
+      if (!@prev_modal_open or @in_modal) and rect_contains(ir, @input.mouse_x, @input.mouse_y)
         @menu_group_hov = idx
         @cursor_hint = CursorShape.pointer
         if !@menu_group_just_opened and @input.mouse_pressed and !@menu_group_consumed
@@ -5222,10 +5350,24 @@ class Ui
     clicked_idx
   end
 
+  priv def stable_string_widget_id(id: String) -> U32
+    if id.len == 0
+      return self.alloc_widget_id()
+    end
+    h: U32 = 2166136261.to_u32
+    i: Usize = 0
+    while i < id.len
+      h = (h ^ id[i].to_u32) * 16777619.to_u32
+      i += 1
+    end
+    # Reserve top bit so hashed string IDs never collide with sequential alloc_widget_id() IDs.
+    0x80000000.to_u32 | (h & 0x7FFFFFFF.to_u32)
+  end
+
   def search_input(id: String, value: String, placeholder: String) -> String
-    _ = id
-    wid = self.alloc_widget_id()
+    wid = self.stable_string_widget_id(id)
     self.register_focusable(wid)
+    fpx = self.scaled_i32(13)
 
     lf = self.current_layout()
     alloc_w: I32 = 0
@@ -5285,8 +5427,8 @@ class Ui
         best_pos: Usize = out.len
         while pos < out.len
           nxt = ui_utf8_next_char(out, pos)
-          w_cur = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, pos), 13, false)
-          w_nxt = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, nxt), 13, false)
+          w_cur = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, pos), fpx, false)
+          w_nxt = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, nxt), fpx, false)
           mid = (w_cur + w_nxt) / 2
           if rel_x <= mid
             best_pos = pos
@@ -5492,7 +5634,6 @@ class Ui
     clip_w = box.w - icon_reserve - right_reserve
     if clip_w > 4
       self.push_clip(Rect.new(box.x + icon_reserve, box.y + 4, clip_w, box.h - 8))
-      fpx = self.scaled_i32(13)
       th = canvas_text_height_px(&@canvas, fpx, false)
       ty = box.y + (box.h - th) / 2 + 1
 

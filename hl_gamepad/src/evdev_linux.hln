@@ -513,6 +513,17 @@ def evdev_open_index(index: Usize, read_write: Bool = false) -> Result[EvdevDevi
     ))
 end
 
+def evdev_has_abs(fd: I32, abs_code: U16) -> Bool
+  if fd < 0
+    return false
+  end
+  abs_bits = StaticArray[U8, 8].zero()
+  if os_ev_ioctl(fd, eviocgbit(ev_abs, 8).to_u64, bitcast[Ptr[Void]?](&abs_bits[0])) < 0
+    return false
+  end
+  ev_test_bit(abs_bits.as_slice, abs_code.to_usize)
+end
+
 def evdev_close_fd(fd: I32) -> Void
   if fd >= 0
     _ = os_ev_close(fd)
@@ -525,13 +536,18 @@ def evdev_read_events(fd: I32, max_events: Usize = 64) -> Result[Array[EvdevInpu
     return Result[Array[EvdevInputEvent], String].err("invalid evdev descriptor")
   end
   buf = StaticArray[U8, 1536].zero()
-  cap_ev = max_events
-  if cap_ev == 0 or cap_ev > 64
-    cap_ev = 64
+  total_cap = max_events
+  if total_cap == 0
+    total_cap = 64
   end
-  req_bytes = cap_ev * 24
 
-  while true
+  while out.len < total_cap
+    rem = total_cap - out.len
+    chunk = rem
+    if chunk > 64
+      chunk = 64
+    end
+    req_bytes = chunk * 24
     n = os_ev_read(fd, &buf[0], req_bytes)
     if n < 0
       err = os_ev_errno_val()
@@ -554,7 +570,7 @@ def evdev_read_events(fd: I32, max_events: Usize = 64) -> Result[Array[EvdevInpu
       out.push(ev)
       i += 1
     end
-    if cnt < cap_ev
+    if cnt < chunk
       break
     end
   end

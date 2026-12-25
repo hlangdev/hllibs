@@ -1345,6 +1345,9 @@ def pack_hlg1_from_bf16(raw_bf16: Ptr[U8], rows: Usize, cols: Usize) -> Slice[U8
 
   payload_base: Usize = 8 + n_sb
   total_words = payload_base + payload_words
+  if total_words > 0x3FFFFFFF.to_usize
+    return Heap.alloc_slice[U8](0)
+  end
   out = Heap.alloc_slice[U8](total_words * 4)
   _ = plane.hlt_memset(out.ptr, 0, out.len)
 
@@ -1471,6 +1474,80 @@ def pack_hlg1_from_f32(src_f32: Ptr[F32], rows: Usize, cols: Usize) -> Slice[U8]
 end
 
 @[nogc]
+def validate_hlg1_stream(hlg_bytes: Ptr[U8], byte_len: Usize, n_elems: Usize) -> Bool
+  if n_elems == 0
+    return true
+  end
+  if (n_elems & 255) != 0
+    return false
+  end
+  if byte_len > 0 and byte_len < 32
+    return false
+  end
+  if plane.read_u32_le(hlg_bytes, 0) != hlg1_magic
+    return false
+  end
+  n_sb = n_elems >> 8
+  if plane.read_u32_le(hlg_bytes, 4).to_usize != n_sb
+    return false
+  end
+  min_hdr_bytes = (8 + n_sb) * 4
+  total_words = plane.read_u32_le(hlg_bytes, 12).to_usize
+  total_bytes = total_words * 4
+  if total_bytes < min_hdr_bytes
+    return false
+  end
+  if byte_len > 0 and total_bytes > byte_len
+    return false
+  end
+
+  sb: Usize = 0
+  while sb < n_sb
+    desc = plane.read_u32_le(hlg_bytes, (8 + sb) * 4)
+    m = (desc >> 30) & 3
+    p_byte = (desc & 0x3FFFFFFF.to_u32).to_usize * 4
+    if m == hlg1_sb_raw
+      if p_byte > total_bytes or total_bytes - p_byte < 512
+        return false
+      end
+    elsif m == hlg1_sb_pal2
+      if p_byte > total_bytes or total_bytes - p_byte < 328
+        return false
+      end
+      g: Usize = 0
+      while g < 8
+        p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
+        p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8 + 4)
+        esc_cnt = popcount_u32(p0 & p1).to_usize
+        esc_start = hlg_bytes[p_byte + 320 + g].to_usize
+        if esc_cnt > 0 and (esc_start + esc_cnt > total_bytes - (p_byte + 328))
+          return false
+        end
+        g += 1
+      end
+    elsif m == hlg1_sb_pal3
+      if p_byte > total_bytes or total_bytes - p_byte < 360
+        return false
+      end
+      g: Usize = 0
+      while g < 8
+        p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
+        p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 4)
+        p2 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 8)
+        esc_cnt = popcount_u32(p0 & p1 & p2).to_usize
+        esc_start = hlg_bytes[p_byte + 352 + g].to_usize
+        if esc_cnt > 0 and (esc_start + esc_cnt > total_bytes - (p_byte + 360))
+          return false
+        end
+        g += 1
+      end
+    end
+    sb += 1
+  end
+  true
+end
+
+@[nogc]
 def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -> Bool
   if n_elems == 0
     return true
@@ -1486,6 +1563,9 @@ def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -
     return false
   end
   total_bytes = plane.read_u32_le(hlg_bytes, 12).to_usize * 4
+  if total_bytes < (8 + n_sb) * 4
+    return false
+  end
 
   sb: Usize = 0
   while sb < n_sb
@@ -1497,12 +1577,12 @@ def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -
     if m == hlg1_sb_zero
       _ = plane.hlt_memset(&dst_bf16[dst_b], 0, 512)
     elsif m == hlg1_sb_raw
-      if p_byte + 512 > total_bytes
+      if p_byte > total_bytes or total_bytes - p_byte < 512
         return false
       end
       _ = plane.hlt_memcpy(&dst_bf16[dst_b], &hlg_bytes[p_byte], 512)
     elsif m == hlg1_sb_pal2
-      if p_byte + 328 > total_bytes
+      if p_byte > total_bytes or total_bytes - p_byte < 328
         return false
       end
       g: Usize = 0
@@ -1517,6 +1597,9 @@ def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -
           c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
           ex: U32 = 0
           if c == 3
+            if esc_idx >= total_bytes - (p_byte + 328)
+              return false
+            end
             ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
             esc_idx += 1
           else
@@ -1528,7 +1611,7 @@ def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -
         g += 1
       end
     else
-      if p_byte + 360 > total_bytes
+      if p_byte > total_bytes or total_bytes - p_byte < 360
         return false
       end
       g: Usize = 0
@@ -1544,6 +1627,9 @@ def unpack_hlg1_to_bf16(hlg_bytes: Ptr[U8], n_elems: Usize, dst_bf16: Ptr[U8]) -
           c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
           ex: U32 = 0
           if c == 7
+            if esc_idx >= total_bytes - (p_byte + 360)
+              return false
+            end
             ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
             esc_idx += 1
           else
@@ -1572,6 +1658,10 @@ def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bo
   if plane.read_u32_le(hlg_bytes, 4).to_usize != n_sb
     return false
   end
+  total_bytes = plane.read_u32_le(hlg_bytes, 12).to_usize * 4
+  if total_bytes < (8 + n_sb) * 4
+    return false
+  end
   sb: Usize = 0
   while sb < n_sb
     desc = plane.read_u32_le(hlg_bytes, (8 + sb) * 4)
@@ -1585,12 +1675,18 @@ def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bo
         j += 1
       end
     elsif m == hlg1_sb_raw
+      if p_byte > total_bytes or total_bytes - p_byte < 512
+        return false
+      end
       j: Usize = 0
       while j < 256
         dst_f32[out_base + j] = plane.bf16_to_f32(plane.read_u16_le(hlg_bytes, p_byte + j * 2))
         j += 1
       end
     elsif m == hlg1_sb_pal2
+      if p_byte > total_bytes or total_bytes - p_byte < 328
+        return false
+      end
       g: Usize = 0
       while g < 8
         p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
@@ -1603,6 +1699,9 @@ def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bo
           c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
           ex: U32 = 0
           if c == 3
+            if esc_idx >= total_bytes - (p_byte + 328)
+              return false
+            end
             ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
             esc_idx += 1
           else
@@ -1614,6 +1713,9 @@ def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bo
         g += 1
       end
     else
+      if p_byte > total_bytes or total_bytes - p_byte < 360
+        return false
+      end
       g: Usize = 0
       while g < 8
         p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
@@ -1627,6 +1729,9 @@ def dequantize_hlg1(hlg_bytes: Ptr[U8], n_elems: Usize, dst_f32: Ptr[F32]) -> Bo
           c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
           ex: U32 = 0
           if c == 7
+            if esc_idx >= total_bytes - (p_byte + 360)
+              return false
+            end
             ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
             esc_idx += 1
           else
@@ -1647,6 +1752,27 @@ end
 @[nogc]
 def gemv_hlg1_f32_range(hlg_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
   sb_per_row = cols >> 8
+  if sb_per_row == 0 or r_start >= r_end
+    return
+  end
+  if plane.read_u32_le(hlg_bytes, 0) != hlg1_magic
+    r0 = r_start
+    while r0 < r_end
+      y[r0] = 0.0.to_f32
+      r0 += 1
+    end
+    return
+  end
+  hdr_nsb = plane.read_u32_le(hlg_bytes, 4).to_usize
+  total_bytes = plane.read_u32_le(hlg_bytes, 12).to_usize * 4
+  if hdr_nsb < r_end * sb_per_row or total_bytes < (8 + hdr_nsb) * 4
+    r0 = r_start
+    while r0 < r_end
+      y[r0] = 0.0.to_f32
+      r0 += 1
+    end
+    return
+  end
   r = r_start
   while r < r_end
     acc: F32 = 0.0.to_f32
@@ -1660,58 +1786,70 @@ def gemv_hlg1_f32_range(hlg_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], r_start: U
         xb = &x[b * 256]
         blk_acc: F32 = 0.0.to_f32
         if m == hlg1_sb_raw
-          j: Usize = 0
-          while j < 256
-            w = plane.bf16_to_f32(plane.read_u16_le(hlg_bytes, p_byte + j * 2))
-            blk_acc += w * xb[j]
-            j += 1
+          if p_byte <= total_bytes and total_bytes - p_byte >= 512
+            j: Usize = 0
+            while j < 256
+              w = plane.bf16_to_f32(plane.read_u16_le(hlg_bytes, p_byte + j * 2))
+              blk_acc += w * xb[j]
+              j += 1
+            end
           end
         elsif m == hlg1_sb_pal2
-          g: Usize = 0
-          while g < 8
-            p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
-            p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8 + 4)
-            esc_idx = hlg_bytes[p_byte + 320 + g].to_usize
-            l: Usize = 0
-            while l < 32
-              j = g * 32 + l
-              sm = hlg_bytes[p_byte + j].to_u32
-              c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
-              ex: U32 = 0
-              if c == 3
-                ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
-                esc_idx += 1
-              else
-                ex = hlg_bytes[16 + c.to_usize].to_u32
+          if p_byte <= total_bytes and total_bytes - p_byte >= 328
+            esc_lim = total_bytes - (p_byte + 328)
+            g: Usize = 0
+            while g < 8
+              p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8)
+              p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 8 + 4)
+              esc_idx = hlg_bytes[p_byte + 320 + g].to_usize
+              l: Usize = 0
+              while l < 32
+                j = g * 32 + l
+                sm = hlg_bytes[p_byte + j].to_u32
+                c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1)
+                ex: U32 = 0
+                if c == 3
+                  if esc_idx < esc_lim
+                    ex = hlg_bytes[p_byte + 328 + esc_idx].to_u32
+                    esc_idx += 1
+                  end
+                else
+                  ex = hlg_bytes[16 + c.to_usize].to_u32
+                end
+                blk_acc += hlg1_sm_exp_to_f32(sm, ex) * xb[j]
+                l += 1
               end
-              blk_acc += hlg1_sm_exp_to_f32(sm, ex) * xb[j]
-              l += 1
+              g += 1
             end
-            g += 1
           end
         else
-          g: Usize = 0
-          while g < 8
-            p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
-            p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 4)
-            p2 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 8)
-            esc_idx = hlg_bytes[p_byte + 352 + g].to_usize
-            l: Usize = 0
-            while l < 32
-              j = g * 32 + l
-              sm = hlg_bytes[p_byte + j].to_u32
-              c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
-              ex: U32 = 0
-              if c == 7
-                ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
-                esc_idx += 1
-              else
-                ex = hlg_bytes[16 + c.to_usize].to_u32
+          if p_byte <= total_bytes and total_bytes - p_byte >= 360
+            esc_lim = total_bytes - (p_byte + 360)
+            g: Usize = 0
+            while g < 8
+              p0 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12)
+              p1 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 4)
+              p2 = plane.read_u32_le(hlg_bytes, p_byte + 256 + g * 12 + 8)
+              esc_idx = hlg_bytes[p_byte + 352 + g].to_usize
+              l: Usize = 0
+              while l < 32
+                j = g * 32 + l
+                sm = hlg_bytes[p_byte + j].to_u32
+                c = ((p0 >> l.to_u32) & 1) | (((p1 >> l.to_u32) & 1) << 1) | (((p2 >> l.to_u32) & 1) << 2)
+                ex: U32 = 0
+                if c == 7
+                  if esc_idx < esc_lim
+                    ex = hlg_bytes[p_byte + 360 + esc_idx].to_u32
+                    esc_idx += 1
+                  end
+                else
+                  ex = hlg_bytes[16 + c.to_usize].to_u32
+                end
+                blk_acc += hlg1_sm_exp_to_f32(sm, ex) * xb[j]
+                l += 1
               end
-              blk_acc += hlg1_sm_exp_to_f32(sm, ex) * xb[j]
-              l += 1
+              g += 1
             end
-            g += 1
           end
         end
         acc += blk_acc
@@ -2466,6 +2604,10 @@ class QuantPool
       while spawned < nw - 1
         @worker_mtxs.push(Mutex.new())
         @worker_cvs.push(CondVar.new())
+        spawned += 1
+      end
+      spawned = 0
+      while spawned < nw - 1
         wid = spawned
         h = thread.spawn(fn() do
           self_ref.worker_loop(wid)

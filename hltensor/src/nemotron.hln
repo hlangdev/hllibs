@@ -277,6 +277,25 @@ class NemotronWeights
   end
 end
 
+def detach_nemotron_weights(w: NemotronWeights, tgpu: TensorGpu) -> Void
+  for lw in w.layers
+    lw.in_proj.detach_gpu(tgpu)
+    lw.out_proj.detach_gpu(tgpu)
+    lw.wq.detach_gpu(tgpu)
+    lw.wk.detach_gpu(tgpu)
+    lw.wv.detach_gpu(tgpu)
+    lw.wo.detach_gpu(tgpu)
+    lw.gate.detach_gpu(tgpu)
+    lw.shared_up.detach_gpu(tgpu)
+    lw.shared_down.detach_gpu(tgpu)
+    for ex in lw.experts
+      ex.up_proj.detach_gpu(tgpu)
+      ex.down_proj.detach_gpu(tgpu)
+    end
+  end
+  w.lm_head.detach_gpu(tgpu)
+end
+
 class NemotronState
   cfg: NemotronConfig
   pos: Usize
@@ -461,7 +480,11 @@ def parse_nemotron_config_json(src: String, max_ctx: Usize = 0) -> Result[Nemotr
     end
     pattern = sb.as_slice.to_string
   end
-  model_max_seq = (json.obj_get_i64(root, "max_position_embeddings") ?? 4096).to_usize
+  max_pos_opt = json.obj_get_i64(root, "max_position_embeddings")
+  if max_pos_opt != nil and max_pos_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid max_position_embeddings")
+  end
+  model_max_seq = (max_pos_opt ?? 4096).to_usize
   max_seq = model_max_seq
   if max_ctx > 0 and max_ctx < max_seq
     max_seq = max_ctx
@@ -469,18 +492,88 @@ def parse_nemotron_config_json(src: String, max_ctx: Usize = 0) -> Result[Nemotr
     max_seq = 8192
   end
   eps = weights.obj_get_num_f64(root, "layer_norm_epsilon") ?? (weights.obj_get_num_f64(root, "rms_norm_eps") ?? 0.00001)
-  n_heads = (json.obj_get_i64(root, "num_attention_heads") ?? 32).to_usize
-  n_kv_heads = (json.obj_get_i64(root, "num_key_value_heads") ?? n_heads.to_i64).to_usize
-  head_dim = (json.obj_get_i64(root, "head_dim") ?? (dim / n_heads).to_i64).to_usize
-  mamba_nh = (json.obj_get_i64(root, "mamba_num_heads") ?? 64).to_usize
-  mamba_hd = (json.obj_get_i64(root, "mamba_head_dim") ?? 64).to_usize
-  ssm_n = (json.obj_get_i64(root, "ssm_state_size") ?? 128).to_usize
-  n_grp = (json.obj_get_i64(root, "n_groups") ?? 8).to_usize
-  ck = (json.obj_get_i64(root, "conv_kernel") ?? 4).to_usize
-  n_exp = (json.obj_get_i64(root, "n_routed_experts") ?? 0).to_usize
-  top_k = (json.obj_get_i64(root, "num_experts_per_tok") ?? 6).to_usize
-  moe_int = (json.obj_get_i64(root, "moe_intermediate_size") ?? 0).to_usize
-  sh_int = (json.obj_get_i64(root, "moe_shared_expert_intermediate_size") ?? 0).to_usize
+
+  nh_opt = json.obj_get_i64(root, "num_attention_heads")
+  if nh_opt != nil and nh_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid num_attention_heads")
+  end
+  n_heads = (nh_opt ?? 32).to_usize
+
+  nkv_opt = json.obj_get_i64(root, "num_key_value_heads")
+  if nkv_opt != nil and nkv_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid num_key_value_heads")
+  end
+  n_kv_heads = (nkv_opt ?? n_heads.to_i64).to_usize
+  if n_heads < n_kv_heads or (n_heads % n_kv_heads) != 0
+    return Result[NemotronConfig, String].err("nemotron_h num_attention_heads (#{n_heads}) must be a multiple of num_key_value_heads (#{n_kv_heads})")
+  end
+
+  hd_opt = json.obj_get_i64(root, "head_dim")
+  head_dim: Usize = 0
+  if hd_opt != nil
+    if hd_opt <= 0
+      return Result[NemotronConfig, String].err("nemotron_h config has invalid head_dim")
+    end
+    head_dim = hd_opt.to_usize
+  elsif (dim % n_heads) == 0
+    head_dim = dim / n_heads
+  else
+    return Result[NemotronConfig, String].err("nemotron_h hidden_size (#{dim}) not divisible by num_attention_heads (#{n_heads})")
+  end
+
+  mnh_opt = json.obj_get_i64(root, "mamba_num_heads")
+  if mnh_opt != nil and mnh_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid mamba_num_heads")
+  end
+  mamba_nh = (mnh_opt ?? 64).to_usize
+
+  mhd_opt = json.obj_get_i64(root, "mamba_head_dim")
+  if mhd_opt != nil and mhd_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid mamba_head_dim")
+  end
+  mamba_hd = (mhd_opt ?? 64).to_usize
+
+  ssm_opt = json.obj_get_i64(root, "ssm_state_size")
+  if ssm_opt != nil and ssm_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid ssm_state_size")
+  end
+  ssm_n = (ssm_opt ?? 128).to_usize
+
+  ngrp_opt = json.obj_get_i64(root, "n_groups")
+  if ngrp_opt != nil and ngrp_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid n_groups")
+  end
+  n_grp = (ngrp_opt ?? 8).to_usize
+
+  ck_opt = json.obj_get_i64(root, "conv_kernel")
+  if ck_opt != nil and ck_opt <= 0
+    return Result[NemotronConfig, String].err("nemotron_h config has invalid conv_kernel")
+  end
+  ck = (ck_opt ?? 4).to_usize
+
+  nexp_opt = json.obj_get_i64(root, "n_routed_experts")
+  if nexp_opt != nil and nexp_opt < 0
+    return Result[NemotronConfig, String].err("nemotron_h config has negative n_routed_experts")
+  end
+  n_exp = (nexp_opt ?? 0).to_usize
+
+  tk_opt = json.obj_get_i64(root, "num_experts_per_tok")
+  if tk_opt != nil and tk_opt < 0
+    return Result[NemotronConfig, String].err("nemotron_h config has negative num_experts_per_tok")
+  end
+  top_k = (tk_opt ?? 6).to_usize
+
+  mint_opt = json.obj_get_i64(root, "moe_intermediate_size")
+  if mint_opt != nil and mint_opt < 0
+    return Result[NemotronConfig, String].err("nemotron_h config has negative moe_intermediate_size")
+  end
+  moe_int = (mint_opt ?? 0).to_usize
+
+  shint_opt = json.obj_get_i64(root, "moe_shared_expert_intermediate_size")
+  if shint_opt != nil and shint_opt < 0
+    return Result[NemotronConfig, String].err("nemotron_h config has negative moe_shared_expert_intermediate_size")
+  end
+  sh_int = (shint_opt ?? 0).to_usize
   r_scale = weights.obj_get_num_f64(root, "routed_scaling_factor") ?? 1.0
   norm_tk = json.obj_get_bool(root, "norm_topk_prob") ?? true
   tied = json.obj_get_bool(root, "tie_word_embeddings") ?? false
@@ -511,6 +604,24 @@ def strip_nemotron_prefix(name: String) -> String
     return name.slice(6, name.len).to_string
   end
   name
+end
+
+priv def free_partial_nemotron_load(
+    embed: Slice[F32],
+    out_norm: Slice[F32],
+    lm_head: LinearStorage,
+    layers: Array[NemotronLayerWeights]
+  ) -> Void
+  for lw in layers
+    lw.free_mem()
+  end
+  if embed.len > 0
+    Heap.free_slice(embed)
+  end
+  if out_norm.len > 0
+    Heap.free_slice(out_norm)
+  end
+  lm_head.free_mem()
 end
 
 def load_nemotron_weights(
@@ -559,110 +670,366 @@ def load_nemotron_weights(
   has_out_norm = false
   has_lm_head = false
 
+  in_proj_dim = cfg.mamba_ssm_dim() + cfg.mamba_xbc_dim() + cfg.mamba_num_heads
+  ssm_dim = cfg.mamba_ssm_dim()
+  xbc_dim = cfg.mamba_xbc_dim()
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+
   for sh in shards
-    f = fs.open_read(sh)?
-    hdr = safetensors.read_header_from_file_opts(f, true)?
-    sum = hdr.summary
-    records = Array[HltsRecordRef].new()
-    if hdr.is_hlts
-      rec_res = safetensors.scan_hlts_records(f, sum)
-      match rec_res
+    f_res = fs.open_read(sh)
+    match f_res
+    when .err(e)
+      free_partial_nemotron_load(embed, out_norm, lm_head, layers)
+      return Result[NemotronWeights, String].err(e)
+    when .ok(f)
+      hdr_res = safetensors.read_header_from_file_opts(f, true)
+      match hdr_res
       when .err(e)
-        Heap.free_slice(hdr.hdr_buf)
         f.close()
+        free_partial_nemotron_load(embed, out_norm, lm_head, layers)
         return Result[NemotronWeights, String].err(e)
-      when .ok(recs)
-        records = recs
-      end
-    end
-    for ti in 0..sum.tensors.len
-      t = sum.tensors[ti]
-      s = strip_nemotron_prefix(t.name)
-      if s == "embeddings.weight" or s == "embed_tokens.weight"
-        sl = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim, ppool)?
-        if embed.len > 0
-          Heap.free_slice(embed)
+      when .ok(hdr)
+        sum = hdr.summary
+        records = Array[HltsRecordRef].new()
+        load_err: String? = nil
+        if hdr.is_hlts
+          rec_res = safetensors.scan_hlts_records(f, sum)
+          match rec_res
+          when .err(e)
+            load_err = e
+          when .ok(recs)
+            records = recs
+          end
         end
-        embed = sl
-        has_embed = true
-      elsif s == "norm_f.weight" or s == "norm.weight"
-        sl = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)?
-        if out_norm.len > 0
-          Heap.free_slice(out_norm)
-        end
-        out_norm = sl
-        has_out_norm = true
-      elsif s == "lm_head.weight"
-        mat = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size, cfg.dim, head_mode, qpool, ppool)?
-        lm_head.free_mem()
-        lm_head = mat
-        has_lm_head = true
-      elsif str.starts_with(s, "layers.")
-        rest = s.slice(7, s.len).to_string
-        dot = str.index_of(rest, ".")
-        if dot == nil or dot == 0
-          next
-        end
-        lidx_opt = str.parse_u64(rest.slice(0, dot).to_string)
-        if lidx_opt == nil or lidx_opt.to_usize >= cfg.n_layers
-          next
-        end
-        lw = layers[lidx_opt.to_usize]
-        sub = rest.slice(dot + 1, rest.len).to_string
-        if sub == "norm.weight"
-          lw.norm = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)?
-        elsif sub == "mixer.in_proj.weight" and t.shape.len == 2
-          lw.in_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.out_proj.weight" and t.shape.len == 2
-          lw.out_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.conv1d.weight"
-          lw.conv_w = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, 0, ppool)?
-        elsif sub == "mixer.conv1d.bias"
-          lw.conv_b = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, 0, ppool)?
-        elsif sub == "mixer.A_log"
-          lw.a_log = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)?
-        elsif sub == "mixer.D"
-          lw.d_skip = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)?
-        elsif sub == "mixer.dt_bias"
-          lw.dt_bias = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)?
-        elsif sub == "mixer.norm.weight"
-          lw.mamba_norm = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_ssm_dim(), ppool)?
-        elsif sub == "mixer.q_proj.weight" and t.shape.len == 2
-          lw.wq = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.k_proj.weight" and t.shape.len == 2
-          lw.wk = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.v_proj.weight" and t.shape.len == 2
-          lw.wv = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.o_proj.weight" and t.shape.len == 2
-          lw.wo = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.gate.weight" and t.shape.len == 2
-          lw.gate = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], head_mode, qpool, ppool)?
-        elsif sub == "mixer.gate.e_score_correction_bias" or sub == "mixer.e_score_correction_bias"
-          lw.e_bias = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.n_routed_experts, ppool)?
-        elsif sub == "mixer.shared_experts.up_proj.weight" and t.shape.len == 2
-          lw.shared_up = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif sub == "mixer.shared_experts.down_proj.weight" and t.shape.len == 2
-          lw.shared_down = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-        elsif str.starts_with(sub, "mixer.experts.") and t.shape.len == 2
-          erest = sub.slice(14, sub.len).to_string
-          edot = str.index_of(erest, ".")
-          if edot != nil and edot > 0
-            eidx_opt = str.parse_u64(erest.slice(0, edot).to_string)
-            if eidx_opt != nil and eidx_opt.to_usize < lw.experts.len
-              esub = erest.slice(edot + 1, erest.len).to_string
-              ex = lw.experts[eidx_opt.to_usize]
-              if esub == "up_proj.weight"
-                ex.up_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
-              elsif esub == "down_proj.weight"
-                ex.down_proj = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, t.shape[0], t.shape[1], quant_mode, qpool, ppool)?
+
+        if load_err == nil
+          for ti in 0..sum.tensors.len
+            t = sum.tensors[ti]
+            s = strip_nemotron_prefix(t.name)
+            if s == "embeddings.weight" or s == "embed_tokens.weight"
+              r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size * cfg.dim, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(sl)
+                if embed.len > 0
+                  Heap.free_slice(embed)
+                end
+                embed = sl
+                has_embed = true
+              end
+            elsif s == "norm_f.weight" or s == "norm.weight"
+              r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(sl)
+                if out_norm.len > 0
+                  Heap.free_slice(out_norm)
+                end
+                out_norm = sl
+                has_out_norm = true
+              end
+            elsif s == "lm_head.weight"
+              r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.vocab_size, cfg.dim, head_mode, qpool, ppool)
+              match r
+              when .err(e)
+                load_err = e
+                break
+              when .ok(mat)
+                lm_head.free_mem()
+                lm_head = mat
+                has_lm_head = true
+              end
+            elsif str.starts_with(s, "layers.")
+              rest = s.slice(7, s.len).to_string
+              dot = str.index_of(rest, ".")
+              if dot == nil or dot == 0
+                next
+              end
+              lidx_opt = str.parse_u64(rest.slice(0, dot).to_string)
+              if lidx_opt == nil or lidx_opt.to_usize >= cfg.n_layers
+                next
+              end
+              lw = layers[lidx_opt.to_usize]
+              sub = rest.slice(dot + 1, rest.len).to_string
+              if sub == "norm.weight"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.norm.len > 0
+                    Heap.free_slice(lw.norm)
+                  end
+                  lw.norm = sl
+                end
+              elsif sub == "mixer.in_proj.weight" and t.shape.len == 2
+                if t.shape[0] != in_proj_dim or t.shape[1] != cfg.dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{in_proj_dim},#{cfg.dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, in_proj_dim, cfg.dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.in_proj.free_mem()
+                  lw.in_proj = mat
+                end
+              elsif sub == "mixer.out_proj.weight" and t.shape.len == 2
+                if t.shape[0] != cfg.dim or t.shape[1] != ssm_dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{ssm_dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, ssm_dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.out_proj.free_mem()
+                  lw.out_proj = mat
+                end
+              elsif sub == "mixer.conv1d.weight"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, xbc_dim * cfg.conv_kernel, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.conv_w.len > 0
+                    Heap.free_slice(lw.conv_w)
+                  end
+                  lw.conv_w = sl
+                end
+              elsif sub == "mixer.conv1d.bias"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, xbc_dim, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.conv_b.len > 0
+                    Heap.free_slice(lw.conv_b)
+                  end
+                  lw.conv_b = sl
+                end
+              elsif sub == "mixer.A_log"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.a_log.len > 0
+                    Heap.free_slice(lw.a_log)
+                  end
+                  lw.a_log = sl
+                end
+              elsif sub == "mixer.D"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.d_skip.len > 0
+                    Heap.free_slice(lw.d_skip)
+                  end
+                  lw.d_skip = sl
+                end
+              elsif sub == "mixer.dt_bias"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.mamba_num_heads, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.dt_bias.len > 0
+                    Heap.free_slice(lw.dt_bias)
+                  end
+                  lw.dt_bias = sl
+                end
+              elsif sub == "mixer.norm.weight"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, ssm_dim, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.mamba_norm.len > 0
+                    Heap.free_slice(lw.mamba_norm)
+                  end
+                  lw.mamba_norm = sl
+                end
+              elsif sub == "mixer.q_proj.weight" and t.shape.len == 2
+                if t.shape[0] != q_dim or t.shape[1] != cfg.dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{q_dim},#{cfg.dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, q_dim, cfg.dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.wq.free_mem()
+                  lw.wq = mat
+                end
+              elsif sub == "mixer.k_proj.weight" and t.shape.len == 2
+                if t.shape[0] != kv_dim or t.shape[1] != cfg.dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{kv_dim},#{cfg.dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, kv_dim, cfg.dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.wk.free_mem()
+                  lw.wk = mat
+                end
+              elsif sub == "mixer.v_proj.weight" and t.shape.len == 2
+                if t.shape[0] != kv_dim or t.shape[1] != cfg.dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{kv_dim},#{cfg.dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, kv_dim, cfg.dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.wv.free_mem()
+                  lw.wv = mat
+                end
+              elsif sub == "mixer.o_proj.weight" and t.shape.len == 2
+                if t.shape[0] != cfg.dim or t.shape[1] != q_dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{q_dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, q_dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.wo.free_mem()
+                  lw.wo = mat
+                end
+              elsif sub == "mixer.gate.weight" and t.shape.len == 2
+                if t.shape[0] != cfg.n_routed_experts or t.shape[1] != cfg.dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.n_routed_experts},#{cfg.dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.n_routed_experts, cfg.dim, head_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.gate.free_mem()
+                  lw.gate = mat
+                end
+              elsif sub == "mixer.gate.e_score_correction_bias" or sub == "mixer.e_score_correction_bias"
+                r = weights.read_shard_tensor_f32(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.n_routed_experts, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(sl)
+                  if lw.e_bias.len > 0
+                    Heap.free_slice(lw.e_bias)
+                  end
+                  lw.e_bias = sl
+                end
+              elsif sub == "mixer.shared_experts.up_proj.weight" and t.shape.len == 2
+                if t.shape[0] != cfg.moe_shared_expert_intermediate_size or t.shape[1] != cfg.dim
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.moe_shared_expert_intermediate_size},#{cfg.dim}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.moe_shared_expert_intermediate_size, cfg.dim, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.shared_up.free_mem()
+                  lw.shared_up = mat
+                end
+              elsif sub == "mixer.shared_experts.down_proj.weight" and t.shape.len == 2
+                if t.shape[0] != cfg.dim or t.shape[1] != cfg.moe_shared_expert_intermediate_size
+                  load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{cfg.moe_shared_expert_intermediate_size}]"
+                  break
+                end
+                r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, cfg.moe_shared_expert_intermediate_size, quant_mode, qpool, ppool)
+                match r
+                when .err(e)
+                  load_err = e
+                  break
+                when .ok(mat)
+                  lw.shared_down.free_mem()
+                  lw.shared_down = mat
+                end
+              elsif str.starts_with(sub, "mixer.experts.") and t.shape.len == 2
+                erest = sub.slice(14, sub.len).to_string
+                edot = str.index_of(erest, ".")
+                if edot != nil and edot > 0
+                  eidx_opt = str.parse_u64(erest.slice(0, edot).to_string)
+                  if eidx_opt != nil and eidx_opt.to_usize < lw.experts.len
+                    esub = erest.slice(edot + 1, erest.len).to_string
+                    ex = lw.experts[eidx_opt.to_usize]
+                    if esub == "up_proj.weight"
+                      if t.shape[0] != cfg.moe_intermediate_size or t.shape[1] != cfg.dim
+                        load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.moe_intermediate_size},#{cfg.dim}]"
+                        break
+                      end
+                      r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.moe_intermediate_size, cfg.dim, quant_mode, qpool, ppool)
+                      match r
+                      when .err(e)
+                        load_err = e
+                        break
+                      when .ok(mat)
+                        ex.up_proj.free_mem()
+                        ex.up_proj = mat
+                      end
+                    elsif esub == "down_proj.weight"
+                      if t.shape[0] != cfg.dim or t.shape[1] != cfg.moe_intermediate_size
+                        load_err = "nemotron_h tensor '#{t.name}' shape [#{t.shape[0]},#{t.shape[1]}] does not match expected [#{cfg.dim},#{cfg.moe_intermediate_size}]"
+                        break
+                      end
+                      r = weights.read_shard_linear(f, hdr.is_hlts, records, ti, sum.data_offset, sum.file_bytes, t, cfg.dim, cfg.moe_intermediate_size, quant_mode, qpool, ppool)
+                      match r
+                      when .err(e)
+                        load_err = e
+                        break
+                      when .ok(mat)
+                        ex.down_proj.free_mem()
+                        ex.down_proj = mat
+                      end
+                    end
+                  end
+                end
               end
             end
           end
         end
+
+        Heap.free_slice(hdr.hdr_buf)
+        f.close()
+        if load_err != nil
+          free_partial_nemotron_load(embed, out_norm, lm_head, layers)
+          return Result[NemotronWeights, String].err(load_err)
+        end
       end
     end
-    Heap.free_slice(hdr.hdr_buf)
-    f.close()
   end
 
   if !has_lm_head and has_embed
@@ -670,17 +1037,32 @@ def load_nemotron_weights(
     has_lm_head = true
   end
   if !has_embed or !has_out_norm or !has_lm_head
-    for lw in layers
-      lw.free_mem()
-    end
-    if embed.len > 0
-      Heap.free_slice(embed)
-    end
-    if out_norm.len > 0
-      Heap.free_slice(out_norm)
-    end
-    lm_head.free_mem()
+    free_partial_nemotron_load(embed, out_norm, lm_head, layers)
     return Result[NemotronWeights, String].err("nemotron_h checkpoint missing embeddings, norm_f, or lm_head")
+  end
+
+  for li in 0..layers.len
+    lw = layers[li]
+    if lw.norm.len != cfg.dim
+      free_partial_nemotron_load(embed, out_norm, lm_head, layers)
+      return Result[NemotronWeights, String].err("nemotron_h layer #{li} missing norm.weight")
+    end
+    if lw.kind == nh_layer_mamba
+      if lw.in_proj.rows != in_proj_dim or lw.out_proj.rows != cfg.dim or lw.conv_w.len != xbc_dim * cfg.conv_kernel or lw.a_log.len != cfg.mamba_num_heads or lw.d_skip.len != cfg.mamba_num_heads or lw.dt_bias.len != cfg.mamba_num_heads or lw.mamba_norm.len != ssm_dim
+        free_partial_nemotron_load(embed, out_norm, lm_head, layers)
+        return Result[NemotronWeights, String].err("nemotron_h Mamba layer #{li} missing required mixer weights")
+      end
+    elsif lw.kind == nh_layer_attn
+      if lw.wq.rows != q_dim or lw.wk.rows != kv_dim or lw.wv.rows != kv_dim or lw.wo.rows != cfg.dim
+        free_partial_nemotron_load(embed, out_norm, lm_head, layers)
+        return Result[NemotronWeights, String].err("nemotron_h attention layer #{li} missing projection weights")
+      end
+    else
+      if cfg.n_routed_experts > 0 and lw.gate.rows != cfg.n_routed_experts
+        free_partial_nemotron_load(embed, out_norm, lm_head, layers)
+        return Result[NemotronWeights, String].err("nemotron_h MoE layer #{li} missing mixer.gate.weight")
+      end
+    end
   end
 
   total_bytes: I64 = (embed.len + out_norm.len).to_i64 * 4 + lm_head.byte_len()

@@ -7,6 +7,7 @@ import langs
 import guard
 import analyze
 import graph
+import hv_host
 import render_svg
 import render_json
 import render_html
@@ -220,6 +221,167 @@ def test_job_scaling_up_to_64_cores() -> Void
   test.assert_eq_i64(graph.resolve_job_count(1, 2000, true).to_i64, 1, "explicit -j 1 stays single-threaded")
 end
 
+def test_go_cgo_and_spdx_regressions() -> Void
+  # 1. Go import "C" must emit ffi edge "cgo (C ABI)" instead of unreachable elsif
+  go_src = "package main\nimport \"fmt\"\nimport \"C\"\nfunc main() {}\n"
+  gm = analyze.analyze_source(go_src, 9, 1)
+  saw_cgo = false
+  saw_fmt = false
+  saw_import_c = false
+  gi: Usize = 0
+  while gi < gm.edges.len
+    if gm.edges[gi].kind == "ffi" and gm.edges[gi].target == "cgo (C ABI)"
+      saw_cgo = true
+    end
+    if gm.edges[gi].kind == "import" and gm.edges[gi].target == "fmt"
+      saw_fmt = true
+    end
+    if gm.edges[gi].kind == "import" and gm.edges[gi].target == "C"
+      saw_import_c = true
+    end
+    gi += 1
+  end
+  test.assert_eq_bool(saw_cgo, true, "Go import \"C\" emits ffi cgo (C ABI)")
+  test.assert_eq_bool(saw_fmt, true, "Go import \"fmt\" emits import fmt")
+  test.assert_eq_bool(saw_import_c, false, "Go import \"C\" does not emit plain import C")
+
+  # 2. Compound LicenseRef and substring false-positive SPDX expressions
+  bad_comp = guard.classify_license_text("// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Custom\n", "open", false)
+  test.assert_eq_bool(bad_comp.is_rejected, true, "Apache-2.0 AND LicenseRef-Custom rejected")
+  test.assert_eq_str(bad_comp.status, "non_osi", "Apache-2.0 AND LicenseRef-Custom status non_osi")
+
+  sub1 = guard.classify_license_text("// SPDX-License-Identifier: Unpermitted-Custom\n", "strict", false)
+  test.assert_eq_bool(sub1.is_rejected, true, "Unpermitted-Custom not treated as MIT")
+  test.assert_eq_str(sub1.status, "unknown", "Unpermitted-Custom status unknown")
+
+  sub2 = guard.classify_license_text("// SPDX-License-Identifier: Limited-Commercial\n", "strict", false)
+  test.assert_eq_bool(sub2.is_rejected, true, "Limited-Commercial not treated as MIT")
+  test.assert_eq_str(sub2.status, "unknown", "Limited-Commercial status unknown")
+
+  unk_comp = guard.classify_license_text("// SPDX-License-Identifier: Apache-2.0 AND Custom-Unknown\n", "strict", false)
+  test.assert_eq_bool(unk_comp.is_rejected, true, "Apache-2.0 AND Custom-Unknown rejected under strict")
+  test.assert_eq_str(unk_comp.status, "unknown", "Apache-2.0 AND Custom-Unknown status unknown")
+
+  ok_or = guard.classify_license_text("// SPDX-License-Identifier: (Apache-2.0 OR MIT)\n", "strict", false)
+  test.assert_eq_bool(ok_or.is_rejected, false, "(Apache-2.0 OR MIT) allowed")
+  test.assert_eq_str(ok_or.status, "open", "(Apache-2.0 OR MIT) status open")
+
+  ok_with = guard.classify_license_text("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n", "strict", false)
+  test.assert_eq_bool(ok_with.is_rejected, false, "Apache-2.0 WITH LLVM-exception allowed")
+  test.assert_eq_str(ok_with.status, "open", "Apache-2.0 WITH LLVM-exception status open")
+end
+
+def test_hv_worker_chunk_parity_and_fd_isolation() -> Void
+  # Verify parse_worker_result_ex preserves optional 5th in_block field
+  ib = false
+  fm1 = graph.parse_worker_result_ex("10|5|3|2|1\nimport|foo\n", &ib)
+  test.assert_eq_i64(fm1.total_lines, 10, "parse_worker_result_ex total")
+  test.assert_eq_bool(ib, true, "parse_worker_result_ex in_block=1")
+  fm2 = graph.parse_worker_result_ex("4|2|1|1|0\n", &ib)
+  test.assert_eq_i64(fm2.code_lines, 2, "parse_worker_result_ex code")
+  test.assert_eq_bool(ib, false, "parse_worker_result_ex in_block=0")
+
+  worker_bin = "build/prism_worker"
+  if !fs.exists(worker_bin)
+    return
+  end
+
+  # 1. FD_CLOEXEC isolation: closing w1 while w2 is alive must not hang
+  r1 = hv_host.spawn(worker_bin, "")
+  r2 = hv_host.spawn(worker_bin, "")
+  match r1
+  when .err(e)
+    test.fail("spawn w1 failed: #{e}")
+  when .ok(w1_val)
+    wk1 = w1_val
+    match r2
+    when .err(e)
+      _ = wk1.close()
+      test.fail("spawn w2 failed: #{e}")
+    when .ok(w2_val)
+      wk2 = w2_val
+      # Closing wk1 without sending msg 99 relies on EOF reaching wk1's stdin pipe.
+      # If wk2 inherited wk1's write FD, wk1.close() would hang in waitpid().
+      _ = wk1.close()
+
+      # 2. Multi-chunk (> 56 KiB) block comment & line count parity vs direct analyzer
+      parts = Array[String].new()
+      line_code = "int v_pad = 1234567890; // pad line to exceed 56 KiB chunk boundary\n"
+      pi: Usize = 0
+      while pi < 820
+        parts.push(line_code)
+        pi += 1
+      end
+      parts.push("/* block comment spanning 56 KiB boundary\n")
+      pi = 0
+      while pi < 40
+        parts.push("   #include <fake_in_comment.h>\n")
+        parts.push("   int not_code_in_comment = 42;\n")
+        pi += 1
+      end
+      parts.push("*/\n")
+      parts.push("#include <real_after_comment.h>\n")
+      parts.push("int main(void) { return 0; }\n")
+      big_src = str.join(parts, "")
+      test.assert(big_src.len > 58000, "multi-chunk test source exceeds 56 KiB")
+
+      direct_fm = analyze.analyze_source(big_src, 6, 1)
+      hv_opt = graph.analyze_via_hv(&wk2, big_src, 6, 1)
+      test.assert(hv_opt != nil, "HV multi-chunk analysis succeeded")
+      if hv_opt != nil
+        test.assert_eq_i64(hv_opt.total_lines, direct_fm.total_lines, "HV total_lines matches direct")
+        test.assert_eq_i64(hv_opt.code_lines, direct_fm.code_lines, "HV code_lines matches direct")
+        test.assert_eq_i64(hv_opt.comment_lines, direct_fm.comment_lines, "HV comment_lines matches direct")
+        test.assert_eq_i64(hv_opt.blank_lines, direct_fm.blank_lines, "HV blank_lines matches direct")
+        test.assert_eq_i64(hv_opt.edges.len.to_i64, direct_fm.edges.len.to_i64, "HV edge count matches direct")
+        saw_real = false
+        saw_fake = false
+        ei: Usize = 0
+        while ei < hv_opt.edges.len
+          if hv_opt.edges[ei].target == "real_after_comment.h"
+            saw_real = true
+          end
+          if hv_opt.edges[ei].target == "fake_in_comment.h"
+            saw_fake = true
+          end
+          ei += 1
+        end
+        test.assert_eq_bool(saw_real, true, "HV extracts real_after_comment.h after block comment")
+        test.assert_eq_bool(saw_fake, false, "HV ignores fake_in_comment.h inside split block comment")
+      end
+
+      # 3. Writing to a dead worker must return Err (SIGPIPE ignored) rather than killing host
+      end_s = "END"
+      _ = wk2.send(99, end_s.slice(0, end_s.len))
+      _ = wk2.recv()
+      # Wait for wk2 to exit by reading until EOF on rx pipe
+      _ = wk2.recv()
+      dead_send = wk2.send(1, "6|1|0\nint x = 1;".slice(0, 16))
+      match dead_send
+      when .err(_)
+        test.assert(true, "send to dead worker returns Err without SIGPIPE")
+      when .ok(_)
+        # Pipe buffer may absorb small write before child exit completes; try again until Err
+        retry: Usize = 0
+        got_err = false
+        while retry < 200
+          rs = wk2.send(1, "6|1|0\nint x = 1;".slice(0, 16))
+          match rs
+          when .err(_)
+            got_err = true
+            break
+          when .ok(_)
+            _ = 0
+          end
+          retry += 1
+        end
+        test.assert(got_err, "writes to dead worker eventually return Err without SIGPIPE")
+      end
+      _ = wk2.close()
+    end
+  end
+end
+
 def main() -> I32
   test_featured_languages()
   test_major_languages_and_builds()
@@ -229,6 +391,8 @@ def main() -> I32
   test_renders()
   test_resolve_import_no_ext_collision()
   test_job_scaling_up_to_64_cores()
+  test_go_cgo_and_spdx_regressions()
+  test_hv_worker_chunk_parity_and_fd_isolation()
   test.report_summary("tests/prism_test.hln", test.hl_test_checks - test.hl_test_fails, test.hl_test_fails)
   if test.hl_test_fails > 0
     return 1

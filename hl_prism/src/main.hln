@@ -129,14 +129,11 @@ def main() -> I32
   ms_opt = p.opts.get("max-files")
   if ms_opt != nil
     mv_opt = str.parse_u64(ms_opt)
-    if mv_opt != nil
-      if mv_opt > 0 and mv_opt <= 50000
-        max_files = mv_opt.to_usize
-      end
-    else
-      process.eputs("error: invalid --max-files '#{ms_opt}'")
+    if mv_opt == nil or mv_opt == 0 or mv_opt > 50000
+      process.eputs("error: invalid --max-files '#{ms_opt}' (expected integer 1..50000)")
       return 1
     end
+    max_files = mv_opt.to_usize
   end
 
   use_hv = !p.flags.has("direct")

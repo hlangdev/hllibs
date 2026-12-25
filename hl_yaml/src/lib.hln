@@ -854,7 +854,7 @@ def parse_yaml_int(s: String) -> I64?
   if s.len == 0
     return nil
   end
-  if s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')
+  if s.len > 2 and s[0] == '0' and s[1] == 'x'
     acc: U64 = 0
     i: Usize = 2
     while i < s.len
@@ -1175,6 +1175,9 @@ class YamlParser
   anchor_depths: StrKeyMap[I64]
 
   def initialize(@src: String, opts: YamlParseOptions)
+    if @src.len >= 3 and @src[0] == 0xEF and @src[1] == 0xBB and @src[2] == 0xBF
+      @src = @src.slice(3, @src.len).to_string
+    end
     @pos = 0
     @depth = 0
     @max_depth = opts.max_depth
@@ -1440,9 +1443,10 @@ class YamlParser
       mv = merge_vals[mi]
       match mv
       when .ymap(ms)
+        dedup_ms = dedup_map_entries(ms)
         j: Usize = 0
-        while j < ms.len
-          e = ms[j]
+        while j < dedup_ms.len
+          e = dedup_ms[j]
           if !seen.has(e.key)
             seen.set(e.key, true)
             merged.push(e)
@@ -1454,9 +1458,10 @@ class YamlParser
         while si < items.len
           match items[si]
           when .ymap(ms)
+            dedup_ms = dedup_map_entries(ms)
             j: Usize = 0
-            while j < ms.len
-              e = ms[j]
+            while j < dedup_ms.len
+              e = dedup_ms[j]
               if !seen.has(e.key)
                 seen.set(e.key, true)
                 merged.push(e)
@@ -1606,6 +1611,10 @@ class YamlParser
     nxt == ' ' or nxt == '\t' or nxt == '\r' or nxt == '\n'
   end
 
+  def is_doc_marker_at_col0(ch: U8) -> Bool
+    self.current_col() == 0 and self.is_doc_marker_at(@pos, ch)
+  end
+
   def parse_hex_n(count: Usize) -> Result[U32, String]
     if @pos + count > @src.len
       return Result[U32, String].err("yaml: truncated hex escape on line #{self.line_at(@pos)}")
@@ -1707,9 +1716,20 @@ class YamlParser
         elsif esc == ' '
           out.push(' ')
           protected_len = out.len
+        elsif esc == 'N'
+          push_utf8_cp(out, 0x85)
+        elsif esc == '_'
+          push_utf8_cp(out, 0xA0)
+        elsif esc == 'L'
+          push_utf8_cp(out, 0x2028)
+        elsif esc == 'P'
+          push_utf8_cp(out, 0x2029)
         elsif esc == 'x'
           cp = self.parse_hex_n(2)?
           push_utf8_cp(out, cp)
+          if cp == ' ' or cp == '\t'
+            protected_len = out.len
+          end
         elsif esc == 'u'
           cp = self.parse_hex_n(4)?
           if cp >= 0xD800 and cp <= 0xDFFF
@@ -2080,7 +2100,7 @@ class YamlParser
           prev_more = (li > b_count) and more_indented[li - b_count - 1]
           next_more = (li < limit) and more_indented[li]
           n_breaks = b_count
-          if prev_more or next_more
+          if li > b_count and (prev_more or next_more)
             n_breaks += 1
           end
           nb: Usize = 0
@@ -2435,7 +2455,7 @@ class YamlParser
   end
 
   def is_doc_boundary() -> Bool
-    self.current_col() == 0 and (self.is_doc_marker_at(@pos, '.') or self.is_doc_marker_at(@pos, '-'))
+    self.is_doc_marker_at_col0('.') or self.is_doc_marker_at_col0('-')
   end
 
   def parse_block_map(map_indent: I64) -> Result[YamlValue, String]
@@ -2483,7 +2503,7 @@ class YamlParser
         if @pos < @src.len and !self.is_doc_boundary()
           next_col = self.current_col()
           if next_col > map_indent
-            val = self.parse_block_value_with_tag(next_col, props.tag, props.line)?
+            val = self.parse_block_value_with_tag(next_col, props.tag, props.line, map_indent)?
             has_nested = true
           elsif next_col == map_indent and self.is_seq_dash_at(@pos)
             col_seq = self.parse_block_seq(next_col)?
@@ -2569,7 +2589,7 @@ class YamlParser
         if @pos < @src.len and !self.is_doc_boundary()
           next_col = self.current_col()
           if next_col > seq_indent
-            item = self.parse_block_value_with_tag(next_col, props.tag, props.line)?
+            item = self.parse_block_value_with_tag(next_col, props.tag, props.line, seq_indent)?
             has_nested = true
           end
         end
@@ -2602,7 +2622,7 @@ class YamlParser
     Result[YamlValue, String].ok(YamlValue.yseq(items))
   end
 
-  def parse_block_value_with_tag(col: I64, outer_tag: String?, outer_line: I64) -> Result[YamlValue, String]
+  def parse_block_value_with_tag(col: I64, outer_tag: String?, outer_line: I64, parent_indent: I64 = -1) -> Result[YamlValue, String]
     if @pos < @src.len and (@src[@pos] == '&' or @src[@pos] == '!')
       props = self.parse_node_props(false)?
       eff_tag = outer_tag
@@ -2623,7 +2643,7 @@ class YamlParser
             return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded")
           end
           @depth += 1
-          val = self.parse_block_value_with_tag(self.current_col(), eff_tag, eff_line)?
+          val = self.parse_block_value_with_tag(self.current_col(), eff_tag, eff_line, parent_indent)?
           @depth -= 1
         else
           val = self.apply_tag_to_scalar(eff_tag, "", false, eff_line)?
@@ -2635,7 +2655,7 @@ class YamlParser
         sub_map = self.parse_block_map(self.current_col())?
         val = self.apply_tag_to_collection(eff_tag, sub_map, eff_line)?
       else
-        val = self.parse_inline_value_with_props(col - 1, NodeProps.new(nil, eff_tag, eff_line))?
+        val = self.parse_inline_value_with_props(parent_indent, NodeProps.new(nil, eff_tag, eff_line))?
       end
       self.register_opt_anchor(props.anchor, val, @last_weight)
       return Result[YamlValue, String].ok(val)
@@ -2648,11 +2668,11 @@ class YamlParser
       sub_map = self.parse_block_map(col)?
       return self.apply_tag_to_collection(outer_tag, sub_map, outer_line)
     end
-    self.parse_inline_value_with_props(col - 1, NodeProps.new(nil, outer_tag, outer_line))
+    self.parse_inline_value_with_props(parent_indent, NodeProps.new(nil, outer_tag, outer_line))
   end
 
   def parse_block_value(col: I64) -> Result[YamlValue, String]
-    self.parse_block_value_with_tag(col, nil, self.line_at(@pos))
+    self.parse_block_value_with_tag(col, nil, self.line_at(@pos), -1)
   end
 
   def parse_one_stream_doc() -> Result[YamlValue, String]
@@ -2660,7 +2680,7 @@ class YamlParser
     @anchor_weights = StrKeyMap[I64].new()
     @anchor_depths = StrKeyMap[I64].new()
     @last_depth = 0
-    if self.is_doc_marker_at(@pos, '-')
+    if self.is_doc_marker_at_col0('-')
       @pos += 3
       self.skip_horiz_spaces()
       if @pos < @src.len and @src[@pos] != '#' and !self.is_eol_at(@pos)
@@ -2670,7 +2690,7 @@ class YamlParser
           _ = self.consume_eol_or_comment()?
           _ = self.skip_empty_and_comment_lines()?
           if @pos < @src.len and !self.is_doc_boundary()
-            v = self.parse_block_value_with_tag(self.current_col(), props.tag, props.line)?
+            v = self.parse_block_value_with_tag(self.current_col(), props.tag, props.line, -1)?
           else
             v = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
           end
@@ -2679,7 +2699,7 @@ class YamlParser
           v = self.parse_inline_value_with_props(-1, props)?
         end
         _ = self.skip_empty_and_comment_lines()?
-        if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+        if @pos < @src.len and self.is_doc_marker_at_col0('.')
           @pos += 3
           _ = self.consume_eol_or_comment()?
         end
@@ -2689,7 +2709,7 @@ class YamlParser
       _ = self.skip_empty_and_comment_lines()?
     end
     if @pos >= @src.len or self.is_doc_boundary()
-      if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+      if @pos < @src.len and self.is_doc_marker_at_col0('.')
         @pos += 3
         _ = self.consume_eol_or_comment()?
       end
@@ -2698,7 +2718,7 @@ class YamlParser
     col = self.current_col()
     val = self.parse_block_value(col)?
     _ = self.skip_empty_and_comment_lines()?
-    if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+    if @pos < @src.len and self.is_doc_marker_at_col0('.')
       @pos += 3
       _ = self.consume_eol_or_comment()?
     end
@@ -2712,7 +2732,7 @@ class YamlParser
       if @pos >= @src.len
         break
       end
-      while @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+      while @pos < @src.len and self.is_doc_marker_at_col0('.')
         @pos += 3
         _ = self.consume_eol_or_comment()?
         _ = self.skip_empty_and_comment_lines()?
@@ -2735,7 +2755,7 @@ class YamlParser
     if @pos >= @src.len
       return Result[YamlValue, String].ok(YamlValue.ynull)
     end
-    if self.is_doc_marker_at(@pos, '-')
+    if self.is_doc_marker_at_col0('-')
       @pos += 3
       self.skip_horiz_spaces()
       if @pos < @src.len and @src[@pos] != '#' and !self.is_eol_at(@pos)
@@ -2745,7 +2765,7 @@ class YamlParser
           _ = self.consume_eol_or_comment()?
           _ = self.skip_empty_and_comment_lines()?
           if @pos < @src.len and !self.is_doc_boundary()
-            v = self.parse_block_value_with_tag(self.current_col(), props.tag, props.line)?
+            v = self.parse_block_value_with_tag(self.current_col(), props.tag, props.line, -1)?
           else
             v = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
           end
@@ -2754,7 +2774,7 @@ class YamlParser
           v = self.parse_inline_value_with_props(-1, props)?
         end
         _ = self.skip_empty_and_comment_lines()?
-        if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+        if @pos < @src.len and self.is_doc_marker_at_col0('.')
           @pos += 3
           _ = self.consume_eol_or_comment()?
         end
@@ -2767,18 +2787,25 @@ class YamlParser
       _ = self.consume_eol_or_comment()?
       _ = self.skip_empty_and_comment_lines()?
     end
-    if @pos >= @src.len or self.is_doc_marker_at(@pos, '.')
+    if @pos >= @src.len or self.is_doc_marker_at_col0('.')
       if @pos < @src.len
         @pos += 3
         _ = self.consume_eol_or_comment()?
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len
+          return Result[YamlValue, String].err("yaml: unexpected trailing content on line #{self.line_at(@pos)}")
+        end
       end
       return Result[YamlValue, String].ok(YamlValue.ynull)
+    end
+    if self.is_doc_marker_at_col0('-')
+      return Result[YamlValue, String].err("yaml: unexpected multiple documents on line #{self.line_at(@pos)}")
     end
 
     col = self.current_col()
     val = self.parse_block_value(col)?
     _ = self.skip_empty_and_comment_lines()?
-    if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+    if @pos < @src.len and self.is_doc_marker_at_col0('.')
       @pos += 3
       _ = self.consume_eol_or_comment()?
       _ = self.skip_empty_and_comment_lines()?

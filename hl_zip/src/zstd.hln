@@ -1517,8 +1517,19 @@ def decompress_frame(src: Slice[U8]) -> Result[DecodedBuffer, String]
     frame_start = out_len
     saw_frame = true
 
-    if meta.has_content_size and meta.content_size <= 268435456
-      if !zstd_ensure_out(&out_sl, &out_cap, out_len, frame_start + meta.content_size.to_usize)
+    if meta.has_content_size and ip + 3 <= src.len
+      hint_max: Usize = 67108864
+      if src.len < 4194304
+        hint_max = src.len * 16
+      end
+      if hint_max < 65536
+        hint_max = 65536
+      end
+      pre_sz = hint_max
+      if meta.content_size < hint_max.to_u64
+        pre_sz = meta.content_size.to_usize
+      end
+      if !zstd_ensure_out(&out_sl, &out_cap, out_len, frame_start + pre_sz)
         Heap.free_slice(out_sl)
         return Result[DecodedBuffer, String].err("zstd output allocation failed")
       end
@@ -2804,7 +2815,7 @@ def zstd_compress_block(
         end
       end
 
-      if best_ml < 128
+      if best_ml < 128 and best_ml < max_l
         cur = cand
         steps: Usize = 0
         while cur != zstd_null_pos and steps < chain_len
@@ -2813,7 +2824,7 @@ def zstd_compress_block(
             break
           end
           off = ip - cpos
-          if best_ml < 4 or src[cpos + best_ml] == src[ip + best_ml]
+          if best_ml < 4 or (best_ml < max_l and src[cpos + best_ml] == src[ip + best_ml])
             ml = zstd_match_len(src, cpos, ip, max_l)
             if ml >= 4
               sc = (ml * 6).to_i64 - (4 + zstd_log2_u32(off.to_u32)).to_i64
@@ -2821,7 +2832,7 @@ def zstd_compress_block(
                 best_ml = ml
                 best_off = off
                 best_sc = sc
-                if ml >= 128
+                if ml >= 128 or ml >= max_l
                   break
                 end
               end
@@ -2845,11 +2856,11 @@ def zstd_compress_block(
             if cpos1 >= ip + 1 or (ip + 1 - cpos1) > win_max
               break
             end
-            if next_ml < 4 or src[cpos1 + next_ml] == src[ip + 1 + next_ml]
+            if next_ml < 4 or (next_ml < max_l1 and src[cpos1 + next_ml] == src[ip + 1 + next_ml])
               ml1 = zstd_match_len(src, cpos1, ip + 1, max_l1)
               if ml1 > next_ml
                 next_ml = ml1
-                if ml1 >= best_ml + 2
+                if ml1 >= best_ml + 2 or ml1 >= max_l1
                   break
                 end
               end

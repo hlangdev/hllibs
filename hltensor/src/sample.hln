@@ -213,9 +213,6 @@ def sample_next_token(logits: Ptr[F32], vocab_size: Usize, cfg: SamplerConfig, h
   k_cap = cfg.top_k
   if k_cap == 0 or k_cap > vocab_size
     k_cap = vocab_size
-    if k_cap > 512
-      k_cap = 512
-    end
   end
 
   # Maintain a min-heap of the top k_cap logits in one pass before exponentiating/normalizing.

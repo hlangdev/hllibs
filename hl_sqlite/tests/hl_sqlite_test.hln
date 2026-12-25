@@ -1876,3 +1876,115 @@ def test_sqlite_col_blob_opt() -> Void
     t.fail("open_memory err: #{e}")
   end
 end
+
+@[nogc]
+def sql_fn_nogc_text_or_err(ctx: sqlite.SqlContext, args: sqlite.SqlArgs) -> Void
+  v = args.get(0)
+  if v == nil or v.is_null()
+    ctx.result_error("err_nogc")
+    return
+  end
+  ctx.result_text("ok_nogc")
+end
+
+def test_sqlite_nul_guards_nogc_results_multi_stmt_and_changes() -> Void
+  # 1. Embedded NUL rejected in open_flags / open
+  nul_path = "/tmp/hl_sqlite_nul_guard_test.db"
+  _ = fs.remove(nul_path)
+  t.assert(result.is_err(sqlite.open(nul_path + "\0_ignored")), "open rejects embedded NUL in path")
+  t.assert(!fs.exists(nul_path), "open with embedded NUL did not create truncated file")
+
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);")), "create users")
+    t.assert(result.is_ok(db.exec("INSERT INTO users VALUES (1, 'alice'), (2, 'bob');")), "seed users")
+
+    # 2. Embedded NUL rejected in exec, prepare, param_index, backup_to, open_blob, register/unregister, is_readonly
+    t.assert(result.is_err(db.exec("DELETE FROM users\0 WHERE id = 1;")), "exec rejects embedded NUL")
+    t.assert(result.is_err(db.prepare("DELETE FROM users\0 WHERE id = ?1;")), "prepare rejects embedded NUL")
+    match db.query_i64("SELECT COUNT(*) FROM users;")
+    when .ok(cnt)
+      t.assert(cnt != nil and cnt == 2, "both rows intact after NUL-rejected exec/prepare")
+    when .err(e)
+      t.fail("count after NUL guards err: #{e}")
+    end
+
+    match db.prepare("SELECT :a;")
+    when .ok(st)
+      defer st.finalize()
+      t.assert(result.is_err(st.param_index(":a\0extra")), "param_index rejects embedded NUL")
+    when .err(e)
+      t.fail("prepare :a err: #{e}")
+    end
+
+    t.assert(!db.is_readonly("main\0extra"), "is_readonly rejects embedded NUL")
+    t.assert(result.is_err(db.open_blob("main", "users\0x", "name", 1)), "open_blob rejects embedded NUL")
+    t.assert(result.is_err(db.register_scalar_fn("fn\0x", 1, &sql_fn_nogc_text_or_err)), "register_scalar_fn rejects embedded NUL")
+    t.assert(result.is_err(db.unregister_fn("fn\0x", 1)), "unregister_fn rejects embedded NUL")
+    match sqlite.open_memory()
+    when .ok(dst)
+      defer dst.close()
+      t.assert(result.is_err(db.backup_to(dst, "main\0x", "main")), "backup_to rejects embedded NUL")
+    when .err(e)
+      t.fail("open dst err: #{e}")
+    end
+
+    # 3. @[nogc] SqlContext.result_text and SqlContext.result_error usable from scalar callbacks
+    t.assert(result.is_ok(db.register_scalar_fn("nogc_text_or_err", 1, &sql_fn_nogc_text_or_err)), "register nogc_text_or_err")
+    match db.query_str("SELECT nogc_text_or_err(1);")
+    when .ok(s)
+      t.assert_eq_str(s ?? "", "ok_nogc", "result_text works from @[nogc] callback")
+    when .err(e)
+      t.fail("nogc_text_or_err ok err: #{e}")
+    end
+    t.assert(result.is_err(db.query_str("SELECT nogc_text_or_err(NULL);")), "result_error propagates from @[nogc] callback")
+
+    # 4. prepare / exec_params reject trailing SQL statements while allowing trailing comments
+    t.assert(result.is_err(db.prepare("SELECT 1; SELECT 2;")), "prepare rejects multiple statements")
+    t.assert(result.is_err(db.prepare("SELECT 1; /* unclosed")), "prepare rejects unclosed trailing block comment")
+    t.assert(result.is_err(db.exec_params("INSERT INTO users VALUES (?1, 'c'); INSERT INTO users VALUES (99, 'x');", [sqlite.SqlVal.int_val(3)])), "exec_params rejects multiple statements")
+
+    match db.prepare("SELECT 1; -- trailing line comment\n /* block comment */ ")
+    when .ok(st_ok)
+      defer st_ok.finalize()
+      t.assert(result.is_ok(st_ok.step()), "prepare allows trailing whitespace and comments")
+    when .err(e)
+      t.fail("prepare with trailing comments err: #{e}")
+    end
+
+    # 5. exec_params and batch_insert do not report stale changes() on non-DML statements
+    match db.exec_params("INSERT INTO users VALUES (?1, 'carol');", [sqlite.SqlVal.int_val(3)])
+    when .ok(ch1)
+      t.assert_eq(ch1.to_i64, 1, "exec_params INSERT reports 1 change")
+    when .err(e)
+      t.fail("exec_params insert err: #{e}")
+    end
+
+    match db.exec_params("SELECT * FROM users;", Array[sqlite.SqlVal].new())
+    when .ok(ch_sel)
+      t.assert_eq(ch_sel.to_i64, 0, "exec_params SELECT reports 0 changes (not stale 1)")
+    when .err(e)
+      t.fail("exec_params select err: #{e}")
+    end
+
+    match db.exec_params("CREATE TABLE extra_tbl (x INTEGER);", Array[sqlite.SqlVal].new())
+    when .ok(ch_ddl)
+      t.assert_eq(ch_ddl.to_i64, 0, "exec_params DDL reports 0 changes")
+    when .err(e)
+      t.fail("exec_params ddl err: #{e}")
+    end
+
+    sel_rows = Array[Array[sqlite.SqlVal]].new()
+    sel_rows.push([sqlite.SqlVal.int_val(1)])
+    sel_rows.push([sqlite.SqlVal.int_val(2)])
+    match db.batch_insert("SELECT ?1;", sel_rows)
+    when .ok(ch_batch_sel)
+      t.assert_eq(ch_batch_sel, 0, "batch_insert on non-DML SELECT reports 0 changes")
+    when .err(e)
+      t.fail("batch_insert select err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end

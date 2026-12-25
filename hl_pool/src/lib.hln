@@ -89,6 +89,90 @@ priv def indefinite_wait_pause(spin_iter: Usize) -> Void
   end
 end
 
+# Atomic teardown gate: bit 63 = closing, bit 62 = teardown done, bits 0..61 = active callers.
+const life_closed_bit: U64 = 0x8000000000000000
+const life_done_bit: U64 = 0x4000000000000000
+const life_count_mask: U64 = 0x3FFFFFFFFFFFFFFF
+
+@[repr(C)]
+priv struct LifeGate
+  state: AtomicU64
+
+  @[nogc]
+  mut def try_enter() -> Bool
+    cur = @state.load_acquire()
+    while true
+      if (cur & (life_closed_bit | life_done_bit)) != 0
+        return false
+      end
+      if @state.cas(cur, cur + 1)
+        return true
+      end
+      cur = @state.load_acquire()
+    end
+    false
+  end
+
+  @[nogc]
+  mut def leave() -> Void
+    _ = @state.fetch_sub(1)
+  end
+
+  @[nogc]
+  mut def is_closing() -> Bool
+    (@state.load_acquire() & (life_closed_bit | life_done_bit)) != 0
+  end
+
+  @[nogc]
+  mut def begin_close() -> Bool
+    cur = @state.load_acquire()
+    while true
+      if (cur & (life_closed_bit | life_done_bit)) != 0
+        return false
+      end
+      if @state.cas(cur, cur | life_closed_bit)
+        return true
+      end
+      cur = @state.load_acquire()
+    end
+    false
+  end
+
+  @[nogc]
+  mut def wait_quiescent() -> Void
+    spin: Usize = 0
+    while (@state.load_acquire() & life_count_mask) != 0
+      indefinite_wait_pause(spin)
+      spin += 1
+    end
+  end
+
+  @[nogc]
+  mut def mark_done() -> Void
+    cur = @state.load_acquire()
+    while true
+      if @state.cas(cur, cur | life_done_bit)
+        return
+      end
+      cur = @state.load_acquire()
+    end
+  end
+
+  @[nogc]
+  mut def wait_done() -> Void
+    spin: Usize = 0
+    while (@state.load_acquire() & life_done_bit) == 0
+      indefinite_wait_pause(spin)
+      spin += 1
+    end
+  end
+end
+
+@[nogc]
+priv def life_gate_new() -> LifeGate
+  LifeGate.new(AtomicU64.zero())
+end
+
 # Lock-free atomic boolean flag usable inside @[nogc] worker callbacks.
 @[repr(C)]
 struct AtomicFlag
@@ -144,6 +228,7 @@ class WaitGroup
   waiters: I64
   destroyed: Bool
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize()
     @mtx = Mutex.new()
@@ -152,12 +237,14 @@ class WaitGroup
     @waiters = 0
     @destroyed = false
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def add(n: I64) -> Bool
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -185,9 +272,10 @@ class WaitGroup
   end
 
   def count_value() -> I64
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -199,9 +287,10 @@ class WaitGroup
   end
 
   def wait() -> Void
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -219,9 +308,10 @@ class WaitGroup
   end
 
   def wait_timeout_ms(timeout_ms: I64) -> Bool
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -257,7 +347,8 @@ class WaitGroup
   end
 
   def destroy() -> Void
-    if @destroyed_flag.cas(0, 1)
+    if @life.begin_close()
+      @destroyed_flag.store_release(1)
       @mtx.lock()
       @destroyed = true
       @cv.broadcast()
@@ -265,8 +356,10 @@ class WaitGroup
         @cv.wait(@mtx)
       end
       @mtx.unlock()
+      @life.wait_quiescent()
       @cv.destroy()
       @mtx.destroy()
+      @life.mark_done()
     end
   end
 end
@@ -280,6 +373,7 @@ class Barrier
   waiters: I64
   destroyed: Bool
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize(parties: I64)
     p = parties
@@ -294,6 +388,7 @@ class Barrier
     @waiters = 0
     @destroyed = false
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def parties() -> I64
@@ -301,9 +396,10 @@ class Barrier
   end
 
   def wait() -> Bool
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -331,7 +427,8 @@ class Barrier
   end
 
   def destroy() -> Void
-    if @destroyed_flag.cas(0, 1)
+    if @life.begin_close()
+      @destroyed_flag.store_release(1)
       @mtx.lock()
       @destroyed = true
       @cv.broadcast()
@@ -339,8 +436,10 @@ class Barrier
         @cv.wait(@mtx)
       end
       @mtx.unlock()
+      @life.wait_quiescent()
       @cv.destroy()
       @mtx.destroy()
+      @life.mark_done()
     end
   end
 end
@@ -349,22 +448,25 @@ class Once
   state: AtomicI32
   mtx: Mutex
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize()
     @state = AtomicI32.new(0)
     @mtx = Mutex.new()
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def call(f: Fn() -> Void) -> Void
     if @state.load_acquire() == 2
       return
     end
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
-    if @state.load_acquire() == 0 and @destroyed_flag.load_acquire() == 0
+    if @state.load_acquire() == 0 and !@life.is_closing()
       @state.store_release(1)
       f()
       @state.store_release(2)
@@ -383,10 +485,13 @@ class Once
   end
 
   def destroy() -> Void
-    if @destroyed_flag.cas(0, 1)
+    if @life.begin_close()
+      @destroyed_flag.store_release(1)
       @mtx.lock()
       @mtx.unlock()
+      @life.wait_quiescent()
       @mtx.destroy()
+      @life.mark_done()
     end
   end
 end
@@ -401,6 +506,7 @@ class RwLock
   waiters: I64
   destroyed: Bool
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize()
     @mtx = Mutex.new()
@@ -412,12 +518,14 @@ class RwLock
     @waiters = 0
     @destroyed = false
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def read_lock() -> Void
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -437,9 +545,10 @@ class RwLock
   end
 
   def try_read_lock() -> Bool
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed or @writer_active or @writers_waiting > 0
       @mtx.unlock()
@@ -451,11 +560,12 @@ class RwLock
   end
 
   def read_unlock() -> Void
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
-    if @readers > 0
+    if !@destroyed and @readers > 0
       @readers -= 1
       if @readers == 0 and @writers_waiting > 0
         @write_cv.signal()
@@ -465,9 +575,10 @@ class RwLock
   end
 
   def write_lock() -> Void
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed
       @mtx.unlock()
@@ -489,9 +600,10 @@ class RwLock
   end
 
   def try_write_lock() -> Bool
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @destroyed or @writer_active or @readers > 0
       @mtx.unlock()
@@ -503,21 +615,25 @@ class RwLock
   end
 
   def write_unlock() -> Void
-    if @destroyed_flag.load_acquire() != 0
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
-    @writer_active = false
-    if @writers_waiting > 0
-      @write_cv.signal()
-    else
-      @read_cv.broadcast()
+    if !@destroyed
+      @writer_active = false
+      if @writers_waiting > 0
+        @write_cv.signal()
+      else
+        @read_cv.broadcast()
+      end
     end
     @mtx.unlock()
   end
 
   def destroy() -> Void
-    if @destroyed_flag.cas(0, 1)
+    if @life.begin_close()
+      @destroyed_flag.store_release(1)
       @mtx.lock()
       @destroyed = true
       @read_cv.broadcast()
@@ -526,9 +642,11 @@ class RwLock
         @write_cv.wait(@mtx)
       end
       @mtx.unlock()
+      @life.wait_quiescent()
       @read_cv.destroy()
       @write_cv.destroy()
       @mtx.destroy()
+      @life.mark_done()
     end
   end
 end
@@ -672,6 +790,7 @@ class TaskScope
   err_msg: String?
   closed: Bool
   cleaned_up: AtomicI32
+  life: LifeGate
 
   def initialize(@pool: ThreadPool)
     @tok = CancelToken.new()
@@ -680,6 +799,7 @@ class TaskScope
     @err_msg = nil
     @closed = false
     @cleaned_up = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def token() -> CancelToken
@@ -695,22 +815,24 @@ class TaskScope
   end
 
   def fail(err: String) -> Void
-    if @cleaned_up.load_acquire() != 0
+    if !@life.try_enter()
       @tok.cancel()
       return
     end
     @mtx.lock()
-    if @err_msg == nil
+    if !@closed and @err_msg == nil
       @err_msg = err
     end
     @mtx.unlock()
+    @life.leave()
     @tok.cancel()
   end
 
   def error() -> String?
-    if @cleaned_up.load_acquire() != 0
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     e = @err_msg
     @mtx.unlock()
@@ -718,16 +840,18 @@ class TaskScope
   end
 
   def spawn(task: Fn(CancelToken) -> Void) -> Bool
-    if @cleaned_up.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
     @mtx.lock()
     if @closed
       @mtx.unlock()
+      @life.leave()
       return false
     end
     added = @wg.add(1)
     @mtx.unlock()
+    @life.leave()
     if !added
       return false
     end
@@ -754,13 +878,16 @@ class TaskScope
   end
 
   def join_and_close() -> Void
-    if @cleaned_up.cas(0, 1)
+    if @life.begin_close()
+      @cleaned_up.store_release(1)
       @mtx.lock()
       @closed = true
       @mtx.unlock()
+      @life.wait_quiescent()
       @wg.wait()
       @wg.destroy()
       @mtx.destroy()
+      @life.mark_done()
     end
   end
 end
@@ -847,6 +974,7 @@ class ThreadPool
   stopping: Bool
   shut_down: Bool
   shutdown_flag: AtomicI32
+  life: LifeGate
   workers: Array[Thread]
   n_workers: Usize
 
@@ -866,6 +994,7 @@ class ThreadPool
     @stopping = false
     @shut_down = false
     @shutdown_flag = AtomicI32.new(0)
+    @life = life_gate_new()
     @workers = Array[Thread].new()
     @n_workers = nw
 
@@ -895,13 +1024,14 @@ class ThreadPool
 
   @[nogc]
   def is_shutdown() -> Bool
-    @shutdown_flag.load_acquire() != 0
+    @life.is_closing()
   end
 
   def queued_count() -> Usize
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     @mtx.lock()
     if @shut_down
       @mtx.unlock()
@@ -913,40 +1043,46 @@ class ThreadPool
   end
 
   def try_submit(task: Fn() -> Void) -> Bool
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
     @mtx.lock()
     if @stopping or @shut_down
       @mtx.unlock()
+      @life.leave()
       return false
     end
     if @workers.len == 0
       @mtx.unlock()
+      @life.leave()
       task()
       return true
     end
     if @max_queue > 0 and (@queue.len - @head) >= @max_queue
       @mtx.unlock()
+      @life.leave()
       return false
     end
     @queue.push(task)
     @work_cv.signal()
     @mtx.unlock()
+    @life.leave()
     true
   end
 
   def try_submit_timeout_ms(task: Fn() -> Void, timeout_ms: I64) -> Bool
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
     @mtx.lock()
     if @stopping or @shut_down
       @mtx.unlock()
+      @life.leave()
       return false
     end
     if @workers.len == 0
       @mtx.unlock()
+      @life.leave()
       task()
       return true
     end
@@ -954,10 +1090,12 @@ class ThreadPool
       @queue.push(task)
       @work_cv.signal()
       @mtx.unlock()
+      @life.leave()
       return true
     end
     if timeout_ms <= 0
       @mtx.unlock()
+      @life.leave()
       return false
     end
     deadline = deadline_from_timeout_ms(timeout_ms)
@@ -983,26 +1121,30 @@ class ThreadPool
       @space_cv.broadcast()
     end
     @mtx.unlock()
+    @life.leave()
     ok
   end
 
   def submit(task: Fn() -> Void) -> Bool
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return false
     end
     @mtx.lock()
     if @stopping or @shut_down
       @mtx.unlock()
+      @life.leave()
       return false
     end
     if @workers.len == 0
       @mtx.unlock()
+      @life.leave()
       task()
       return true
     end
     if @max_queue > 0
       if (@queue.len - @head) >= @max_queue and g_active_pool_id == @pool_id
         @mtx.unlock()
+        @life.leave()
         task()
         return true
       end
@@ -1016,12 +1158,14 @@ class ThreadPool
           @space_cv.broadcast()
         end
         @mtx.unlock()
+        @life.leave()
         return false
       end
     end
     @queue.push(task)
     @work_cv.signal()
     @mtx.unlock()
+    @life.leave()
     true
   end
 
@@ -1041,7 +1185,7 @@ class ThreadPool
       end
     end
     num_chunks = (total - 1) / cs + 1
-    if num_chunks <= 1 or @n_workers <= 1 or @shutdown_flag.load_acquire() != 0 or g_active_pool_id == @pool_id
+    if num_chunks <= 1 or @n_workers <= 1 or @life.is_closing() or g_active_pool_id == @pool_id
       body(0, total)
       return
     end
@@ -1106,16 +1250,11 @@ class ThreadPool
   end
 
   def wait_idle() -> Void
-    st = @shutdown_flag.load_acquire()
-    if st == 2
+    if !@life.try_enter()
+      @life.wait_done()
       return
     end
-    if st == 1
-      while @shutdown_flag.load_acquire() == 1
-        sync.cpu_pause()
-      end
-      return
-    end
+    defer @life.leave()
     @mtx.lock()
     @idle_waiters += 1
     while (@head < @queue.len or @active_tasks > 0) and !@shut_down
@@ -1129,12 +1268,11 @@ class ThreadPool
   end
 
   def shutdown() -> Void
-    if !@shutdown_flag.cas(0, 1)
-      while @shutdown_flag.load_acquire() == 1
-        sync.cpu_pause()
-      end
+    if !@life.begin_close()
+      @life.wait_done()
       return
     end
+    @shutdown_flag.store_release(1)
     @mtx.lock()
     @stopping = true
     @work_cv.broadcast()
@@ -1161,11 +1299,13 @@ class ThreadPool
     end
     @mtx.unlock()
 
+    @life.wait_quiescent()
     @work_cv.destroy()
     @space_cv.destroy()
     @idle_cv.destroy()
     @mtx.destroy()
     @shutdown_flag.store_release(2)
+    @life.mark_done()
   end
 end
 
@@ -1184,6 +1324,7 @@ class Semaphore
   waiters: I64
   closed: Bool
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize(initial_permits: Usize = 0)
     @mtx = Mutex.new()
@@ -1192,16 +1333,18 @@ class Semaphore
     @waiters = 0
     @closed = false
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def is_destroyed() -> Bool
-    @destroyed_flag.load_acquire() != 0
+    @life.is_closing()
   end
 
   def available() -> Usize
-    if self.is_destroyed()
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     @mtx.lock()
     p = @permits
     @mtx.unlock()
@@ -1209,9 +1352,10 @@ class Semaphore
   end
 
   def try_acquire_many(n: Usize) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @closed or self.is_destroyed()
       @mtx.unlock()
@@ -1235,9 +1379,10 @@ class Semaphore
   end
 
   def acquire_many(n: Usize) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @closed or self.is_destroyed()
       @mtx.unlock()
@@ -1269,9 +1414,10 @@ class Semaphore
   end
 
   def try_acquire_many_timeout_ms(n: Usize, timeout_ms: I64) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @closed or self.is_destroyed()
       @mtx.unlock()
@@ -1320,9 +1466,10 @@ class Semaphore
   end
 
   def release_many(n: Usize) -> Void
-    if n == 0 or self.is_destroyed()
+    if n == 0 or !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if !self.is_destroyed() and !@closed
       z: Usize = 0
@@ -1342,9 +1489,10 @@ class Semaphore
   end
 
   def close() -> Void
-    if self.is_destroyed()
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     @closed = true
     @cv.broadcast()
@@ -1352,9 +1500,10 @@ class Semaphore
   end
 
   def destroy() -> Void
-    if !@destroyed_flag.cas(0, 1)
+    if !@life.begin_close()
       return
     end
+    @destroyed_flag.store_release(1)
     @mtx.lock()
     @closed = true
     @cv.broadcast()
@@ -1362,8 +1511,10 @@ class Semaphore
       @cv.wait(@mtx)
     end
     @mtx.unlock()
+    @life.wait_quiescent()
     @cv.destroy()
     @mtx.destroy()
+    @life.mark_done()
   end
 end
 
@@ -1374,6 +1525,7 @@ class Latch
   rem: Usize
   waiters: I64
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize(count: Usize)
     @mtx = Mutex.new()
@@ -1381,16 +1533,18 @@ class Latch
     @rem = count
     @waiters = 0
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def is_destroyed() -> Bool
-    @destroyed_flag.load_acquire() != 0
+    @life.is_closing()
   end
 
   def remaining() -> Usize
-    if self.is_destroyed()
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     @mtx.lock()
     r = @rem
     @mtx.unlock()
@@ -1402,9 +1556,10 @@ class Latch
   end
 
   def count_down_n(n: Usize) -> Void
-    if n == 0 or self.is_destroyed()
+    if n == 0 or !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if @rem > 0
       if n >= @rem
@@ -1422,9 +1577,10 @@ class Latch
   end
 
   def wait() -> Void
-    if self.is_destroyed()
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     @waiters += 1
     while @rem > 0 and !self.is_destroyed()
@@ -1438,9 +1594,10 @@ class Latch
   end
 
   def wait_timeout_ms(timeout_ms: I64) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if self.is_destroyed()
       @mtx.unlock()
@@ -1476,9 +1633,10 @@ class Latch
   end
 
   def arrive_and_wait() -> Void
-    if self.is_destroyed()
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if @rem > 0
       @rem -= 1
@@ -1500,9 +1658,10 @@ class Latch
   end
 
   def destroy() -> Void
-    if !@destroyed_flag.cas(0, 1)
+    if !@life.begin_close()
       return
     end
+    @destroyed_flag.store_release(1)
     @mtx.lock()
     @rem = 0
     @cv.broadcast()
@@ -1510,8 +1669,10 @@ class Latch
       @cv.wait(@mtx)
     end
     @mtx.unlock()
+    @life.wait_quiescent()
     @cv.destroy()
     @mtx.destroy()
+    @life.mark_done()
   end
 end
 
@@ -1528,6 +1689,7 @@ class Channel[T]
   closed: Bool
   waiters: I64
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize(capacity: Usize = 16)
     c = capacity
@@ -1550,10 +1712,11 @@ class Channel[T]
     @closed = false
     @waiters = 0
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def is_destroyed() -> Bool
-    @destroyed_flag.load_acquire() != 0
+    @life.is_closing()
   end
 
   def capacity() -> Usize
@@ -1561,9 +1724,10 @@ class Channel[T]
   end
 
   def len() -> Usize
-    if self.is_destroyed()
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     @mtx.lock()
     c = @count
     @mtx.unlock()
@@ -1571,9 +1735,10 @@ class Channel[T]
   end
 
   def is_closed() -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return true
     end
+    defer @life.leave()
     @mtx.lock()
     cl = @closed
     @mtx.unlock()
@@ -1581,9 +1746,10 @@ class Channel[T]
   end
 
   def try_send(val: T) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @closed or self.is_destroyed() or @count >= @cap
       @mtx.unlock()
@@ -1598,9 +1764,10 @@ class Channel[T]
   end
 
   def send(val: T) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     @waiters += 1
     while @count >= @cap and !@closed and !self.is_destroyed()
@@ -1624,9 +1791,10 @@ class Channel[T]
   end
 
   def try_send_timeout_ms(val: T, timeout_ms: I64) -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @closed or self.is_destroyed()
       @mtx.unlock()
@@ -1674,9 +1842,10 @@ class Channel[T]
   end
 
   def try_recv() -> T?
-    if self.is_destroyed()
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     if self.is_destroyed() or @count == 0
       @mtx.unlock()
@@ -1692,9 +1861,10 @@ class Channel[T]
   end
 
   def recv() -> T?
-    if self.is_destroyed()
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     @waiters += 1
     while @count == 0 and !@closed and !self.is_destroyed()
@@ -1717,9 +1887,10 @@ class Channel[T]
   end
 
   def try_recv_timeout_ms(timeout_ms: I64) -> T?
-    if self.is_destroyed()
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     if self.is_destroyed()
       @mtx.unlock()
@@ -1768,9 +1939,10 @@ class Channel[T]
   end
 
   def close() -> Void
-    if self.is_destroyed()
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     @closed = true
     @not_empty.broadcast()
@@ -1779,9 +1951,10 @@ class Channel[T]
   end
 
   def destroy() -> Void
-    if !@destroyed_flag.cas(0, 1)
+    if !@life.begin_close()
       return
     end
+    @destroyed_flag.store_release(1)
     @mtx.lock()
     @closed = true
     @not_empty.broadcast()
@@ -1790,9 +1963,11 @@ class Channel[T]
       @not_empty.wait(@mtx)
     end
     @mtx.unlock()
+    @life.wait_quiescent()
     @not_empty.destroy()
     @not_full.destroy()
     @mtx.destroy()
+    @life.mark_done()
   end
 end
 
@@ -1805,6 +1980,7 @@ class Future[T]
   val: T?
   waiters: I64
   destroyed_flag: AtomicI32
+  life: LifeGate
 
   def initialize()
     @mtx = Mutex.new()
@@ -1814,16 +1990,18 @@ class Future[T]
     @val = nil
     @waiters = 0
     @destroyed_flag = AtomicI32.new(0)
+    @life = life_gate_new()
   end
 
   def is_destroyed() -> Bool
-    @destroyed_flag.load_acquire() != 0
+    @life.is_closing()
   end
 
   def is_done() -> Bool
-    if self.is_destroyed()
+    if !@life.try_enter()
       return true
     end
+    defer @life.leave()
     @mtx.lock()
     r = @ready
     @mtx.unlock()
@@ -1831,9 +2009,10 @@ class Future[T]
   end
 
   def complete(v: T) -> Void
-    if self.is_destroyed()
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if !@ready
       @val = v
@@ -1845,9 +2024,10 @@ class Future[T]
   end
 
   def cancel() -> Void
-    if self.is_destroyed()
+    if !@life.try_enter()
       return
     end
+    defer @life.leave()
     @mtx.lock()
     if !@ready
       @val = nil
@@ -1859,9 +2039,10 @@ class Future[T]
   end
 
   def try_get() -> T?
-    if self.is_destroyed()
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     out: T? = nil
     if @ready and @has_val
@@ -1872,9 +2053,10 @@ class Future[T]
   end
 
   def await_opt() -> T?
-    if self.is_destroyed()
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     @waiters += 1
     while !@ready and !self.is_destroyed()
@@ -1897,9 +2079,10 @@ class Future[T]
   end
 
   def await_timeout_ms(timeout_ms: I64) -> T?
-    if self.is_destroyed()
+    if !@life.try_enter()
       return nil
     end
+    defer @life.leave()
     @mtx.lock()
     if self.is_destroyed()
       @mtx.unlock()
@@ -1942,9 +2125,10 @@ class Future[T]
   end
 
   def destroy() -> Void
-    if !@destroyed_flag.cas(0, 1)
+    if !@life.begin_close()
       return
     end
+    @destroyed_flag.store_release(1)
     @mtx.lock()
     @ready = true
     @cv.broadcast()
@@ -1952,8 +2136,10 @@ class Future[T]
       @cv.wait(@mtx)
     end
     @mtx.unlock()
+    @life.wait_quiescent()
     @cv.destroy()
     @mtx.destroy()
+    @life.mark_done()
   end
 end
 
@@ -2311,6 +2497,7 @@ class ScheduledExecutor
   stopping: Bool
   shut_down: Bool
   shutdown_flag: AtomicI32
+  life: LifeGate
   worker: Thread
 
   def initialize()
@@ -2322,6 +2509,7 @@ class ScheduledExecutor
     @stopping = false
     @shut_down = false
     @shutdown_flag = AtomicI32.new(0)
+    @life = life_gate_new()
     @worker = Thread.new(0, nil)
 
     exec_ref = self
@@ -2402,13 +2590,14 @@ class ScheduledExecutor
 
   @[nogc]
   def is_shutdown() -> Bool
-    @shutdown_flag.load_acquire() != 0
+    @life.is_closing()
   end
 
   def schedule_after_ms(delay_ms: I64, task: Fn() -> Void) -> U64
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     due_ns = time.monotonic_ns()
     if delay_ms > 0
       due_ns = deadline_from_timeout_ms(delay_ms)
@@ -2430,9 +2619,10 @@ class ScheduledExecutor
   # Schedules a task repeating every interval_ms (clamped >= 1ms).
   # max_runs > 0 executes up to max_runs times; max_runs <= 0 repeats until cancelled or shutdown.
   def schedule_periodic_ms(interval_ms: I64, max_runs: I64, task: Fn() -> Void) -> U64
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     iv = interval_ms
     if iv < 1
       iv = 1
@@ -2458,9 +2648,10 @@ class ScheduledExecutor
   end
 
   def cancel_task(id: U64) -> Bool
-    if id == 0 or @shutdown_flag.load_acquire() != 0
+    if id == 0 or !@life.try_enter()
       return false
     end
+    defer @life.leave()
     @mtx.lock()
     if @stopping or @shut_down
       @mtx.unlock()
@@ -2489,9 +2680,10 @@ class ScheduledExecutor
   end
 
   def pending_count() -> Usize
-    if @shutdown_flag.load_acquire() != 0
+    if !@life.try_enter()
       return 0
     end
+    defer @life.leave()
     @mtx.lock()
     if @stopping or @shut_down
       @mtx.unlock()
@@ -2503,12 +2695,11 @@ class ScheduledExecutor
   end
 
   def shutdown() -> Void
-    if !@shutdown_flag.cas(0, 1)
-      while @shutdown_flag.load_acquire() == 1
-        sync.cpu_pause()
-      end
+    if !@life.begin_close()
+      @life.wait_done()
       return
     end
+    @shutdown_flag.store_release(1)
     @mtx.lock()
     @stopping = true
     @cv.broadcast()
@@ -2524,8 +2715,10 @@ class ScheduledExecutor
     @running_entry = nil
     @mtx.unlock()
 
+    @life.wait_quiescent()
     @cv.destroy()
     @mtx.destroy()
     @shutdown_flag.store_release(2)
+    @life.mark_done()
   end
 end

@@ -187,34 +187,104 @@ def extract_spdx_id(low_head: String) -> String
   str.trim(cleaned)
 end
 
-def is_osi_spdx(spdx: String) -> Bool
-  if spdx == ""
-    return false
+priv def is_osi_spdx_token(tok_in: String) -> Bool
+  tok = tok_in
+  if tok.len > 1 and tok[tok.len - 1] == 43
+    tok = tok.slice(0, tok.len - 1).to_string
   end
-  # Reject explicit closed / custom / non-permissive identifiers even in compound expressions
-  if str.contains(spdx, "proprietary") or str.starts_with(spdx, "licenseref-") or str.contains(spdx, "noncommercial") or str.contains(spdx, "commons-clause") or str.contains(spdx, "unlicensed")
-    return false
+  tok == "apache-2.0" or tok == "mit" or tok == "mit-0" or tok == "bsd-2-clause" or tok == "bsd-3-clause" or tok == "0bsd" or tok == "isc" or tok == "zlib" or tok == "unlicense" or tok == "cc0-1.0" or tok == "mpl-2.0" or tok == "epl-2.0" or tok == "epl-1.0" or tok == "osl-2.1" or tok == "osl-3.0" or tok == "cddl-1.0" or tok == "cddl-1.1" or tok == "artistic-2.0" or tok == "blueoak-1.0.0" or tok == "ncsa" or tok == "python-2.0"
+end
+
+priv def tokenize_spdx_expr(expr: String) -> Array[String]
+  out = Array[String].new()
+  i: Usize = 0
+  while i < expr.len
+    while i < expr.len
+      c = expr[i]
+      if c == 32 or c == 9 or c == 13 or c == 10 or c == 40 or c == 41
+        i += 1
+      else
+        break
+      end
+    end
+    start = i
+    while i < expr.len
+      c = expr[i]
+      if c == 32 or c == 9 or c == 13 or c == 10 or c == 40 or c == 41
+        break
+      end
+      i += 1
+    end
+    if i > start
+      out.push(expr.slice(start, i).to_string)
+    end
   end
-  if str.contains(spdx, "apache-2.0") or str.contains(spdx, "mit") or str.contains(spdx, "bsd-2-clause") or str.contains(spdx, "bsd-3-clause") or str.contains(spdx, "0bsd") or str.contains(spdx, "isc") or str.contains(spdx, "zlib") or str.contains(spdx, "unlicense") or str.contains(spdx, "cc0-1.0") or str.contains(spdx, "mpl-2.0") or str.contains(spdx, "epl-2.0") or str.contains(spdx, "epl-1.0") or str.contains(spdx, "osl-2.1") or str.contains(spdx, "osl-3.0") or str.contains(spdx, "cddl-") or str.contains(spdx, "artistic-2.0") or str.contains(spdx, "blueoak") or str.contains(spdx, "ncsa") or str.contains(spdx, "python-2.0")
-    return true
-  end
-  false
+  out
 end
 
 def is_non_osi_spdx(spdx: String) -> String
-  if spdx == ""
+  s = str.to_lower(spdx)
+  if s == ""
     return ""
   end
-  if str.contains(spdx, "proprietary") or str.contains(spdx, "unlicensed")
+  if str.contains(s, "proprietary") or str.contains(s, "unlicensed")
     return "Proprietary / unlicensed SPDX identifier"
   end
-  if str.contains(spdx, "noncommercial") or str.contains(spdx, "commons-clause")
+  if str.contains(s, "noncommercial") or str.contains(s, "commons-clause")
     return "Restricted non-OSI SPDX identifier"
   end
-  if str.starts_with(spdx, "licenseref-")
+  if str.contains(s, "licenseref-")
     return "Custom LicenseRef (non-OSI)"
   end
   ""
+end
+
+def is_osi_spdx(spdx: String) -> Bool
+  s = str.to_lower(spdx)
+  if s == ""
+    return false
+  end
+  if is_non_osi_spdx(s) != ""
+    return false
+  end
+  toks = tokenize_spdx_expr(s)
+  if toks.len == 0
+    return false
+  end
+  seen_license = false
+  expect_exception = false
+  expect_license = true
+  i: Usize = 0
+  while i < toks.len
+    tok = toks[i]
+    if expect_exception
+      if tok == "and" or tok == "or" or tok == "with"
+        return false
+      end
+      expect_exception = false
+    elsif tok == "and" or tok == "or"
+      if expect_license
+        return false
+      end
+      expect_license = true
+    elsif tok == "with"
+      if expect_license
+        return false
+      end
+      expect_exception = true
+    else
+      if !expect_license
+        return false
+      end
+      if !is_osi_spdx_token(tok)
+        return false
+      end
+      seen_license = true
+      expect_license = false
+    end
+    i += 1
+  end
+  seen_license and !expect_license and !expect_exception
 end
 
 def detect_osi_body(low: String) -> String

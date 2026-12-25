@@ -20,6 +20,16 @@ import "hlgpu/kernels"
 
 extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def t_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[U8]? = "fopen"
+extern "C" def t_fread(ptr: Ptr[U8], size: Usize, nmemb: Usize, stream: Ptr[U8]) -> Usize = "fread"
+extern "C" def t_fwrite(ptr: Ptr[U8], size: Usize, nmemb: Usize, stream: Ptr[U8]) -> Usize = "fwrite"
+extern "C" def t_fclose(stream: Ptr[U8]) -> I32 = "fclose"
+extern "C" def t_remove(path: Ptr[U8]) -> I32 = "remove"
+extern "C" def t_getpid() -> I32 = "getpid"
+
+def t_cleanup_file(path: Ptr[U8]) -> Void
+  _ = t_remove(path)
+end
 
 def test_color_packing_lerp_and_blending() -> Void
   c = rgba(0x38, 0xBD, 0xF8, 0xFF)
@@ -875,4 +885,375 @@ def test_instrument_primitives_and_icons() -> Void
     k += 1
   end
   t.assert_eq(bad_canary, 0.to_usize, "zero OOB writes across all instrument primitives and edge cases")
+end
+
+def test_canvas_stride_ppm_and_line_aa_guards() -> Void
+  w: I32 = 16
+  h: I32 = 10
+  stride: I32 = 24
+  pad: Usize = 128
+  fb_len = (h * stride).to_usize
+  total = pad + fb_len + pad
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc stride test fb")
+  defer t_free(raw)
+  buf = bitcast[Ptr[U32]](raw)
+  canary: U32 = 0xCAFEBABE.to_u32
+  i: Usize = 0
+  while i < total
+    buf[i] = canary
+    i += 1
+  end
+
+  fb = &buf[pad]
+  c = canvas_init(fb, w, h)
+  c.stride = stride
+  fill_col = rgb(18, 42, 99)
+  fill_px = color_to_argb(fill_col)
+  canvas_clear(&c, fill_col)
+
+  bad_pad: Usize = 0
+  bad_px: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_pad += 1
+    end
+    k += 1
+  end
+  y: I32 = 0
+  while y < h
+    x: I32 = 0
+    while x < stride
+      px = fb[(y * stride + x).to_usize]
+      if x < w
+        if px != fill_px
+          bad_px += 1
+        end
+      elsif px != canary
+        bad_pad += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert_eq(bad_px, 0.to_usize, "canvas_clear filled all visible pixels with stride > width")
+  t.assert_eq(bad_pad, 0.to_usize, "canvas_clear preserved stride padding and canary guards")
+
+  # Invalid stride / dimensions must not touch pixels
+  c_bad = canvas_init(fb, w, h)
+  c_bad.stride = 8
+  canvas_clear(&c_bad, rgb(255, 0, 0))
+  t.assert_eq(fb[0], fill_px, "canvas_clear ignores stride < width")
+  c_bad2 = canvas_init(fb, w, h)
+  c_bad2.stride = 0
+  canvas_clear(&c_bad2, rgb(255, 0, 0))
+  t.assert_eq(fb[0], fill_px, "canvas_clear ignores stride == 0")
+
+  # canvas_clear_parallel respects stride > width without touching padding
+  pcol = rgb(90, 120, 150)
+  ppx = color_to_argb(pcol)
+  canvas_clear_parallel(&c, pcol, 2)
+  t.assert_eq(fb[0], ppx, "canvas_clear_parallel filled (0,0)")
+  t.assert_eq(fb[((h - 1) * stride + (w - 1)).to_usize], ppx, "canvas_clear_parallel filled (w-1,h-1)")
+  t.assert_eq(fb[w.to_usize], canary, "canvas_clear_parallel preserved stride padding")
+
+  # canvas_save_ppm truncates pre-existing larger file and writes exact P6 binary payload
+  pid = t_getpid()
+  ppm_path = "/tmp/hlgraphics_test_ppm_#{pid}.ppm"
+  defer t_cleanup_file(ppm_path.cstr)
+  pre_fp = t_fopen(ppm_path.cstr, "wb")
+  t.assert(pre_fp != nil, "create pre-existing oversized file")
+  if pre_fp != nil
+    junk = StaticArray[U8, 1024].zero()
+    _ = t_fwrite(&junk[0], 1, 1024, pre_fp)
+    _ = t_fclose(pre_fp)
+  end
+
+  c_ppm = canvas_init(fb, 4, 3)
+  c_ppm.stride = stride
+  canvas_clear(&c_ppm, rgb(12, 34, 56))
+  c_ppm.pixels[(2 * c_ppm.stride + 1).to_usize] = color_to_argb(rgb(200, 150, 100))
+  t.assert(canvas_save_ppm(&c_ppm, ppm_path), "canvas_save_ppm succeeded")
+
+  rd_fp = t_fopen(ppm_path.cstr, "rb")
+  t.assert(rd_fp != nil, "open written ppm")
+  if rd_fp != nil
+    rdata = StaticArray[U8, 256].zero()
+    rn = t_fread(&rdata[0], 1, 256, rd_fp)
+    _ = t_fclose(rd_fp)
+    # "P6\n4 3\n255\n" (11 bytes) + 4*3*3 (36 bytes) = 47 bytes
+    t.assert_eq(rn, 47.to_usize, "ppm truncated and exact byte length == 47")
+    t.assert_eq(rdata[0], 80.to_u8, "ppm magic P")
+    t.assert_eq(rdata[1], 54.to_u8, "ppm magic 6")
+    # Pixel (1, 2) is index (2*4 + 1) = 9 -> offset 11 + 27 = 38
+    t.assert_eq(rdata[38], 200.to_u8, "ppm pixel (1,2) R")
+    t.assert_eq(rdata[39], 150.to_u8, "ppm pixel (1,2) G")
+    t.assert_eq(rdata[40], 100.to_u8, "ppm pixel (1,2) B")
+  end
+
+  c_zero = canvas_init(fb, 0, 4)
+  t.assert(!canvas_save_ppm(&c_zero, ppm_path), "canvas_save_ppm rejects width == 0")
+  c_sbad = canvas_init(fb, 8, 4)
+  c_sbad.stride = 4
+  t.assert(!canvas_save_ppm(&c_sbad, ppm_path), "canvas_save_ppm rejects stride < width")
+
+  # canvas_draw_line_aa guards: thickness <= 0, NaN, and extreme coordinates
+  nan_f = 0.0.to_f32 / 0.0.to_f32
+  canvas_clear(&c, rgb(0, 0, 0))
+  canvas_draw_line_aa(&c, 0, 0, 10, 10, 0.0.to_f32, rgb(255, 255, 255))
+  canvas_draw_line_aa(&c, 0, 0, 10, 10, -4.0.to_f32, rgb(255, 255, 255))
+  canvas_draw_line_aa(&c, 0, 0, 10, 10, nan_f, rgb(255, 255, 255))
+  t.assert_eq(canvas_get_pixel(&c, 5, 5), color_to_argb(rgb(0, 0, 0)), "non-positive/NaN thickness draws nothing")
+
+  canvas_draw_line_aa(&c, -2000000000, -2000000000, 2000000000, 2000000000, 100000.0.to_f32, rgb(255, 255, 255))
+  bad_line: Usize = 0
+  k = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_line += 1
+    end
+    k += 1
+  end
+  y = 0
+  while y < h
+    x = w
+    while x < stride
+      if fb[(y * stride + x).to_usize] != canary
+        bad_line += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert_eq(bad_line, 0.to_usize, "canvas_draw_line_aa extreme coords cause zero OOB writes")
+end
+
+def test_font_negative_clip_oob_guard() -> Void
+  w: I32 = 32
+  h: I32 = 24
+  stride: I32 = 40
+  pad: Usize = 256
+  fb_len = (h * stride).to_usize
+  total = pad + fb_len + pad
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc font clip canary fb")
+  defer t_free(raw)
+  buf = bitcast[Ptr[U32]](raw)
+  canary: U32 = 0xDEADBEEF.to_u32
+  i: Usize = 0
+  while i < total
+    buf[i] = canary
+    i += 1
+  end
+  fb = &buf[pad]
+  msg = "HELLO"
+
+  # 1. 8x8 fallback path with negative clip_x / clip_y
+  _ = font_draw_raw_family(nil, fb, stride, -20, -15, 40, 30, -10, -8, msg.cstr, msg.len, 16, false, 0, 0, rgb(255, 255, 255))
+  # 2. FreeType path (when available) with negative clip_x / clip_y
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+  _ = font_draw_raw_family(&fe, fb, stride, -20, -15, 40, 30, -10, -8, msg.cstr, msg.len, 16, false, 0, 0, rgb(255, 255, 255))
+
+  bad_oob: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_oob += 1
+    end
+    k += 1
+  end
+  t.assert_eq(bad_oob, 0.to_usize, "negative clip_x/clip_y produces zero OOB writes before or after fb")
+
+  # 3. Completely negative clip rect writes zero pixels anywhere
+  i = 0
+  while i < total
+    buf[i] = canary
+    i += 1
+  end
+  _ = font_draw_raw_family(nil, fb, stride, -50, -50, 20, 20, -45, -45, msg.cstr, msg.len, 16, false, 0, 0, rgb(255, 255, 255))
+  _ = font_draw_raw_family(&fe, fb, stride, -50, -50, 20, 20, -45, -45, msg.cstr, msg.len, 16, false, 0, 0, rgb(255, 255, 255))
+  touched: Usize = 0
+  i = 0
+  while i < total
+    if buf[i] != canary
+      touched += 1
+    end
+    i += 1
+  end
+  t.assert_eq(touched, 0.to_usize, "completely negative clip writes zero pixels")
+end
+
+def test_render3d_nan_perspective_wireframe_and_particle_clip() -> Void
+  nan_f = 0.0.to_f32 / 0.0.to_f32
+  t.assert(r3d_clamp01(nan_f) == 0.0.to_f32, "r3d_clamp01(NaN) == 0")
+  t.assert(r3d_clamp01(-0.5.to_f32) == 0.0.to_f32, "r3d_clamp01(-0.5) == 0")
+  t.assert(r3d_clamp01(1.5.to_f32) == 1.0.to_f32, "r3d_clamp01(1.5) == 1")
+
+  # Degenerate perspective parameters must produce finite matrix entries
+  p0 = mat4_perspective_vk(0.85.to_f32, 0.0.to_f32, 0.1.to_f32, 50.0.to_f32)
+  p1 = mat4_perspective_vk(0.85.to_f32, 1.0.to_f32, 5.0.to_f32, 5.0.to_f32)
+  p2 = mat4_perspective_vk(0.85.to_f32, nan_f, 0.1.to_f32, 50.0.to_f32)
+  mi: Usize = 0
+  bound_f: F32 = 1000000000000.0.to_f32
+  nbound_f: F32 = 0.0.to_f32 - bound_f
+  while mi < 16
+    t.assert(p0.m[mi] == p0.m[mi] and p0.m[mi] > nbound_f and p0.m[mi] < bound_f, "aspect=0 matrix finite")
+    t.assert(p1.m[mi] == p1.m[mi] and p1.m[mi] > nbound_f and p1.m[mi] < bound_f, "znear==zfar matrix finite")
+    t.assert(p2.m[mi] == p2.m[mi] and p2.m[mi] > nbound_f and p2.m[mi] < bound_f, "aspect=NaN matrix finite")
+    mi += 1
+  end
+
+  # Manual Mesh3D pushes bump revision and degenerate wireframe coords/colors render safely
+  w: I32 = 32
+  h: I32 = 32
+  pad: Usize = 128
+  fb_len = (w * h).to_usize
+  raw = t_calloc(pad + fb_len + pad, 4)
+  t.assert(raw != nil, "alloc 3d guard fb")
+  defer t_free(raw)
+  buf = bitcast[Ptr[U32]](raw)
+  canary: U32 = 0xBEEFCAFE.to_u32
+  ci: Usize = 0
+  while ci < pad + fb_len + pad
+    buf[ci] = canary
+    ci += 1
+  end
+
+  mesh = mesh3d_empty()
+  t.assert(mesh3d_init(&mesh, 16, 16), "manual mesh init")
+  defer mesh3d_destroy(&mesh)
+  rev0 = mesh.revision
+  mesh3d_push_tri_vert(&mesh, vec3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32), vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(mesh.revision > rev0, "mesh3d_push_tri_vert bumps revision")
+  rev1 = mesh.revision
+  mesh3d_push_line(&mesh, vec3(1000000000.0.to_f32, -1000000000.0.to_f32, 0.0.to_f32), vec3(nan_f, 1000000000.0.to_f32, 0.0.to_f32), vec3(-2.0.to_f32, 5.0.to_f32, nan_f))
+  t.assert(mesh.revision > rev1, "mesh3d_push_line bumps revision")
+
+  c = canvas_init(&buf[pad], w, h)
+  cpu = cpu3d_empty()
+  defer cpu3d_destroy(&cpu)
+  pc = build_push_constants_3d(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 3.0.to_f32, 1.0.to_f32, 0.5.to_f32, 0.2.to_f32, 0.5.to_f32, 0.3.to_f32, 0.0.to_f32)
+  t.assert(cpu3d_render(&cpu, &mesh, &pc, rgb(10, 10, 10), rgb(10, 10, 10), true, &c, Rect.new(0, 0, w, h)), "degenerate wireframe renders safely")
+
+  bad_c: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_c += 1
+    end
+    k += 1
+  end
+  t.assert_eq(bad_c, 0.to_usize, "degenerate wireframe wrote zero OOB bytes")
+
+  # particles_step_and_draw must not pop caller clip when clip_depth is already at max_clip_depth (16)
+  while c.clip_depth < 16
+    canvas_push_clip(&c, Rect.new(0, 0, w, h))
+  end
+  t.assert_eq(c.clip_depth, 16.to_usize, "clip stack saturated at 16")
+  ps = ParticleSystem.zero()
+  particles_burst(&ps, 16.0.to_f32, 16.0.to_f32, 4)
+  _ = particles_step_and_draw(&ps, &c, Rect.new(0, 0, w, h))
+  t.assert_eq(c.clip_depth, 16.to_usize, "particles_step_and_draw preserves full clip stack depth")
+end
+
+def test_vk_memory_type_strict_blit_guards_and_mesh_switch() -> Void
+  # 1. vkr_find_mem_type_raw must never fall back to non-matching memory types
+  mp = StaticArray[U8, 520].zero()
+  vkr_put_u32(&mp[0], 0, 2)  # memoryTypeCount = 2
+  vkr_put_u32(&mp[0], 4, 1)  # type 0: DEVICE_LOCAL
+  vkr_put_u32(&mp[0], 12, 6) # type 1: HOST_VISIBLE | HOST_COHERENT (no HOST_CACHED)
+
+  t.assert_eq(vkr_find_mem_type_raw(&mp[0], 0x3, 14), -1, "missing HOST_CACHED returns -1 (never DEVICE_LOCAL)")
+  t.assert_eq(vkr_find_mem_type_raw(&mp[0], 0x3, 6), 1, "HOST_VISIBLE|COHERENT selects type 1")
+  t.assert_eq(vkr_find_mem_type_raw(&mp[0], 0x1, 6), -1, "type_bits excluding host-visible returns -1")
+  t.assert_eq(vkr_find_mem_type_raw(&mp[0], 0x3, 1), 0, "DEVICE_LOCAL selects type 0")
+
+  # 2. vkr_blit_readback_rounded OOB / empty-vis / invalid-stride guards
+  cw: I32 = 32
+  ch: I32 = 32
+  cstride: I32 = 48
+  pad: Usize = 128
+  fb_len = (ch * cstride).to_usize
+  raw = t_calloc(pad + fb_len + pad, 4)
+  rb_raw = t_calloc(16 * 16, 4)
+  t.assert(raw != nil and rb_raw != nil, "alloc blit guard buffers")
+  if raw == nil or rb_raw == nil
+    return
+  end
+  defer t_free(raw)
+  defer t_free(rb_raw)
+  rb_p: Ptr[U8] = rb_raw
+  buf = bitcast[Ptr[U32]](raw)
+  rb_u32 = bitcast[Ptr[U32]](rb_p)
+  canary: U32 = 0xCAFEBABE.to_u32
+  bi: Usize = 0
+  while bi < pad + fb_len + pad
+    buf[bi] = canary
+    bi += 1
+  end
+  ri: Usize = 0
+  while ri < 256
+    rb_u32[ri] = 0xFF112233.to_u32
+    ri += 1
+  end
+
+  c = canvas_init(&buf[pad], cw, ch)
+  c.stride = cstride
+  vkr_blit_readback_rounded(rb_p, &c, Rect.new(100, 100, 16, 16))
+  vkr_blit_readback_rounded(rb_p, &c, Rect.new(-40, -40, 16, 16))
+  c_bad = canvas_init(&buf[pad], cw, ch)
+  c_bad.stride = 16
+  vkr_blit_readback_rounded(rb_p, &c_bad, Rect.new(0, 0, 16, 16))
+  touched: Usize = 0
+  bi = 0
+  while bi < pad + fb_len + pad
+    if buf[bi] != canary
+      touched += 1
+    end
+    bi += 1
+  end
+  t.assert_eq(touched, 0.to_usize, "offscreen/invalid-stride blit writes zero bytes")
+
+  # Overhanging blit writes only inside [0..12)x[0..12) with zero canary corruption
+  vkr_blit_readback_rounded(rb_p, &c, Rect.new(-4, -4, 16, 16))
+  bad_b: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_b += 1
+    end
+    k += 1
+  end
+  t.assert_eq(bad_b, 0.to_usize, "overhanging blit produces zero canary corruption")
+
+  # 3. Switching between two distinct Mesh3D instances with identical revision triggers re-upload
+  vkc = vk3d_empty()
+  if vk3d_init(&vkc, 64, 64)
+    defer vk3d_destroy(&vkc)
+    ma = mesh3d_empty()
+    mb = mesh3d_empty()
+    t.assert(mesh3d_init(&ma, 4096, 4096) and mesh3d_init(&mb, 4096, 4096), "init two meshes")
+    defer mesh3d_destroy(&ma)
+    defer mesh3d_destroy(&mb)
+    mesh3d_build(&ma, MeshKind.cube)
+    mesh3d_build(&mb, MeshKind.sphere)
+    ma.revision = 77
+    mb.revision = 77
+
+    fb2 = t_calloc(64 * 64, 4)
+    t.assert(fb2 != nil, "alloc vk mesh switch fb")
+    defer t_free(fb2)
+    c2 = canvas_init(bitcast[Ptr[U32]](fb2), 64, 64)
+    pc = build_push_constants_3d(0.4.to_f32, 0.35.to_f32, 0.0.to_f32, 2.8.to_f32, 1.0.to_f32, 0.6.to_f32, 0.25.to_f32, 0.6.to_f32, 0.4.to_f32, 0.0.to_f32)
+    t.assert(vk3d_render(&vkc, &ma, &pc, rgb(0, 0, 0), false, &c2, Rect.new(0, 0, 64, 64)), "render mesh A")
+    t.assert_eq(vkc.uploaded_mesh_addr, bitcast[Usize](&ma), "uploaded_mesh_addr tracks mesh A")
+    t.assert_eq(vkc.uploaded_tri_count, ma.tri_count, "uploaded_tri_count matches mesh A")
+
+    t.assert(vk3d_render(&vkc, &mb, &pc, rgb(0, 0, 0), false, &c2, Rect.new(0, 0, 64, 64)), "render mesh B with same revision")
+    t.assert_eq(vkc.uploaded_mesh_addr, bitcast[Usize](&mb), "uploaded_mesh_addr switched to mesh B")
+    t.assert_eq(vkc.uploaded_tri_count, mb.tri_count, "uploaded_tri_count switched to mesh B")
+  end
 end

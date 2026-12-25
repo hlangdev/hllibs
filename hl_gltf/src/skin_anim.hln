@@ -55,13 +55,19 @@ struct KeyframeSpan
 end
 
 def wrap_anim_time(time_sec: F32, duration: F32, looping: Bool) -> F32
-  if !looping or duration <= 0.0.to_f32
+  if !math.is_finite_f32(time_sec)
+    if math.is_nan_f32(time_sec) or looping
+      return 0.0.to_f32
+    end
+    return time_sec
+  end
+  if !looping or !(duration > 0.0.to_f32) or !math.is_finite_f32(duration)
     return time_sec
   end
   t = time_sec.to_f64
   d = duration.to_f64
   wrapped = t - math.floor(t / d) * d
-  if wrapped < 0.0 or wrapped >= d
+  if !math.is_finite_f64(wrapped) or wrapped < 0.0 or wrapped >= d
     wrapped = 0.0
   end
   wrapped.to_f32
@@ -69,7 +75,7 @@ end
 
 def find_keyframe_span(times: Array[F32], t: F32) -> KeyframeSpan
   n = times.len
-  if n <= 1 or t <= times[0]
+  if n <= 1 or math.is_nan_f32(t) or t <= times[0]
     return KeyframeSpan.new(0, 0, 0.0.to_f32, 0.0.to_f32)
   end
   last = n - 1
@@ -92,9 +98,9 @@ def find_keyframe_span(times: Array[F32], t: F32) -> KeyframeSpan
   t1 = times[hi].to_f64
   dt = t1 - t0
   u: F64 = 0.0
-  if dt > 0.0
+  if dt > 0.0 and math.is_finite_f64(dt)
     u = (t.to_f64 - t0) / dt
-    if u < 0.0
+    if !math.is_finite_f64(u) or u < 0.0
       u = 0.0
     elsif u > 1.0
       u = 1.0
@@ -308,6 +314,74 @@ priv def traverse_pose_world(
   end
 end
 
+def validate_node_hierarchy(children_lists: Array[Array[Usize]]) -> Result[Bool, String]
+  n = children_lists.len
+  has_parent = Array[Bool].new()
+  visited = Array[Bool].new()
+  i: Usize = 0
+  while i < n
+    has_parent.push(false)
+    visited.push(false)
+    i += 1
+  end
+
+  i = 0
+  while i < n
+    ch = children_lists[i]
+    j: Usize = 0
+    while j < ch.len
+      c = ch[j]
+      if c >= n
+        return Result[Bool, String].err("node #{i} child index #{c} out of bounds (node count #{n})")
+      end
+      if c == i
+        return Result[Bool, String].err("node #{i} cannot reference itself as a child")
+      end
+      if has_parent[c]
+        return Result[Bool, String].err("node #{c} has multiple parents in node hierarchy")
+      end
+      has_parent[c] = true
+      j += 1
+    end
+    i += 1
+  end
+
+  # When every node has in-degree <= 1, every acyclic component is reachable from
+  # a root with has_parent == false; any remaining unvisited node lies on a cycle.
+  stack = Array[Usize].new()
+  visited_cnt: Usize = 0
+  i = 0
+  while i < n
+    if !has_parent[i]
+      stack.push(i)
+      while stack.len > 0
+        cur_opt = stack.pop()
+        if cur_opt == nil
+          break
+        end
+        cur = cur_opt
+        if visited[cur]
+          return Result[Bool, String].err("cycle detected in node hierarchy at node #{cur}")
+        end
+        visited[cur] = true
+        visited_cnt += 1
+        ch = children_lists[cur]
+        k: Usize = 0
+        while k < ch.len
+          stack.push(ch[k])
+          k += 1
+        end
+      end
+    end
+    i += 1
+  end
+
+  if visited_cnt != n
+    return Result[Bool, String].err("cycle detected in node hierarchy")
+  end
+  Result[Bool, String].ok(true)
+end
+
 def eval_pose_world_transforms(
   children_lists: Array[Array[Usize]],
   scene_roots_lists: Array[Array[Usize]],
@@ -316,6 +390,7 @@ def eval_pose_world_transforms(
   if children_lists.len != poses.len
     return Result[Array[la.Mat4], String].err("poses length (#{poses.len}) does not match node count (#{children_lists.len})")
   end
+  _ = validate_node_hierarchy(children_lists)?
   n = poses.len
   world = Array[la.Mat4].new()
   visited = Array[Bool].new()

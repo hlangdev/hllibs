@@ -405,6 +405,11 @@ end
 
 def hlav_parse_seek_table(data: Slice[U8], hdr: HlavHeader) -> Result[Array[HlavSeekEntry], String]
   entries = Array[HlavSeekEntry].new()
+  if hdr.seek_table_offset > 0
+    if hdr.seek_table_offset < hlav_header_bytes.to_u64 or hdr.seek_table_offset > data.len.to_u64
+      return Result[Array[HlavSeekEntry], String].err("invalid HLAV seek table offset")
+    end
+  end
   s_count = hdr.packet_count
   if s_count == 0
     return Result[Array[HlavSeekEntry], String].ok(entries)
@@ -412,15 +417,26 @@ def hlav_parse_seek_table(data: Slice[U8], hdr: HlavHeader) -> Result[Array[Hlav
 
   if hdr.seek_table_offset > 0
     so = hdr.seek_table_offset.to_usize
-    if so + 4 <= data.len
+    if data.len - so >= 4
       table_bytes = s_count.to_u64 * 16
       if (data.len - so - 4).to_u64 >= table_bytes and binary.get_u32_le(data, so) == hlav_seek_magic_u32
+        pend_hskt = so.to_u64
+        prev_sample: U64 = 0
         i: U32 = 0
         while i < s_count
           eo = so + 4 + i.to_usize * 16
+          s_off = binary.get_u64_le(data, eo)
+          b_off = binary.get_u64_le(data, eo + 8)
+          if i > 0 and s_off < prev_sample
+            return Result[Array[HlavSeekEntry], String].err("unsorted HLAV seek table sample offset")
+          end
+          if b_off < hlav_header_bytes.to_u64 or b_off > pend_hskt or (pend_hskt - b_off) < hlav_pkt_header_bytes.to_u64
+            return Result[Array[HlavSeekEntry], String].err("invalid HLAV seek table byte offset")
+          end
+          prev_sample = s_off
           entries.push(HlavSeekEntry {
-            sample_offset: binary.get_u64_le(data, eo),
-            byte_offset: binary.get_u64_le(data, eo + 8)
+            sample_offset: s_off,
+            byte_offset: b_off
           })
           i += 1
         end
@@ -435,13 +451,13 @@ def hlav_parse_seek_table(data: Slice[U8], hdr: HlavHeader) -> Result[Array[Hlav
   f_acc: U64 = 0
   i: U32 = 0
   while i < s_count
-    if pos + hlav_pkt_header_bytes > pend
+    if pos > pend or pend - pos < hlav_pkt_header_bytes
       return Result[Array[HlavSeekEntry], String].err("truncated HLAV packet while building seek table")
     end
     entries.push(HlavSeekEntry { sample_offset: f_acc, byte_offset: pos.to_u64 })
     nfr = binary.get_u32_le(data, pos)
     plen = binary.get_u32_le(data, pos + 4).to_usize
-    if pos + hlav_pkt_header_bytes + plen > pend
+    if plen > pend - pos - hlav_pkt_header_bytes
       return Result[Array[HlavSeekEntry], String].err("truncated HLAV packet payload while building seek table")
     end
     pos += hlav_pkt_header_bytes + plen
@@ -1892,6 +1908,9 @@ def hlav_decode_s16(data: Slice[U8], verify_crc: Bool = true) -> Result[HlavS16D
 
   pend = hlav_payload_end_offset(hdr, data.len)
   ch = hdr.channels.to_usize
+  if ch == 0 or hdr.total_frames > (0x3FFFFFFF.to_u64 / ch.to_u64)
+    return Result[HlavS16Data, String].err("HLAV decoded PCM size exceeds limit")
+  end
   tot_samples_u64 = hdr.total_frames * ch.to_u64
   if tot_samples_u64 > 0x3FFFFFFF.to_u64
     return Result[HlavS16Data, String].err("HLAV decoded PCM size exceeds limit")
@@ -1905,14 +1924,14 @@ def hlav_decode_s16(data: Slice[U8], verify_crc: Bool = true) -> Result[HlavS16D
     ch_buf = make_zero_i32_array(hlav_lms_packet_frames.to_usize * ch)
     p: U32 = 0
     while p < hdr.packet_count
-      if pos + hlav_pkt_header_bytes > pend
+      if pos > pend or pend - pos < hlav_pkt_header_bytes
         return Result[HlavS16Data, String].err("truncated HLAV packet header")
       end
       nfr = binary.get_u32_le(data, pos)
       plen = binary.get_u32_le(data, pos + 4).to_usize
       pflags = binary.get_u16_le(data, pos + 8)
       pos += hlav_pkt_header_bytes
-      if pos + plen > pend or nfr > hlav_lms_packet_frames
+      if plen > pend - pos or nfr > hlav_lms_packet_frames
         return Result[HlavS16Data, String].err("truncated HLAV packet payload")
       end
       if (pflags & 0xFFFE) != 0
@@ -1973,14 +1992,14 @@ def hlav_decode_s16(data: Slice[U8], verify_crc: Bool = true) -> Result[HlavS16D
 
     p: U32 = 0
     while p < hdr.packet_count
-      if pos + hlav_pkt_header_bytes > pend
+      if pos > pend or pend - pos < hlav_pkt_header_bytes
         return Result[HlavS16Data, String].err("truncated HLAV-MDCT packet header")
       end
       nfr = binary.get_u32_le(data, pos)
       plen = binary.get_u32_le(data, pos + 4).to_usize
       pflags = binary.get_u16_le(data, pos + 8)
       pos += hlav_pkt_header_bytes
-      if pos + plen > pend or nfr > hlav_mdct_hop
+      if plen > pend - pos or nfr > hlav_mdct_hop
         return Result[HlavS16Data, String].err("truncated HLAV-MDCT packet payload")
       end
       if (pflags & 0xFFFE) != 0
@@ -2107,15 +2126,16 @@ class HlavStream
     end
     dslice = @data.as_slice
     pend = hlav_payload_end_offset(@header, dslice.len)
-    pos = @seek_entries[pkt_idx.to_usize].byte_offset.to_usize
-    if pos + hlav_pkt_header_bytes > pend
+    raw_off = @seek_entries[pkt_idx.to_usize].byte_offset
+    if raw_off < hlav_header_bytes.to_u64 or raw_off > pend.to_u64 or (pend.to_u64 - raw_off) < hlav_pkt_header_bytes.to_u64
       return Result[Bool, String].err("truncated HLAV stream packet header")
     end
+    pos = raw_off.to_usize
     nfr = binary.get_u32_le(dslice, pos)
     plen = binary.get_u32_le(dslice, pos + 4).to_usize
     pflags = binary.get_u16_le(dslice, pos + 8)
     pos += hlav_pkt_header_bytes
-    if pos + plen > pend or nfr > hlav_lms_packet_frames
+    if plen > pend - pos or nfr > hlav_lms_packet_frames
       return Result[Bool, String].err("truncated HLAV stream packet payload")
     end
     if (pflags & 0xFFFE) != 0
@@ -2249,11 +2269,15 @@ class HlavStream
     _ = self.decode_packet(lo)?
     @cur_packet = lo + 1
     pkt_start = @seek_entries[lo.to_usize].sample_offset
-    skip = (tf - pkt_start).to_u32
-    if skip > @pkt_frames
-      skip = @pkt_frames
+    if tf < pkt_start
+      return Result[Bool, String].err("invalid HLAV seek table sample offset")
     end
-    @pkt_cursor = skip
+    skip_u64 = tf - pkt_start
+    if skip_u64 >= @pkt_frames.to_u64
+      @pkt_cursor = @pkt_frames
+    else
+      @pkt_cursor = skip_u64.to_u32
+    end
     Result[Bool, String].ok(true)
   end
 
@@ -2263,7 +2287,7 @@ class HlavStream
       return Result[Usize, String].err("HLAV stream destination length must be a multiple of channels")
     end
     max_frames = (dst.len / ch).to_u32
-    if max_frames == 0
+    if max_frames == 0 or @header.total_frames == 0
       return Result[Usize, String].ok(0)
     end
 
@@ -2277,8 +2301,13 @@ class HlavStream
     end
 
     written: U32 = 0
+    wrapped_without_progress = false
     while written < max_frames
       if @looping and @cur_frame >= loop_end
+        if wrapped_without_progress
+          return Result[Usize, String].err("HLAV loop range produced no audio frames")
+        end
+        wrapped_without_progress = true
         _ = self.seek(loop_start)?
       elsif @cur_frame >= @header.total_frames
         break
@@ -2296,6 +2325,10 @@ class HlavStream
         end
         if !got
           if @looping and loop_end > loop_start
+            if wrapped_without_progress
+              return Result[Usize, String].err("HLAV loop range produced no audio frames")
+            end
+            wrapped_without_progress = true
             _ = self.seek(loop_start)?
             next
           end
@@ -2313,13 +2346,14 @@ class HlavStream
       if @looping
         limit_frame = loop_end
       end
-      rem_stream = (limit_frame - @cur_frame).to_u32
-      if rem_stream < take
-        take = rem_stream
+      rem_stream_u64 = limit_frame - @cur_frame
+      if rem_stream_u64 < take.to_u64
+        take = rem_stream_u64.to_u32
       end
       if take == 0
         break
       end
+      wrapped_without_progress = false
 
       fi: U32 = 0
       while fi < take

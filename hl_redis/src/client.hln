@@ -772,6 +772,7 @@ class RedisClient
   timeout_ms: I64
   max_read_buf_len: Usize
   pool_owned: Bool
+  pool_owner_id: I64
 
   def initialize(@tcp: net.TcpStream?, @tls_stream: tls.TlsStream?, @is_tls: Bool)
     @read_buf = Array[U8].new()
@@ -779,6 +780,7 @@ class RedisClient
     @timeout_ms = 0
     @max_read_buf_len = default_max_read_buf_len
     @pool_owned = false
+    @pool_owner_id = 0
   end
 
   def is_open() -> Bool
@@ -907,9 +909,14 @@ class RedisClient
       self.close()
       return Result[Usize, String].err("redis read buffer exceeded max limit")
     end
+    avail_cap = @max_read_buf_len - unread
+    to_read: Usize = 4096
+    if avail_cap < to_read
+      to_read = avail_cap
+    end
     got: Usize = 0
     with_arena(8192) do |a|
-      sl = a.alloc_slice[U8](4096)
+      sl = a.alloc_slice[U8](to_read)
       if @is_tls
         ts = @tls_stream
         if ts == nil
@@ -1937,6 +1944,28 @@ class RedisClient
     end
   end
 
+  priv def pubsub_multi_ack_command(args: Array[String], expected_acks: Usize) -> Result[resp.RespValue, String]
+    wire = resp.encode_command(args)
+    _ = self.write_all(wire.as_slice)?
+    count = expected_acks
+    if count == 0
+      count = 1
+    end
+    last_val = resp.RespValue.null_val
+    i: Usize = 0
+    while i < count
+      v = self.read_value()?
+      match v
+      when .simple_err(msg)
+        return Result[resp.RespValue, String].err(msg)
+      else
+        last_val = v
+      end
+      i += 1
+    end
+    Result[resp.RespValue, String].ok(last_val)
+  end
+
   def unsubscribe(channels: Array[String]) -> Result[resp.RespValue, String]
     args = Array[String].new()
     args.push("UNSUBSCRIBE")
@@ -1945,13 +1974,7 @@ class RedisClient
       args.push(channels[i])
       i += 1
     end
-    v = self.command(args)?
-    match v
-    when .simple_err(msg)
-      return Result[resp.RespValue, String].err(msg)
-    else
-      return Result[resp.RespValue, String].ok(v)
-    end
+    self.pubsub_multi_ack_command(args, channels.len)
   end
 
   def psubscribe(patterns: Array[String]) -> Result[resp.RespValue, String]
@@ -1965,13 +1988,7 @@ class RedisClient
       args.push(patterns[i])
       i += 1
     end
-    v = self.command(args)?
-    match v
-    when .simple_err(msg)
-      return Result[resp.RespValue, String].err(msg)
-    else
-      return Result[resp.RespValue, String].ok(v)
-    end
+    self.pubsub_multi_ack_command(args, patterns.len)
   end
 
   def punsubscribe(patterns: Array[String]) -> Result[resp.RespValue, String]
@@ -1982,13 +1999,7 @@ class RedisClient
       args.push(patterns[i])
       i += 1
     end
-    v = self.command(args)?
-    match v
-    when .simple_err(msg)
-      return Result[resp.RespValue, String].err(msg)
-    else
-      return Result[resp.RespValue, String].ok(v)
-    end
+    self.pubsub_multi_ack_command(args, patterns.len)
   end
 
   def read_message() -> Result[resp.RespValue, String]

@@ -8,6 +8,7 @@
 # submission (flushing only when a pipeline's 64-set descriptor pool fills
 # on deeper models).
 
+import "std/math" as math
 import "hlgpu/device"
 import "hlgpu/kernel"
 import "hlgpu/kernels"
@@ -256,7 +257,8 @@ def kernel_graph_gqa_attn_decode_f32_builder(local_x: U32 = 64) -> KernelBuilder
 
   raw_kv_mul = kb.div(n_heads, n_kv_heads)
   kv_mul = kb.select(kb.gt(raw_kv_mul, c_zero_u), raw_kv_mul, c_one_u)
-  kv_h = kb.div(h, kv_mul)
+  raw_kv_h = kb.div(h, kv_mul)
+  kv_h = kb.select(kb.lt(raw_kv_h, n_kv_heads), raw_kv_h, kb.sub(n_kv_heads, c_one_u))
   kv_stride = kb.mul(n_kv_heads, head_dim)
   q_h_off = kb.mul(h, head_dim)
   kv_h_off = kb.mul(kv_h, head_dim)
@@ -492,6 +494,213 @@ def kernel_graph_argmax_f32_builder(local_x: U32 = 256) -> KernelBuilder
   kb
 end
 
+# Single-vector RMSNorm with (1 + weight) unit offset (Gemma/Muse-Glimmer).
+# Bindings: 0=x (F32), 1=weight (F32), 2=out (F32, may alias x).
+# Push constants: n (U32), eps (F32). Dispatch: (1, 1, 1).
+def kernel_graph_rmsnorm_unit_offset_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_x = kb.storage_buffer_f32(0)
+  buf_w = kb.storage_buffer_f32(1)
+  buf_out = kb.storage_buffer_f32(2)
+  p_n = kb.push_u32()
+  p_eps = kb.push_f32()
+
+  sdata = kb.shared_array_f32(eff_lx)
+
+  n = kb.load_push(p_n)
+  eps = kb.load_push(p_eps)
+  lid = kb.local_id_x()
+  c_lx = kb.const_u32(eff_lx)
+  c_zero_u = kb.const_u32(0)
+  c_one_u = kb.const_u32(1)
+  c_one_f = kb.const_f32(1.0.to_f32)
+
+  kb.begin_if(kb.gt(n, c_zero_u))
+  ss = kb.local_f32(0.0.to_f32)
+  c_var = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(c_var)
+  kb.loop_break_if(kb.ge(c, n))
+  v = kb.load_buffer(buf_x, c)
+  kb.store_local(ss, kb.fma(v, v, kb.load_local(ss)))
+  kb.store_local(c_var, kb.add(c, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(ss))
+  kb.barrier()
+
+  s_var = kb.local_u32(eff_lx >> 1)
+  kb.begin_loop()
+  stride = kb.load_local(s_var)
+  kb.loop_break_if(kb.eq(stride, c_zero_u))
+  kb.begin_if(kb.lt(lid, stride))
+  v0 = kb.load_shared(sdata, lid)
+  v1 = kb.load_shared(sdata, kb.add(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(v0, v1))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(s_var, kb.shr(stride, c_one_u))
+  kb.end_loop()
+
+  mean_sq = kb.div(kb.load_shared(sdata, c_zero_u), kb.cast_u32_to_f32(n))
+  inv_rms = kb.inv_sqrt(kb.add(mean_sq, eps))
+
+  kb.store_local(c_var, lid)
+  kb.begin_loop()
+  c = kb.load_local(c_var)
+  kb.loop_break_if(kb.ge(c, n))
+  v = kb.load_buffer(buf_x, c)
+  w = kb.load_buffer(buf_w, c)
+  kb.store_buffer(buf_out, c, kb.mul(kb.mul(v, inv_rms), kb.add(c_one_f, w)))
+  kb.store_local(c_var, kb.add(c, c_lx))
+  kb.end_loop()
+  kb.end_if()
+  kb
+end
+
+# In-place weightless RMSNorm across n_heads contiguous segments of length head_dim.
+# Bindings: 0=x (F32, in-place). Push constants: n_heads (U32), head_dim (U32), eps (F32).
+# Dispatch: (n_heads, 1, 1).
+def kernel_graph_rmsnorm_noscale_heads_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 64
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_x = kb.storage_buffer_f32(0)
+  p_n_heads = kb.push_u32()
+  p_head_dim = kb.push_u32()
+  p_eps = kb.push_f32()
+
+  sdata = kb.shared_array_f32(eff_lx)
+
+  n_heads = kb.load_push(p_n_heads)
+  head_dim = kb.load_push(p_head_dim)
+  eps = kb.load_push(p_eps)
+  h = kb.workgroup_id_x()
+  lid = kb.local_id_x()
+  c_lx = kb.const_u32(eff_lx)
+  c_zero_u = kb.const_u32(0)
+  c_one_u = kb.const_u32(1)
+
+  kb.begin_if(kb.log_and(kb.lt(h, n_heads), kb.gt(head_dim, c_zero_u)))
+  base = kb.mul(h, head_dim)
+  ss = kb.local_f32(0.0.to_f32)
+  c_var = kb.local_var(lid)
+  kb.begin_loop()
+  c = kb.load_local(c_var)
+  kb.loop_break_if(kb.ge(c, head_dim))
+  v = kb.load_buffer(buf_x, kb.add(base, c))
+  kb.store_local(ss, kb.fma(v, v, kb.load_local(ss)))
+  kb.store_local(c_var, kb.add(c, c_lx))
+  kb.end_loop()
+
+  kb.store_shared(sdata, lid, kb.load_local(ss))
+  kb.barrier()
+
+  s_var = kb.local_u32(eff_lx >> 1)
+  kb.begin_loop()
+  stride = kb.load_local(s_var)
+  kb.loop_break_if(kb.eq(stride, c_zero_u))
+  kb.begin_if(kb.lt(lid, stride))
+  v0 = kb.load_shared(sdata, lid)
+  v1 = kb.load_shared(sdata, kb.add(lid, stride))
+  kb.store_shared(sdata, lid, kb.add(v0, v1))
+  kb.end_if()
+  kb.barrier()
+  kb.store_local(s_var, kb.shr(stride, c_one_u))
+  kb.end_loop()
+
+  mean_sq = kb.div(kb.load_shared(sdata, c_zero_u), kb.cast_u32_to_f32(head_dim))
+  inv_rms = kb.inv_sqrt(kb.add(mean_sq, eps))
+
+  kb.store_local(c_var, lid)
+  kb.begin_loop()
+  c = kb.load_local(c_var)
+  kb.loop_break_if(kb.ge(c, head_dim))
+  idx = kb.add(base, c)
+  v = kb.load_buffer(buf_x, idx)
+  kb.store_buffer(buf_x, idx, kb.mul(v, inv_rms))
+  kb.store_local(c_var, kb.add(c, c_lx))
+  kb.end_loop()
+  kb.end_if()
+  kb
+end
+
+# In-place sigmoid attention output gate (per-element when gate_len == n_heads * head_dim,
+# or per-head when gate_len == n_heads).
+# Bindings: 0=out (F32, in-place), 1=gate (F32).
+# Push constants: n_heads (U32), head_dim (U32), gate_len (U32).
+# Dispatch: (ceil((n_heads * head_dim) / local_x), 1, 1).
+def kernel_graph_sigmoid_gate_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_out = kb.storage_buffer_f32(0)
+  buf_gate = kb.storage_buffer_f32(1)
+  p_n_heads = kb.push_u32()
+  p_head_dim = kb.push_u32()
+  p_gate_len = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n_heads = kb.load_push(p_n_heads)
+  head_dim = kb.load_push(p_head_dim)
+  gate_len = kb.load_push(p_gate_len)
+  total = kb.mul(n_heads, head_dim)
+  c_one_f = kb.const_f32(1.0.to_f32)
+
+  kb.begin_if(kb.lt(gid, total))
+  is_full = kb.eq(gate_len, total)
+  is_head = kb.eq(gate_len, n_heads)
+  kb.begin_if(kb.log_or(is_full, is_head))
+  g_idx = kb.select(is_full, gid, kb.div(gid, head_dim))
+  gv = kb.load_buffer(buf_gate, g_idx)
+  sig = kb.div(c_one_f, kb.add(c_one_f, kb.exp(kb.neg(gv))))
+  ov = kb.load_buffer(buf_out, gid)
+  kb.store_buffer(buf_out, gid, kb.mul(ov, sig))
+  kb.end_if()
+  kb.end_if()
+  kb
+end
+
+# In-place logit scaling and tanh softcapping: v = v * mult; if softcap > 0: v = softcap * tanh(v / softcap).
+# Bindings: 0=logits (F32, in-place). Push constants: n (U32), mult (F32), softcap (F32).
+# Dispatch: (ceil(n / local_x), 1, 1).
+def kernel_graph_logit_softcap_inplace_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  eff_lx = local_x
+  if eff_lx < 2
+    eff_lx = 256
+  end
+  kb = KernelBuilder.new(eff_lx, 1, 1)
+  buf_logits = kb.storage_buffer_f32(0)
+  p_n = kb.push_u32()
+  p_mult = kb.push_f32()
+  p_softcap = kb.push_f32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  mult = kb.load_push(p_mult)
+  softcap = kb.load_push(p_softcap)
+  c_zero_f = kb.const_f32(0.0.to_f32)
+
+  kb.begin_if(kb.lt(gid, n))
+  v = kb.mul(kb.load_buffer(buf_logits, gid), mult)
+  kb.begin_if(kb.gt(softcap, c_zero_f))
+  v_cap = kb.mul(softcap, kb.tanh(kb.div(v, softcap)))
+  kb.store_buffer(buf_logits, gid, v_cap)
+  kb.begin_else()
+  kb.store_buffer(buf_logits, gid, v)
+  kb.end_if()
+  kb.end_if()
+  kb
+end
+
 struct GpuGraphConfig
   dim: Usize
   hidden_dim: Usize
@@ -508,6 +717,11 @@ struct GpuGraphConfig
   rope_neox: Bool
   sliding_window: Usize
   qk_scale_factor: F64
+  output_multiplier: F64
+  final_logit_softcapping: F64
+  rmsnorm_unit_offset: Bool
+  use_embed_norm: Bool
+  use_weightless_qk_norm: Bool
   mode: I32
 end
 
@@ -528,6 +742,11 @@ def gpu_graph_config_from_transformer(cfg: TransformerConfig, mode: I32) -> GpuG
     cfg.rope_neox,
     cfg.sliding_window,
     cfg.qk_scale_factor,
+    cfg.output_multiplier,
+    cfg.final_logit_softcapping,
+    cfg.rmsnorm_unit_offset,
+    cfg.use_embed_norm,
+    cfg.use_weightless_qk_norm,
     mode
   )
 end
@@ -576,6 +795,7 @@ class GpuGraphLayer
   bq: GpuBuffer?
   bk: GpuBuffer?
   bv: GpuBuffer?
+  attn_gate: GpuGraphWeight?
   k_cache: GpuBuffer
   v_cache: GpuBuffer
   window_size: Usize
@@ -594,6 +814,7 @@ class GpuGraphLayer
     @bq: GpuBuffer?,
     @bk: GpuBuffer?,
     @bv: GpuBuffer?,
+    @attn_gate: GpuGraphWeight?,
     @k_cache: GpuBuffer,
     @v_cache: GpuBuffer,
     @window_size: Usize,
@@ -611,6 +832,11 @@ class GpuGraphLayer
     @w1.release(tgpu)
     @w3.release(tgpu)
     @w2.release(tgpu)
+    ag = @attn_gate
+    if ag != nil
+      ag.release(tgpu)
+      @attn_gate = nil
+    end
     bq = @bq
     if bq != nil
       bq.destroy()
@@ -633,7 +859,7 @@ end
 
 def acquire_graph_weight(tgpu: TensorGpu, mat: LinearStorage, fallback_mode: I32) -> GpuGraphWeight?
   gb = mat.gpu_buf
-  if gb != nil and gb.is_valid()
+  if gb != nil and tgpu.owns_weight_buffer(gb)
     return GpuGraphWeight.new(gb, false)
   end
   eff = fallback_mode
@@ -663,11 +889,16 @@ class GpuGraph
   q_buf: GpuBuffer
   k_cur_buf: GpuBuffer
   v_cur_buf: GpuBuffer
+  gate_buf: GpuBuffer?
   logits_buf: GpuBuffer
   logits_stage: GpuBuffer
   argmax_out_buf: GpuBuffer
 
   pipe_rmsnorm: ComputePipeline
+  pipe_rmsnorm_unit: ComputePipeline?
+  pipe_noscale: ComputePipeline?
+  pipe_sig_gate: ComputePipeline?
+  pipe_softcap: ComputePipeline?
   pipe_rope_kv: ComputePipeline
   pipe_kv_only: ComputePipeline
   pipe_gqa_attn: ComputePipeline
@@ -694,10 +925,15 @@ class GpuGraph
     @q_buf: GpuBuffer,
     @k_cur_buf: GpuBuffer,
     @v_cur_buf: GpuBuffer,
+    @gate_buf: GpuBuffer?,
     @logits_buf: GpuBuffer,
     @logits_stage: GpuBuffer,
     @argmax_out_buf: GpuBuffer,
     @pipe_rmsnorm: ComputePipeline,
+    @pipe_rmsnorm_unit: ComputePipeline?,
+    @pipe_noscale: ComputePipeline?,
+    @pipe_sig_gate: ComputePipeline?,
+    @pipe_softcap: ComputePipeline?,
     @pipe_rope_kv: ComputePipeline,
     @pipe_kv_only: ComputePipeline,
     @pipe_gqa_attn: ComputePipeline,
@@ -774,11 +1010,48 @@ class GpuGraph
     # Track per-pipeline descriptor allocations in the active encoder so no 64-set pool overflows.
     gemv_used = StaticArray[U32, 8].zero()
     norm_used: U32 = 0
+    noscale_used: U32 = 0
+    gate_used: U32 = 0
     add_used: U32 = 0
     rope_used: U32 = 0
     kv_only_used: U32 = 0
     attn_used: U32 = 0
     swiglu_used: U32 = 0
+
+    active_rmsnorm = @pipe_rmsnorm
+    if @cfg.rmsnorm_unit_offset
+      ru = @pipe_rmsnorm_unit
+      if ru == nil
+        enc.release_sets()
+        return false
+      end
+      active_rmsnorm = ru
+    end
+
+    attn_scale: F32 = 0.0.to_f32
+    if @cfg.qk_scale_factor > 0.0 and @cfg.qk_scale_factor != 1.0 and head_dim > 0
+      attn_scale = (@cfg.qk_scale_factor / math.sqrt(head_dim.to_f64)).to_f32
+    end
+
+    if @cfg.use_embed_norm
+      pn = @pipe_noscale
+      if pn == nil
+        enc.release_sets()
+        return false
+      end
+      pk_en = PushPacker.new()
+      _ = pk_en.push_u32(1.to_u32).push_u32(dim.to_u32).push_f32(eps)
+      bufs_en: Array[GpuBuffer] = [@x_buf]
+      if !enc.dispatch(pn, bufs_en.as_slice, pk_en.as_slice(), 1)
+        enc.release_sets()
+        return false
+      end
+      noscale_used += 1
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+    end
 
     pk_norm = PushPacker.new()
     _ = pk_norm.push_u32(dim.to_u32).push_f32(eps)
@@ -794,6 +1067,10 @@ class GpuGraph
     _ = pk_rope.push_u32(@cfg.n_heads.to_u32).push_u32(@cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32(pos.to_u32).push_f32(theta).push_u32(neox_flag)
     pk_kv_only = PushPacker.new()
     _ = pk_kv_only.push_u32(kv_dim.to_u32).push_u32(pos.to_u32)
+    pk_qkn_q = PushPacker.new()
+    _ = pk_qkn_q.push_u32(@cfg.n_heads.to_u32).push_u32(head_dim.to_u32).push_f32(eps)
+    pk_qkn_k = PushPacker.new()
+    _ = pk_qkn_k.push_u32(@cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_f32(eps)
 
     q_pairs = @cfg.n_heads * (head_dim >> 1)
     k_pairs = @cfg.n_kv_heads * (head_dim >> 1)
@@ -809,7 +1086,21 @@ class GpuGraph
       lw = @layers[li]
 
       # Flush before a layer if any pipeline pool could exceed 64 sets during this layer.
+      extra_gemv: U32 = 7
+      if lw.attn_gate != nil
+        extra_gemv = 8
+      end
+      extra_noscale: U32 = 0
+      if @cfg.use_weightless_qk_norm
+        extra_noscale = 2
+      end
+      extra_gate: U32 = 0
+      if lw.attn_gate != nil
+        extra_gate = 1
+      end
       need_flush = norm_used + 2 > graph_desc_pool_limit or \
+                   noscale_used + extra_noscale > graph_desc_pool_limit or \
+                   gate_used + extra_gate > graph_desc_pool_limit or \
                    add_used + 5 > graph_desc_pool_limit or \
                    rope_used + 1 > graph_desc_pool_limit or \
                    kv_only_used + 1 > graph_desc_pool_limit or \
@@ -818,7 +1109,7 @@ class GpuGraph
       if !need_flush
         mi: Usize = 0
         while mi < 8
-          if gemv_used[mi] + 7 > graph_desc_pool_limit
+          if gemv_used[mi] + extra_gemv > graph_desc_pool_limit
             need_flush = true
             break
           end
@@ -841,6 +1132,8 @@ class GpuGraph
           mi += 1
         end
         norm_used = 0
+        noscale_used = 0
+        gate_used = 0
         add_used = 0
         rope_used = 0
         kv_only_used = 0
@@ -850,7 +1143,7 @@ class GpuGraph
 
       # 1. Attention RMSNorm: xb = rmsnorm(x, attn_norm)
       bufs_an: Array[GpuBuffer] = [@x_buf, lw.attn_norm, @xb_buf]
-      if !enc.dispatch(@pipe_rmsnorm, bufs_an.as_slice, pk_norm.as_slice(), 1)
+      if !enc.dispatch(active_rmsnorm, bufs_an.as_slice, pk_norm.as_slice(), 1)
         enc.release_sets()
         return false
       end
@@ -860,7 +1153,7 @@ class GpuGraph
         return false
       end
 
-      # 2. Q, K, V projections (independent, run without inter-projection barriers)
+      # 2. Q, K, V (and optional attention gate) projections (independent)
       if !self.encode_gemv(enc, lw.wq, @xb_buf, @q_buf) or \
          !self.encode_gemv(enc, lw.wk, @xb_buf, @k_cur_buf) or \
          !self.encode_gemv(enc, lw.wv, @xb_buf, @v_cur_buf)
@@ -870,6 +1163,15 @@ class GpuGraph
       gemv_used[lw.wq.wb.mode.to_usize] += 1
       gemv_used[lw.wk.wb.mode.to_usize] += 1
       gemv_used[lw.wv.wb.mode.to_usize] += 1
+      ag_opt = lw.attn_gate
+      gb_opt = @gate_buf
+      if ag_opt != nil and gb_opt != nil
+        if !self.encode_gemv(enc, ag_opt, @xb_buf, gb_opt)
+          enc.release_sets()
+          return false
+        end
+        gemv_used[ag_opt.wb.mode.to_usize] += 1
+      end
       if !enc.barrier()
         enc.release_sets()
         return false
@@ -914,6 +1216,27 @@ class GpuGraph
         end
       end
 
+      # 3b. Optional weightless QK-norm before RoPE / KV cache write
+      if @cfg.use_weightless_qk_norm
+        pn = @pipe_noscale
+        if pn == nil
+          enc.release_sets()
+          return false
+        end
+        bufs_qn: Array[GpuBuffer] = [@q_buf]
+        bufs_kn: Array[GpuBuffer] = [@k_cur_buf]
+        if !enc.dispatch(pn, bufs_qn.as_slice, pk_qkn_q.as_slice(), @cfg.n_heads.to_u32) or \
+           !enc.dispatch(pn, bufs_kn.as_slice, pk_qkn_k.as_slice(), @cfg.n_kv_heads.to_u32)
+          enc.release_sets()
+          return false
+        end
+        noscale_used += 2
+        if !enc.barrier()
+          enc.release_sets()
+          return false
+        end
+      end
+
       # 4. RoPE + KV cache write
       if lw.use_rope
         bufs_rk: Array[GpuBuffer] = [@q_buf, @k_cur_buf, @v_cur_buf, lw.k_cache, lw.v_cache]
@@ -937,7 +1260,7 @@ class GpuGraph
 
       # 5. GQA attention decode -> xb[0..q_dim]
       pk_attn = PushPacker.new()
-      _ = pk_attn.push_u32(@cfg.n_heads.to_u32).push_u32(@cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32((pos + 1).to_u32).push_u32(lw.window_size.to_u32).push_f32(0.0.to_f32)
+      _ = pk_attn.push_u32(@cfg.n_heads.to_u32).push_u32(@cfg.n_kv_heads.to_u32).push_u32(head_dim.to_u32).push_u32((pos + 1).to_u32).push_u32(lw.window_size.to_u32).push_f32(attn_scale)
       bufs_at: Array[GpuBuffer] = [@q_buf, lw.k_cache, lw.v_cache, @xb_buf]
       if !enc.dispatch(@pipe_gqa_attn, bufs_at.as_slice, pk_attn.as_slice(), @cfg.n_heads.to_u32)
         enc.release_sets()
@@ -947,6 +1270,27 @@ class GpuGraph
       if !enc.barrier()
         enc.release_sets()
         return false
+      end
+
+      # 5b. Optional sigmoid attention output gate before wo
+      if ag_opt != nil and gb_opt != nil
+        pg = @pipe_sig_gate
+        if pg == nil
+          enc.release_sets()
+          return false
+        end
+        pk_sg = PushPacker.new()
+        _ = pk_sg.push_u32(@cfg.n_heads.to_u32).push_u32(head_dim.to_u32).push_u32(ag_opt.wb.rows.to_u32)
+        bufs_sg: Array[GpuBuffer] = [@xb_buf, gb_opt]
+        if !enc.dispatch(pg, bufs_sg.as_slice, pk_sg.as_slice(), add_q_gx)
+          enc.release_sets()
+          return false
+        end
+        gate_used += 1
+        if !enc.barrier()
+          enc.release_sets()
+          return false
+        end
       end
 
       # 6. Output projection + residual add: x += wo * xb
@@ -972,7 +1316,7 @@ class GpuGraph
 
       # 7. FFN RMSNorm: xb = rmsnorm(x, ffn_norm)
       bufs_fn: Array[GpuBuffer] = [@x_buf, lw.ffn_norm, @xb_buf]
-      if !enc.dispatch(@pipe_rmsnorm, bufs_fn.as_slice, pk_norm.as_slice(), 1)
+      if !enc.dispatch(active_rmsnorm, bufs_fn.as_slice, pk_norm.as_slice(), 1)
         enc.release_sets()
         return false
       end
@@ -1047,7 +1391,7 @@ class GpuGraph
 
     # 11. Final RMSNorm: xb = rmsnorm(x, out_norm)
     bufs_on: Array[GpuBuffer] = [@x_buf, @out_norm, @xb_buf]
-    if !enc.dispatch(@pipe_rmsnorm, bufs_on.as_slice, pk_norm.as_slice(), 1)
+    if !enc.dispatch(active_rmsnorm, bufs_on.as_slice, pk_norm.as_slice(), 1)
       enc.release_sets()
       return false
     end
@@ -1060,6 +1404,26 @@ class GpuGraph
     if !self.encode_gemv(enc, @lm_head, @xb_buf, @logits_buf)
       enc.release_sets()
       return false
+    end
+
+    if @cfg.output_multiplier != 1.0 or @cfg.final_logit_softcapping > 0.0
+      ps = @pipe_softcap
+      if ps == nil
+        enc.release_sets()
+        return false
+      end
+      if !enc.barrier()
+        enc.release_sets()
+        return false
+      end
+      pk_sc = PushPacker.new()
+      _ = pk_sc.push_u32(vocab_size.to_u32).push_f32(@cfg.output_multiplier.to_f32).push_f32(@cfg.final_logit_softcapping.to_f32)
+      bufs_sc: Array[GpuBuffer] = [@logits_buf]
+      sc_gx = div_ceil_u32(vocab_size.to_u32, 256)
+      if !enc.dispatch(ps, bufs_sc.as_slice, pk_sc.as_slice(), sc_gx)
+        enc.release_sets()
+        return false
+      end
     end
 
     logits_bytes = (vocab_size * 4).to_u64
@@ -1144,6 +1508,11 @@ class GpuGraph
     @q_buf.destroy()
     @k_cur_buf.destroy()
     @v_cur_buf.destroy()
+    gb = @gate_buf
+    if gb != nil
+      gb.destroy()
+      @gate_buf = nil
+    end
     @logits_buf.destroy()
     @logits_stage.destroy()
     @argmax_out_buf.destroy()
@@ -1166,7 +1535,10 @@ def open_gpu_graph(
   if head_dim == 0 or head_dim > graph_max_attn_head_dim or (head_dim & 1) != 0
     return nil
   end
-  if cfg.dim == 0 or cfg.hidden_dim == 0 or cfg.vocab_size == 0 or cfg.max_seq == 0 or cfg.n_kv_heads == 0
+  if cfg.dim == 0 or cfg.hidden_dim == 0 or cfg.vocab_size == 0 or cfg.max_seq == 0 or cfg.n_heads == 0 or cfg.n_kv_heads == 0
+    return nil
+  end
+  if cfg.n_heads < cfg.n_kv_heads or (cfg.n_heads % cfg.n_kv_heads) != 0
     return nil
   end
 
@@ -1180,6 +1552,46 @@ def open_gpu_graph(
   p_am = dev.get_or_create_pipeline("hlt_graph_argmax_256", kernel_graph_argmax_f32_builder(256))
   if p_rms == nil or p_rope == nil or p_kv == nil or p_attn == nil or p_add == nil or p_sw == nil or p_am == nil
     return nil
+  end
+
+  p_rms_unit: ComputePipeline? = nil
+  if cfg.rmsnorm_unit_offset
+    p_rms_unit = dev.get_or_create_pipeline("hlt_graph_rmsnorm_unit_256", kernel_graph_rmsnorm_unit_offset_f32_builder(256))
+    if p_rms_unit == nil
+      return nil
+    end
+  end
+  p_noscale: ComputePipeline? = nil
+  if cfg.use_embed_norm or cfg.use_weightless_qk_norm
+    p_noscale = dev.get_or_create_pipeline("hlt_graph_rmsnorm_noscale_64", kernel_graph_rmsnorm_noscale_heads_f32_builder(64))
+    if p_noscale == nil
+      return nil
+    end
+  end
+  p_softcap: ComputePipeline? = nil
+  if cfg.output_multiplier != 1.0 or cfg.final_logit_softcapping > 0.0
+    p_softcap = dev.get_or_create_pipeline("hlt_graph_logit_softcap_256", kernel_graph_logit_softcap_inplace_f32_builder(256))
+    if p_softcap == nil
+      return nil
+    end
+  end
+
+  has_any_gate = false
+  gi: Usize = 0
+  while gi < layers.len
+    ag = layers[gi].attn_gate
+    if ag.rows > 0 and ag.cols == cfg.dim and (ag.rows == cfg.q_dim() or ag.rows == cfg.n_heads)
+      has_any_gate = true
+      break
+    end
+    gi += 1
+  end
+  p_sig_gate: ComputePipeline? = nil
+  if has_any_gate
+    p_sig_gate = dev.get_or_create_pipeline("hlt_graph_sig_gate_256", kernel_graph_sigmoid_gate_inplace_f32_builder(256))
+    if p_sig_gate == nil
+      return nil
+    end
   end
 
   gemv_pipes = Array[ComputePipeline?].new()
@@ -1260,16 +1672,67 @@ def open_gpu_graph(
     end
 
     bq_opt: GpuBuffer? = nil
+    bq_failed = false
     if lw.bq.len == q_dim
       bq_opt = upload_f32_device_buf(dev, lw.bq)
+      if bq_opt == nil
+        bq_failed = true
+      end
     end
     bk_opt: GpuBuffer? = nil
+    bk_failed = false
     if lw.bk.len == kv_dim
       bk_opt = upload_f32_device_buf(dev, lw.bk)
+      if bk_opt == nil
+        bk_failed = true
+      end
     end
     bv_opt: GpuBuffer? = nil
+    bv_failed = false
     if lw.bv.len == kv_dim
       bv_opt = upload_f32_device_buf(dev, lw.bv)
+      if bv_opt == nil
+        bv_failed = true
+      end
+    end
+    ag_opt: GpuGraphWeight? = nil
+    ag_failed = false
+    if lw.attn_gate.rows > 0 and lw.attn_gate.cols == dim and (lw.attn_gate.rows == q_dim or lw.attn_gate.rows == gcfg.n_heads)
+      ag_opt = acquire_graph_weight(tgpu, lw.attn_gate, mode)
+      if ag_opt == nil
+        ag_failed = true
+      end
+    end
+    if bq_failed or bk_failed or bv_failed or ag_failed
+      an_opt.destroy()
+      fn_opt.destroy()
+      wq_opt.release(tgpu)
+      wk_opt.release(tgpu)
+      wv_opt.release(tgpu)
+      wo_opt.release(tgpu)
+      w1_opt.release(tgpu)
+      w3_opt.release(tgpu)
+      w2_opt.release(tgpu)
+      kc_opt.destroy()
+      vc_opt.destroy()
+      if bq_opt != nil
+        bq_opt.destroy()
+      end
+      if bk_opt != nil
+        bk_opt.destroy()
+      end
+      if bv_opt != nil
+        bv_opt.destroy()
+      end
+      if ag_opt != nil
+        ag_opt.release(tgpu)
+      end
+      ci: Usize = 0
+      while ci < gpu_layers.len
+        gpu_layers[ci].destroy(tgpu)
+        ci += 1
+      end
+      return nil
     end
 
     win: Usize = 0
@@ -1278,6 +1741,9 @@ def open_gpu_graph(
     end
 
     layer_weights: Array[GpuGraphWeight] = [wq_opt, wk_opt, wv_opt, wo_opt, w1_opt, w3_opt, w2_opt]
+    if ag_opt != nil
+      layer_weights.push(ag_opt)
+    end
     wi: Usize = 0
     while wi < layer_weights.len
       wm = layer_weights[wi].wb.mode
@@ -1294,7 +1760,7 @@ def open_gpu_graph(
       an_opt, fn_opt,
       wq_opt, wk_opt, wv_opt, wo_opt,
       w1_opt, w3_opt, w2_opt,
-      bq_opt, bk_opt, bv_opt,
+      bq_opt, bk_opt, bv_opt, ag_opt,
       kc_opt, vc_opt,
       win, lw.use_rope
     ))
@@ -1319,11 +1785,19 @@ def open_gpu_graph(
   q_buf = dev.create_storage_buffer((q_dim * 4).to_u64, false)
   k_cur_buf = dev.create_storage_buffer((kv_dim * 4).to_u64, false)
   v_cur_buf = dev.create_storage_buffer((kv_dim * 4).to_u64, false)
+  gate_buf: GpuBuffer? = nil
+  gate_buf_failed = false
+  if has_any_gate
+    gate_buf = dev.create_storage_buffer((q_dim * 4).to_u64, false)
+    if gate_buf == nil
+      gate_buf_failed = true
+    end
+  end
   logits_buf = dev.create_storage_buffer((vocab_size * 4).to_u64, false)
   logits_stage = dev.create_storage_buffer((vocab_size * 4).to_u64, true)
   argmax_out_buf = dev.create_storage_buffer(4, true)
 
-  if on_opt == nil or lh_opt == nil or \
+  if on_opt == nil or lh_opt == nil or gate_buf_failed or \
      x_stage == nil or x_buf == nil or xb_buf == nil or xb2_buf == nil or \
      hb_buf == nil or hb2_buf == nil or q_buf == nil or k_cur_buf == nil or v_cur_buf == nil or \
      logits_buf == nil or logits_stage == nil or argmax_out_buf == nil
@@ -1365,6 +1839,9 @@ def open_gpu_graph(
     if v_cur_buf != nil
       v_cur_buf.destroy()
     end
+    if gate_buf != nil
+      gate_buf.destroy()
+    end
     if logits_buf != nil
       logits_buf.destroy()
     end
@@ -1380,9 +1857,10 @@ def open_gpu_graph(
   GpuGraph.new(
     tgpu, gcfg, gpu_layers, on_opt, lh_opt,
     x_stage, x_buf, xb_buf, xb2_buf, hb_buf, hb2_buf,
-    q_buf, k_cur_buf, v_cur_buf,
+    q_buf, k_cur_buf, v_cur_buf, gate_buf,
     logits_buf, logits_stage, argmax_out_buf,
-    p_rms, p_rope, p_kv, p_attn, p_add, p_sw, p_am,
+    p_rms, p_rms_unit, p_noscale, p_sig_gate, p_softcap,
+    p_rope, p_kv, p_attn, p_add, p_sw, p_am,
     gemv_pipes
   )
 end

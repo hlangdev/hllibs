@@ -759,6 +759,29 @@ def test_delay_line_sub_sample_fractional_no_ghost() -> Void
     t.assert(imp[i].fabs() < 0.0001.to_f32, "0.5-sample delay has no ghost echo at sample #{i}")
     i += 1
   end
+
+  # Public read_delayed(< 1.0) must not read the stale slot at @write_pos (max_delay + 2 samples ago).
+  dl2 = audio.DelayLine.new(4, 1.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  _ = dl2.process_sample(1.0.to_f32)
+  j: I32 = 0
+  while j < 5
+    _ = dl2.process_sample(0.0.to_f32)
+    j += 1
+  end
+  t.assert(dl2.read_delayed(0.0.to_f32).fabs() < 0.0001.to_f32, "read_delayed(0.0) has no stale ghost sample")
+  t.assert(dl2.read_delayed(0.5.to_f32).fabs() < 0.0001.to_f32, "read_delayed(0.5) has no stale ghost sample")
+
+  # Low sample rate biquad constructors (sr <= 2.0) must keep cutoff below Nyquist instead of inverted clamping.
+  lp_low = audio.biquad_lowpass(1.0.to_f32, 0.25.to_f32)
+  hp_low = audio.biquad_highpass(1.0.to_f32, 0.25.to_f32)
+  bp_low = audio.biquad_bandpass(1.0.to_f32, 0.25.to_f32)
+  nt_low = audio.biquad_notch(1.0.to_f32, 0.25.to_f32)
+  pk_low = audio.biquad_peaking_eq(1.0.to_f32, 0.25.to_f32, 1.0.to_f32, 6.0.to_f32)
+  t.assert(lp_low.b0 > 0.1.to_f32 and lp_low.b1 > 0.1.to_f32, "biquad_lowpass(sr=1.0, fc=0.25) has valid non-zero gain")
+  t.assert(hp_low.b0 > 0.1.to_f32 and hp_low.b1 < -0.1.to_f32, "biquad_highpass(sr=1.0, fc=0.25) has valid coefficients")
+  t.assert(bp_low.b0 > 0.1.to_f32, "biquad_bandpass(sr=1.0, fc=0.25) has valid coefficients")
+  t.assert(nt_low.b0 > 0.1.to_f32 and nt_low.b2 > 0.1.to_f32, "biquad_notch(sr=1.0, fc=0.25) has valid coefficients")
+  t.assert(pk_low.b0 > 1.0.to_f32, "biquad_peaking_eq(sr=1.0, fc=0.25, +6dB) boosts at center frequency")
 end
 
 def test_flac_short_stream_min_block_size_and_frame_bps() -> Void

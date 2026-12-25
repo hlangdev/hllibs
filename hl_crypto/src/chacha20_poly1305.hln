@@ -68,6 +68,8 @@ def chacha20_block_raw(key: Slice[U8], counter: U32, nonce: Slice[U8]) -> Static
     binary.put_u32_le(out.as_slice, i * 4, work[i] + state[i])
     i += 1
   end
+  hmac.secure_zero_u32(state.as_slice)
+  hmac.secure_zero_u32(work.as_slice)
   out
 end
 
@@ -96,6 +98,7 @@ def chacha20_xor_raw(key: Slice[U8], counter: U32, nonce: Slice[U8], input: Slic
       out[off + j] = input[off + j] ^ ks[j]
       j += 1
     end
+    hmac.secure_zero(ks.as_slice)
     off += take
     ctr += 1
   end
@@ -120,7 +123,7 @@ def chacha20_encrypt(key: Slice[U8], counter: U32, nonce: Slice[U8], data: Slice
     return Result[Array[U8], String].ok(out)
   end
   tmp = Heap.alloc_slice[U8](data.len)
-  defer Heap.free_slice(tmp)
+  defer hmac.free_zeroed_u8(tmp)
   chacha20_xor_raw(key, counter, nonce, data, tmp)
   i: Usize = 0
   while i < data.len
@@ -193,6 +196,7 @@ struct Poly1305State
 
     @buf = StaticArray[U8, 16].zero()
     @buf_len = 0
+    hmac.secure_zero(rb.as_slice)
   end
 
   @[nogc]
@@ -347,6 +351,26 @@ struct Poly1305State
     binary.put_u32_le(tag.as_slice, 4, w1.to_u32)
     binary.put_u32_le(tag.as_slice, 8, w2.to_u32)
     binary.put_u32_le(tag.as_slice, 12, w3.to_u32)
+
+    (&@r0).volatile_store(0.to_u64)
+    (&@r1).volatile_store(0.to_u64)
+    (&@r2).volatile_store(0.to_u64)
+    (&@r3).volatile_store(0.to_u64)
+    (&@r4).volatile_store(0.to_u64)
+    (&@s1).volatile_store(0.to_u64)
+    (&@s2).volatile_store(0.to_u64)
+    (&@s3).volatile_store(0.to_u64)
+    (&@s4).volatile_store(0.to_u64)
+    (&@h0).volatile_store(0.to_u64)
+    (&@h1).volatile_store(0.to_u64)
+    (&@h2).volatile_store(0.to_u64)
+    (&@h3).volatile_store(0.to_u64)
+    (&@h4).volatile_store(0.to_u64)
+    (&@pad0).volatile_store(0.to_u64)
+    (&@pad1).volatile_store(0.to_u64)
+    (&@pad2).volatile_store(0.to_u64)
+    (&@pad3).volatile_store(0.to_u64)
+    hmac.secure_zero(@buf.as_slice)
     tag
   end
 end
@@ -403,6 +427,7 @@ def seal_detached(key: Slice[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: S
     return Result[AeadSealed, String].err(verr)
   end
   otk_blk = chacha20_block_raw(key, 0, nonce)
+  defer hmac.secure_zero(otk_blk.as_slice)
   otk = otk_blk.as_slice.slice(0, 32)
 
   ct_arr = Array[U8].new()
@@ -437,6 +462,7 @@ def open_detached(
   end
 
   otk_blk = chacha20_block_raw(key, 0, nonce)
+  defer hmac.secure_zero(otk_blk.as_slice)
   otk = otk_blk.as_slice.slice(0, 32)
   expected_tag = aead_tag_compute(otk, aad, ciphertext)
   if !hmac.constant_time_eq(expected_tag.as_slice, tag)
@@ -446,7 +472,7 @@ def open_detached(
   pt = Array[U8].new()
   if ciphertext.len > 0
     pt_buf = Heap.alloc_slice[U8](ciphertext.len)
-    defer Heap.free_slice(pt_buf)
+    defer hmac.free_zeroed_u8(pt_buf)
     chacha20_xor_raw(key, 1, nonce, ciphertext, pt_buf)
     i: Usize = 0
     while i < ciphertext.len
@@ -517,6 +543,7 @@ def hchacha20_raw(key: Slice[U8], nonce16: Slice[U8]) -> StaticArray[U8, 32]
   binary.put_u32_le(out.as_slice, 20, state[13])
   binary.put_u32_le(out.as_slice, 24, state[14])
   binary.put_u32_le(out.as_slice, 28, state[15])
+  hmac.secure_zero_u32(state.as_slice)
   out
 end
 
@@ -555,6 +582,7 @@ def xchacha20_seal_detached(
   aad: Slice[U8]
 ) -> Result[AeadSealed, String]
   sub = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(sub.as_slice)
   n12 = StaticArray[U8, 12].zero()
   err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
   if err != nil
@@ -571,6 +599,7 @@ def xchacha20_open_detached(
   aad: Slice[U8]
 ) -> Result[Array[U8], String]
   sub = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(sub.as_slice)
   n12 = StaticArray[U8, 12].zero()
   err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
   if err != nil
@@ -586,6 +615,7 @@ def xchacha20_seal(
   aad: Slice[U8]
 ) -> Result[Array[U8], String]
   sub = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(sub.as_slice)
   n12 = StaticArray[U8, 12].zero()
   err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
   if err != nil
@@ -601,6 +631,7 @@ def xchacha20_open(
   aad: Slice[U8]
 ) -> Result[Array[U8], String]
   sub = StaticArray[U8, 32].zero()
+  defer hmac.secure_zero(sub.as_slice)
   n12 = StaticArray[U8, 12].zero()
   err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
   if err != nil

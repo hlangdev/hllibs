@@ -647,6 +647,10 @@ def bf16_pack_slice(src: Slice[U8]) -> Slice[U8]
 end
 
 def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  bf16_unpack_slice_st_depth(src, 0)
+end
+
+priv def bf16_unpack_slice_st_depth(src: Slice[U8], depth: I32) -> Result[Slice[U8], String]
   if src.len < 13
     return Result[Slice[U8], String].err("truncated HLT1 header")
   end
@@ -673,6 +677,9 @@ def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
   end
 
   if mode == mode_bf16_zblk
+    if depth >= 1
+      return Result[Slice[U8], String].err("nested HLT1 zblk payloads are not allowed")
+    end
     if src.len < 21 or (raw_len % 2) != 0
       return Result[Slice[U8], String].err("invalid HLT1 zblk header")
     end
@@ -686,8 +693,12 @@ def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
     if src.len < 21 + bm_bytes
       return Result[Slice[U8], String].err("truncated HLT1 zblk bitmap")
     end
+    bm_nz = zblk_count_bm_range(&src.ptr[21], 0, n_blocks)
+    if bm_nz != nz_blocks
+      return Result[Slice[U8], String].err("HLT1 zblk bitmap count mismatch")
+    end
     inner_slice = src.slice(21 + bm_bytes, src.len)
-    nz_raw = bf16_unpack_slice(inner_slice)?
+    nz_raw = bf16_unpack_slice_st_depth(inner_slice, depth + 1)?
     expected_nz = nz_blocks * zblk_bytes + tail_bytes
     if nz_raw.len != expected_nz
       Heap.free_slice(nz_raw)
@@ -700,12 +711,22 @@ def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
     b: Usize = 0
     while b < n_blocks
       if ((src[21 + (b >> 3)].to_u32 >> (b & 7).to_u32) & 1) != 0
+        if src_off + zblk_bytes > nz_raw.len
+          Heap.free_slice(nz_raw)
+          Heap.free_slice(dst)
+          return Result[Slice[U8], String].err("HLT1 zblk bitmap count mismatch")
+        end
         _ = hlt_memcpy(&dst.ptr[b * zblk_bytes], &nz_raw.ptr[src_off], zblk_bytes)
         src_off += zblk_bytes
       end
       b += 1
     end
     if tail_bytes > 0
+      if src_off + tail_bytes > nz_raw.len
+        Heap.free_slice(nz_raw)
+        Heap.free_slice(dst)
+        return Result[Slice[U8], String].err("HLT1 zblk tail out of bounds")
+      end
       _ = hlt_memcpy(&dst.ptr[n_blocks * zblk_bytes], &nz_raw.ptr[src_off], tail_bytes)
     end
     Heap.free_slice(nz_raw)
@@ -1624,6 +1645,10 @@ class PlanePool
       while wi < nw - 1
         @worker_mtxs.push(Mutex.new())
         @worker_cvs.push(CondVar.new())
+        wi += 1
+      end
+      wi = 0
+      while wi < nw - 1
         @workers.push(spawn_plane_worker(self, wi))
         wi += 1
       end
@@ -1974,7 +1999,7 @@ class PlanePool
   def fp32_split_forward(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
     n_elems = byte_len / 4
     if @workers.len == 0 or n_elems < 16384
-      fp32_split_forward_range(src, byte_len, 0, n_elems, dst)
+      fp32_split_forward(src, byte_len, dst)
       return
     end
     @p0 = src
@@ -1987,7 +2012,7 @@ class PlanePool
   def fp32_split_inverse(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
     n_elems = byte_len / 4
     if @workers.len == 0 or n_elems < 16384
-      fp32_split_inverse_range(src, byte_len, 0, n_elems, dst)
+      fp32_split_inverse(src, byte_len, dst)
       return
     end
     @p0 = src
@@ -2323,8 +2348,12 @@ class PlanePool
   end
 
   def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+    self.bf16_unpack_slice_depth(src, 0)
+  end
+
+  def bf16_unpack_slice_depth(src: Slice[U8], depth: I32) -> Result[Slice[U8], String]
     if @workers.len == 0
-      return plane_bf16_unpack_st(src)
+      return bf16_unpack_slice_st_depth(src, depth)
     end
     if src.len < 13
       return Result[Slice[U8], String].err("truncated HLT1 header")
@@ -2349,10 +2378,13 @@ class PlanePool
     end
 
     if raw_len < 65536
-      return plane_bf16_unpack_st(src)
+      return bf16_unpack_slice_st_depth(src, depth)
     end
 
     if mode == mode_bf16_zblk
+      if depth >= 1
+        return Result[Slice[U8], String].err("nested HLT1 zblk payloads are not allowed")
+      end
       if src.len < 21 or (raw_len % 2) != 0
         return Result[Slice[U8], String].err("invalid HLT1 zblk header")
       end
@@ -2367,7 +2399,7 @@ class PlanePool
         return Result[Slice[U8], String].err("truncated HLT1 zblk bitmap")
       end
       inner_slice = src.slice(21 + bm_bytes, src.len)
-      nz_raw = self.bf16_unpack_slice(inner_slice)?
+      nz_raw = self.bf16_unpack_slice_depth(inner_slice, depth + 1)?
       expected_nz = nz_blocks * zblk_bytes + tail_bytes
       if nz_raw.len != expected_nz
         Heap.free_slice(nz_raw)
@@ -2403,6 +2435,11 @@ class PlanePool
           _ = hlt_memcpy(&dst.ptr[n_blocks * zblk_bytes], &nz_raw.ptr[nz_blocks * zblk_bytes], tail_bytes)
         end
       else
+        if zblk_count_bm_range(&src.ptr[21], 0, n_blocks) != nz_blocks
+          Heap.free_slice(nz_raw)
+          Heap.free_slice(dst)
+          return Result[Slice[U8], String].err("HLT1 zblk bitmap count mismatch")
+        end
         zblk_scatter_range(&src.ptr[21], nz_raw.ptr, dst.ptr, 0, n_blocks, 0)
         if tail_bytes > 0
           _ = hlt_memcpy(&dst.ptr[n_blocks * zblk_bytes], &nz_raw.ptr[nz_blocks * zblk_bytes], tail_bytes)
@@ -2897,7 +2934,7 @@ end
 
 def fp32_split_forward_mt(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8], threads: I32) -> Void
   if threads <= 1 or (byte_len / 4) < 16384
-    fp32_split_forward_range(src, byte_len, 0, byte_len / 4, dst)
+    fp32_split_forward(src, byte_len, dst)
     return
   end
   pool = PlanePool.new(threads)
@@ -2907,7 +2944,7 @@ end
 
 def fp32_split_inverse_mt(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8], threads: I32) -> Void
   if threads <= 1 or (byte_len / 4) < 16384
-    fp32_split_inverse_range(src, byte_len, 0, byte_len / 4, dst)
+    fp32_split_inverse(src, byte_len, dst)
     return
   end
   pool = PlanePool.new(threads)
