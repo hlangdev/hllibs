@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language and its security-hardened userspace dialect, [HV ("H Vigil")](https://github.com/hlangdev/hv-lang). Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, and tensor inference.
+Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language and its security-hardened userspace dialect, [HV ("H Vigil")](https://github.com/hlangdev/hv-lang). Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, repository analysis, and tensor inference.
 
 > [!NOTE]
 > AI was used throughout development of this project.
@@ -49,7 +49,7 @@ Package guides and API summaries are organized by area in the [wiki](wiki/Home.m
 - **[Game and Simulation](wiki/Game-and-Simulation.md):** Linear algebra, 2D/3D physics, ECS, audio codecs and playback, and controller input.
 - **[Networking and Web](wiki/Networking-and-Web.md):** Async event loop, HTTP web framework, WebSockets, Redis client, SQLite bindings, and `@[nogc]` I/O.
 - **[Data, Crypto, and Compression](wiki/Data-Crypto-and-Compression.md):** Cryptographic primitives, compression codecs, binary wire formats, YAML, XML, and Markdown.
-- **[Concurrency, CLI, and AI](wiki/Concurrency-CLI-and-AI.md):** Thread pools and channels, CLI argument parsing, date/time handling, and quantized tensor inference.
+- **[Concurrency, CLI, and AI](wiki/Concurrency-CLI-and-AI.md):** Thread pools and channels, CLI argument parsing, date/time handling, repository analysis (`hl_prism`), and quantized tensor inference.
 
 Each package resides in its own top-level directory with `h.toml`, `Makefile`, `README.md`, `src/`, and `tests/`.
 
@@ -60,6 +60,7 @@ From the repository root:
 ```sh
 make test     # run package test suites
 make test-c   # build libhlev and run C11 smoke tests
+make sig      # regenerate the hllibs.sig API signature index
 make clean    # remove build artifacts
 ```
 
