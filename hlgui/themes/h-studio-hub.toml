@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# H & HV Studio Hub — Dual-gradient Material 3 Expressive obsidian hub theme for hlgui.
+
+name = "H & HV Studio Hub"
+slug = "h-studio-hub"
+base = "h-obsidian"
+
+[style]
+is_dark = true
+corner_radius = 20
+border_width = 1
+panel_padding = 18
+item_gap = 10
+shadow_blur = 14
+heading_font = "sans"
+body_font = "sans"
+show_accent_bar = true
+
+[colors]
+bg = "#0F1117"
+bg_bottom = "#131620"
+panel_bg = "#171B26"
+panel_header_bg = "#1F2433"
+panel_border = "#2B3246"
+accent = "#EA4335"
+accent_end = "#FB8C00"
+accent_hover = "#FF4E78"
+input_focus_border = "#38BDF8"
+success = "#34D399"
+warning = "#FB8C00"
+danger = "#FF5A6E"

@@ -157,7 +157,7 @@ def main() -> I32
     tui_shot = ts_opt
   end
 
-  theme_spec = "midnight"
+  theme_spec = "h-obsidian"
   th_opt = p.opts.get("theme")
   if th_opt != nil
     err_msg = render_gui.validate_theme_spec(th_opt)

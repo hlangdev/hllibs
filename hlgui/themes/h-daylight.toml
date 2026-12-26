@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# H Daylight — Google Material 3 Expressive warm ivory and Coral-Rose-Amber theme for hlgui.
+
+name = "H Daylight"
+slug = "h-daylight"
+base = "h-daylight"
+
+[style]
+is_dark = false
+corner_radius = 18
+border_width = 1
+panel_padding = 18
+item_gap = 10
+shadow_blur = 10
+heading_font = "sans"
+body_font = "sans"
+show_accent_bar = true
+
+[colors]
+bg = "#FFFBF8"
+bg_bottom = "#FFF3EE"
+panel_bg = "#FFFFFF"
+panel_header_bg = "#FFF7F3"
+panel_border = "#ECDCD5"
+panel_highlight = "#FFFFFFEB"
+text = "#1D1816"
+text_muted = "#6E5D57"
+accent = "#EA4335"
+accent_end = "#FB8C00"
+accent_hover = "#FF4E78"
+accent_active = "#C53024"
+accent_text = "#FFFFFF"
+surface = "#FFF3EE"
+surface_hover = "#FCE5DC"
+surface_active = "#F6D5C9"
+input_bg = "#FFF8F4"
+input_focus_border = "#EA4335"
+success = "#137333"
+warning = "#E37400"
+danger = "#D93025"
+shadow = "#3C1C1218"

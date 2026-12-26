@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Added 6 `@[nogc]` Material 3 Expressive H & HV theme presets at indices `11..16` (`theme_h_daylight()`, `theme_h_obsidian()`, `theme_hv_daylight()`, `theme_hv_midnight()`, `theme_h_wave()`, `theme_h_workbench()`, bringing `theme_preset_count()` to `17`) with slug/alias resolution and matching `ThemeStyle` tokens (`src/theme.hln`, `src/lib.hln`).
+- Added expressive pill widget radii when `@theme.corner_radius >= 16` (leaving all 11 legacy presets pixel-unchanged), added `Ui.header_bar_branded(mark, title, subtitle)` with automatic `"HV"` monogram detection in `Ui.header_bar`, and defaulted `examples/demo.hln` to `H Obsidian` (`src/ui.hln`, `examples/demo.hln`).
+- Shipped 7 reusable external `.toml` theme packs under `themes/` (`h-daylight.toml`, `h-obsidian.toml`, `hv-daylight.toml`, `hv-midnight.toml`, `h-wave.toml`, `h-workbench.toml`, `h-studio-hub.toml`) verified by `tests/hlgui_test.hln`.
 - Added structural `ThemeStyle` tokens (`border_width`, `panel_padding`, `item_gap`, `shadow_blur`, `heading_font`, `body_font`, `show_accent_bar`), `ThemePack`, `Ui.set_style` / `Ui.begin_frame_styled` / `Ui.begin_frame_pack`, and TOML/JSON external theme loading, serialization, and XDG/APPDATA theme discovery (`src/theme_io.hln`).
 - Added 6 `@[nogc]` theme presets (`theme_cinema()`, `theme_bauhaus()`, `theme_linen()`, `theme_telemetry()`, `theme_bento()`, `theme_monochrome()`) alongside unified preset lookup/cycling helpers (`theme_preset_count`, `theme_by_index`, `theme_preset_name`, `theme_preset_slug`, `theme_index_from_name`, `theme_by_name`, `theme_list_help`) in `theme.hln`, re-exported from `ui.hln` and `lib.hln`.
 - Updated `Ui` controls (`header_bar`, `badge`, `tabs`, `button`, `compact_button`, `accent_button`) to adapt corner radius to `@theme.corner_radius` (preserving existing `10px` presets while supporting sharp `0px` Bauhaus, `4px` Telemetry/Monochrome, `12px` Cinema, and `14px` Bento geometry).

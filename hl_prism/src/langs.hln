@@ -56,8 +56,8 @@ end
 def build_languages() -> Array[LangDef]
   langs = Array[LangDef].new()
   # Highlighted modern/new languages requested (IDs 0..5)
-  langs.push(LangDef.new(0, "H", "h", "#9b1b4a", "#ffffff", "Systems", 2, true))
-  langs.push(LangDef.new(1, "HV", "hv", "#1f6feb", "#ffffff", "Systems", 2, true))
+  langs.push(LangDef.new(0, "H", "h", "#ea4335", "#ffffff", "Systems", 2, true))
+  langs.push(LangDef.new(1, "HV", "hv", "#1a73e8", "#ffffff", "Systems", 2, true))
   langs.push(LangDef.new(2, "Blood", "blood", "#dc1f3a", "#ffffff", "Systems", 1, true))
   langs.push(LangDef.new(3, "Fire", "fire", "#ff6b1a", "#111111", "Systems", 3, true))
   langs.push(LangDef.new(4, "Alien", "alien", "#14b8a6", "#0b1917", "Systems", 10, true))

@@ -79,6 +79,36 @@ def theme_monochrome() -> color.Theme
 end
 
 @[nogc]
+def theme_h_daylight() -> color.Theme
+  th.theme_h_daylight()
+end
+
+@[nogc]
+def theme_h_obsidian() -> color.Theme
+  th.theme_h_obsidian()
+end
+
+@[nogc]
+def theme_hv_daylight() -> color.Theme
+  th.theme_hv_daylight()
+end
+
+@[nogc]
+def theme_hv_midnight() -> color.Theme
+  th.theme_hv_midnight()
+end
+
+@[nogc]
+def theme_h_wave() -> color.Theme
+  th.theme_h_wave()
+end
+
+@[nogc]
+def theme_h_workbench() -> color.Theme
+  th.theme_h_workbench()
+end
+
+@[nogc]
 def theme_preset_count() -> I32
   th.theme_preset_count()
 end

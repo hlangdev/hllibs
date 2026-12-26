@@ -2580,7 +2580,7 @@ def test_treemap_and_node_graph_interaction_and_pixels() -> Void
 end
 
 def test_extended_theme_presets_and_pixel_parity() -> Void
-  t.assert_eq(theme_preset_count(), 11, "11 total theme presets registered")
+  t.assert_eq(theme_preset_count(), 17, "17 total theme presets registered")
   t.assert_eq(theme_index_from_name("cinema"), 5, "parse cinema theme")
   t.assert_eq(theme_index_from_name("Bauhaus"), 6, "parse bauhaus case-insensitively")
   t.assert_eq(theme_index_from_name("swiss"), 6, "parse swiss alias")
@@ -2591,9 +2591,22 @@ def test_extended_theme_presets_and_pixel_parity() -> Void
   t.assert_eq(theme_index_from_name("bento"), 9, "parse bento theme")
   t.assert_eq(theme_index_from_name("monochrome"), 10, "parse monochrome theme")
   t.assert_eq(theme_index_from_name("leica"), 10, "parse leica alias")
+  t.assert_eq(theme_index_from_name("h-daylight"), 11, "parse h-daylight theme")
+  t.assert_eq(theme_index_from_name("h-light"), 11, "parse h-light alias")
+  t.assert_eq(theme_index_from_name("h-obsidian"), 12, "parse h-obsidian theme")
+  t.assert_eq(theme_index_from_name("h-dark"), 12, "parse h-dark alias")
+  t.assert_eq(theme_index_from_name("hv-daylight"), 13, "parse hv-daylight theme")
+  t.assert_eq(theme_index_from_name("vigil-daylight"), 13, "parse vigil-daylight alias")
+  t.assert_eq(theme_index_from_name("hv-midnight"), 14, "parse hv-midnight theme")
+  t.assert_eq(theme_index_from_name("vigil-midnight"), 14, "parse vigil-midnight alias")
+  t.assert_eq(theme_index_from_name("h-wave"), 15, "parse h-wave theme")
+  t.assert_eq(theme_index_from_name("daw"), 15, "parse daw alias")
+  t.assert_eq(theme_index_from_name("h-workbench"), 16, "parse h-workbench theme")
+  t.assert_eq(theme_index_from_name("h-bento"), 16, "parse h-bento alias")
   t.assert_eq(theme_index_from_name("unknown-theme"), -1, "unknown theme returns -1")
 
-  # Verify Bauhaus sharp corners and light mode, Cinema/Telemetry/Bento/Monochrome dark mode
+  # Verify Bauhaus sharp corners and light mode, Cinema/Telemetry/Bento/Monochrome dark mode,
+  # and Material 3 Expressive H & HV corner radii and light/dark polarities
   t.assert_eq(theme_bauhaus().corner_radius, 0, "bauhaus uses sharp 0px corners")
   t.assert(!theme_bauhaus().is_dark, "bauhaus is light theme")
   t.assert(!theme_linen().is_dark, "linen is light theme")
@@ -2601,6 +2614,42 @@ def test_extended_theme_presets_and_pixel_parity() -> Void
   t.assert(theme_telemetry().is_dark, "telemetry is dark theme")
   t.assert(theme_bento().is_dark, "bento is dark theme")
   t.assert(theme_monochrome().is_dark, "monochrome is dark theme")
+  t.assert(!theme_h_daylight().is_dark, "h-daylight is light theme")
+  t.assert_eq(theme_h_daylight().corner_radius, 18, "h-daylight uses 18px expressive corners")
+  t.assert(theme_h_obsidian().is_dark, "h-obsidian is dark theme")
+  t.assert_eq(theme_h_obsidian().accent.r.to_i32, 0xEA, "h-obsidian coral accent R")
+  t.assert_eq(theme_h_obsidian().accent_end.r.to_i32, 0xFB, "h-obsidian amber accent_end R")
+  t.assert(!theme_hv_daylight().is_dark, "hv-daylight is light theme")
+  t.assert_eq(theme_hv_daylight().accent.b.to_i32, 0xE8, "hv-daylight royal blue accent B")
+  t.assert(theme_hv_midnight().is_dark, "hv-midnight is dark theme")
+  t.assert_eq(theme_hv_midnight().accent_end.b.to_i32, 0xF8, "hv-midnight sky cyan accent_end B")
+  t.assert(theme_h_wave().is_dark, "h-wave is dark theme")
+  t.assert(!theme_h_workbench().is_dark, "h-workbench is light theme")
+  t.assert_eq(theme_h_workbench().corner_radius, 20, "h-workbench uses 20px bento corners")
+
+  # Verify shipped TOML reference theme files load cleanly
+  toml_files = [
+    "themes/h-daylight.toml",
+    "themes/h-obsidian.toml",
+    "themes/hv-daylight.toml",
+    "themes/hv-midnight.toml",
+    "themes/h-wave.toml",
+    "themes/h-workbench.toml",
+    "themes/h-studio-hub.toml"
+  ]
+  tfi: Usize = 0
+  while tfi < toml_files.len
+    if fs.is_file(toml_files[tfi])
+      match theme_load_file(toml_files[tfi])
+      when .err(e)
+        t.assert(false, "shipped theme file #{toml_files[tfi]} failed to load: #{e}")
+      when .ok(loaded_pack)
+        t.assert(loaded_pack.name.len > 0, "loaded theme pack name non-empty")
+        t.assert(loaded_pack.theme.corner_radius >= 16, "loaded expressive theme uses corner_radius >= 16")
+      end
+    end
+    tfi += 1
+  end
 
   # Verify all 11 presets round-trip via slug and render distinct pixel frames
   w: I32 = 360

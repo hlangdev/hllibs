@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# HV Daylight — Google Material 3 Expressive ice-white and Royal-Blue-Indigo-Cyan theme for hlgui.
+
+name = "HV Daylight"
+slug = "hv-daylight"
+base = "hv-daylight"
+
+[style]
+is_dark = false
+corner_radius = 18
+border_width = 1
+panel_padding = 18
+item_gap = 10
+shadow_blur = 10
+heading_font = "sans"
+body_font = "sans"
+show_accent_bar = true
+
+[colors]
+bg = "#F6F9FF"
+bg_bottom = "#EDF3FF"
+panel_bg = "#FFFFFF"
+panel_header_bg = "#F3F7FF"
+panel_border = "#D5E1F7"
+panel_highlight = "#FFFFFFEB"
+text = "#121926"
+text_muted = "#52627C"
+accent = "#1A73E8"
+accent_end = "#38BDF8"
+accent_hover = "#6366F1"
+accent_active = "#1557B0"
+accent_text = "#FFFFFF"
+surface = "#EDF3FF"
+surface_hover = "#DFEAFF"
+surface_active = "#CFE0FF"
+input_bg = "#F8FAFF"
+input_focus_border = "#1A73E8"
+success = "#0D9488"
+warning = "#D97706"
+danger = "#DC2626"
+shadow = "#10285418"

@@ -287,8 +287,188 @@ def theme_monochrome() -> color.Theme
 end
 
 @[nogc]
+def theme_h_daylight() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0xFFFBF8),
+    color.color_from_hex(0xFFF3EE),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xFFF7F3),
+    color.color_from_hex(0xECDCD5),
+    color.rgba(255, 255, 255, 235),
+    color.color_from_hex(0x1D1816),
+    color.color_from_hex(0x6E5D57),
+    color.color_from_hex(0xEA4335),
+    color.color_from_hex(0xFB8C00),
+    color.color_from_hex(0xFF4E78),
+    color.color_from_hex(0xC53024),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xFFF3EE),
+    color.color_from_hex(0xFCE5DC),
+    color.color_from_hex(0xF6D5C9),
+    color.color_from_hex(0xFFF8F4),
+    color.color_from_hex(0xEA4335),
+    color.color_from_hex(0x137333),
+    color.color_from_hex(0xE37400),
+    color.color_from_hex(0xD93025),
+    color.rgba(60, 28, 18, 24),
+    18,
+    false
+  )
+end
+
+@[nogc]
+def theme_h_obsidian() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0x0F1117),
+    color.color_from_hex(0x131620),
+    color.color_from_hex(0x171A23),
+    color.color_from_hex(0x1F2330),
+    color.color_from_hex(0x2B3142),
+    color.rgba(255, 255, 255, 18),
+    color.color_from_hex(0xEDF0F7),
+    color.color_from_hex(0x9BA3B4),
+    color.color_from_hex(0xEA4335),
+    color.color_from_hex(0xFB8C00),
+    color.color_from_hex(0xFF5A6E),
+    color.color_from_hex(0xC83327),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0x1F2330),
+    color.color_from_hex(0x2A3042),
+    color.color_from_hex(0x151822),
+    color.color_from_hex(0x12151E),
+    color.color_from_hex(0xFF5A6E),
+    color.color_from_hex(0x34D399),
+    color.color_from_hex(0xFB8C00),
+    color.color_from_hex(0xFF5A6E),
+    color.rgba(0, 0, 0, 155),
+    18,
+    true
+  )
+end
+
+@[nogc]
+def theme_hv_daylight() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0xF6F9FF),
+    color.color_from_hex(0xEDF3FF),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xF3F7FF),
+    color.color_from_hex(0xD5E1F7),
+    color.rgba(255, 255, 255, 235),
+    color.color_from_hex(0x121926),
+    color.color_from_hex(0x52627C),
+    color.color_from_hex(0x1A73E8),
+    color.color_from_hex(0x38BDF8),
+    color.color_from_hex(0x6366F1),
+    color.color_from_hex(0x1557B0),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xEDF3FF),
+    color.color_from_hex(0xDFEAFF),
+    color.color_from_hex(0xCFE0FF),
+    color.color_from_hex(0xF8FAFF),
+    color.color_from_hex(0x1A73E8),
+    color.color_from_hex(0x0D9488),
+    color.color_from_hex(0xD97706),
+    color.color_from_hex(0xDC2626),
+    color.rgba(16, 40, 84, 24),
+    18,
+    false
+  )
+end
+
+@[nogc]
+def theme_hv_midnight() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0x0B0F1A),
+    color.color_from_hex(0x101627),
+    color.color_from_hex(0x121829),
+    color.color_from_hex(0x1A2238),
+    color.color_from_hex(0x2A3759),
+    color.rgba(56, 189, 248, 22),
+    color.color_from_hex(0xEAF0FF),
+    color.color_from_hex(0x94A3C4),
+    color.color_from_hex(0x1A73E8),
+    color.color_from_hex(0x38BDF8),
+    color.color_from_hex(0x6366F1),
+    color.color_from_hex(0x165CC0),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0x1A2238),
+    color.color_from_hex(0x24304E),
+    color.color_from_hex(0x141B2E),
+    color.color_from_hex(0x0E1424),
+    color.color_from_hex(0x38BDF8),
+    color.color_from_hex(0x34D399),
+    color.color_from_hex(0xFBBF24),
+    color.color_from_hex(0xF87171),
+    color.rgba(2, 6, 20, 165),
+    18,
+    true
+  )
+end
+
+@[nogc]
+def theme_h_wave() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0x101218),
+    color.color_from_hex(0x141720),
+    color.color_from_hex(0x171B24),
+    color.color_from_hex(0x1E2330),
+    color.color_from_hex(0x2D3345),
+    color.rgba(255, 90, 110, 20),
+    color.color_from_hex(0xF0F2F8),
+    color.color_from_hex(0x98A1B3),
+    color.color_from_hex(0xEA4335),
+    color.color_from_hex(0xFB8C00),
+    color.color_from_hex(0xFF4E78),
+    color.color_from_hex(0xC73226),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0x202533),
+    color.color_from_hex(0x2B3244),
+    color.color_from_hex(0x161A24),
+    color.color_from_hex(0x0D1017),
+    color.color_from_hex(0xFF4E78),
+    color.color_from_hex(0x2DD4BF),
+    color.color_from_hex(0xF59E0B),
+    color.color_from_hex(0xFF5A6E),
+    color.rgba(0, 0, 0, 165),
+    16,
+    true
+  )
+end
+
+@[nogc]
+def theme_h_workbench() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0xFFFBF8),
+    color.color_from_hex(0xFBF0EA),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xFFF3EE),
+    color.color_from_hex(0xE9D7CE),
+    color.rgba(255, 255, 255, 240),
+    color.color_from_hex(0x191615),
+    color.color_from_hex(0x6B5B54),
+    color.color_from_hex(0xEA4335),
+    color.color_from_hex(0xFB8C00),
+    color.color_from_hex(0xFF4E78),
+    color.color_from_hex(0xC53024),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xFFF0E8),
+    color.color_from_hex(0xFDE0D4),
+    color.color_from_hex(0xF5D0C1),
+    color.color_from_hex(0x161821),
+    color.color_from_hex(0xEA4335),
+    color.color_from_hex(0x15803D),
+    color.color_from_hex(0xEA580C),
+    color.color_from_hex(0xDC2626),
+    color.rgba(60, 28, 18, 22),
+    20,
+    false
+  )
+end
+
+@[nogc]
 def theme_preset_count() -> I32
-  11
+  17
 end
 
 @[nogc]
@@ -318,8 +498,20 @@ def theme_by_index(idx: I32) -> color.Theme
     return theme_telemetry()
   elsif m == 9
     return theme_bento()
+  elsif m == 10
+    return theme_monochrome()
+  elsif m == 11
+    return theme_h_daylight()
+  elsif m == 12
+    return theme_h_obsidian()
+  elsif m == 13
+    return theme_hv_daylight()
+  elsif m == 14
+    return theme_hv_midnight()
+  elsif m == 15
+    return theme_h_wave()
   end
-  theme_monochrome()
+  theme_h_workbench()
 end
 
 def theme_preset_name(idx: I32) -> String
@@ -348,8 +540,20 @@ def theme_preset_name(idx: I32) -> String
     return "Telemetry"
   elsif m == 9
     return "Bento"
+  elsif m == 10
+    return "Monochrome"
+  elsif m == 11
+    return "H Daylight"
+  elsif m == 12
+    return "H Obsidian"
+  elsif m == 13
+    return "HV Daylight"
+  elsif m == 14
+    return "HV Midnight"
+  elsif m == 15
+    return "H Wave"
   end
-  "Monochrome"
+  "H Workbench"
 end
 
 def theme_preset_slug(idx: I32) -> String
@@ -378,8 +582,20 @@ def theme_preset_slug(idx: I32) -> String
     return "telemetry"
   elsif m == 9
     return "bento"
+  elsif m == 10
+    return "monochrome"
+  elsif m == 11
+    return "h-daylight"
+  elsif m == 12
+    return "h-obsidian"
+  elsif m == 13
+    return "hv-daylight"
+  elsif m == 14
+    return "hv-midnight"
+  elsif m == 15
+    return "h-wave"
   end
-  "monochrome"
+  "h-workbench"
 end
 
 def theme_index_from_name(name: String) -> I32
@@ -406,6 +622,18 @@ def theme_index_from_name(name: String) -> I32
     return 9
   elsif s == "monochrome" or s == "mono" or s == "leica"
     return 10
+  elsif s == "h-daylight" or s == "h_daylight" or s == "h-light" or s == "h-expressive-light" or s == "osmium-light"
+    return 11
+  elsif s == "h-obsidian" or s == "h_obsidian" or s == "h-dark" or s == "h-expressive-dark" or s == "h-constellation" or s == "h-studio-hub"
+    return 12
+  elsif s == "hv-daylight" or s == "hv_daylight" or s == "hv-light" or s == "vigil-daylight" or s == "hv-policy"
+    return 13
+  elsif s == "hv-midnight" or s == "hv_midnight" or s == "hv-dark" or s == "vigil-midnight" or s == "hv-sandbox"
+    return 14
+  elsif s == "h-wave" or s == "h_wave" or s == "wave" or s == "audio-studio" or s == "daw"
+    return 15
+  elsif s == "h-workbench" or s == "h_workbench" or s == "workbench" or s == "h-bento"
+    return 16
   end
   -1
 end
@@ -419,7 +647,7 @@ def theme_by_name(name: String) -> color.Theme
 end
 
 def theme_list_help() -> String
-  "dark|light|midnight|warm-paper|high-contrast|cinema|bauhaus|linen|telemetry|bento|monochrome"
+  "dark|light|midnight|warm-paper|high-contrast|cinema|bauhaus|linen|telemetry|bento|monochrome|h-daylight|h-obsidian|hv-daylight|hv-midnight|h-wave|h-workbench"
 end
 
 # Structural theme tokens beyond colors and corner radius.
@@ -489,6 +717,18 @@ def theme_style_by_index(idx: I32) -> ThemeStyle
   elsif m == 10
     # Monochrome: restrained precision mono headings, minimal shadow, no accent strip
     return ThemeStyle.new(1, 16, 8, 4, 2, 0, false)
+  elsif m == 11 or m == 13
+    # H Daylight & HV Daylight: airy Material 3 Expressive tonal cards with crisp elevation
+    return ThemeStyle.new(1, 18, 10, 10, 0, 0, true)
+  elsif m == 12 or m == 14
+    # H Obsidian & HV Midnight: deep Material 3 Expressive dark tonal cards with luminous depth
+    return ThemeStyle.new(1, 18, 10, 14, 0, 0, true)
+  elsif m == 15
+    # H Wave: real-time audio studio density with rounded clips and crisp contrast
+    return ThemeStyle.new(1, 14, 8, 12, 0, 0, true)
+  elsif m == 16
+    # H Workbench: generous Material 3 Expressive Bento spacing
+    return ThemeStyle.new(1, 20, 10, 12, 0, 0, true)
   end
   theme_style_default()
 end

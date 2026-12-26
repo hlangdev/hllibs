@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# H Workbench — Luminous Google Material 3 Expressive Bento daylight theme for hlgui.
+
+name = "H Workbench"
+slug = "h-workbench"
+base = "h-workbench"
+
+[style]
+is_dark = false
+corner_radius = 20
+border_width = 1
+panel_padding = 20
+item_gap = 10
+shadow_blur = 12
+heading_font = "sans"
+body_font = "sans"
+show_accent_bar = true
+
+[colors]
+bg = "#FFFBF8"
+bg_bottom = "#FBF0EA"
+panel_bg = "#FFFFFF"
+panel_header_bg = "#FFF3EE"
+panel_border = "#E9D7CE"
+panel_highlight = "#FFFFFFF0"
+text = "#191615"
+text_muted = "#6B5B54"
+accent = "#EA4335"
+accent_end = "#FB8C00"
+accent_hover = "#FF4E78"
+accent_active = "#C53024"
+accent_text = "#FFFFFF"
+surface = "#FFF0E8"
+surface_hover = "#FDE0D4"
+surface_active = "#F5D0C1"
+input_bg = "#161821"
+input_focus_border = "#EA4335"
+success = "#15803D"
+warning = "#EA580C"
+danger = "#DC2626"
+shadow = "#3C1C1216"

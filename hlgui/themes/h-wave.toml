@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# H Wave — Real-time @[nogc] Audio Studio Material 3 Expressive dark theme for hlgui.
+
+name = "H Wave"
+slug = "h-wave"
+base = "h-wave"
+
+[style]
+is_dark = true
+corner_radius = 16
+border_width = 1
+panel_padding = 14
+item_gap = 8
+shadow_blur = 12
+heading_font = "sans"
+body_font = "sans"
+show_accent_bar = true
+
+[colors]
+bg = "#101218"
+bg_bottom = "#141720"
+panel_bg = "#171B24"
+panel_header_bg = "#1E2330"
+panel_border = "#2D3345"
+panel_highlight = "#FF5A6E14"
+text = "#F0F2F8"
+text_muted = "#98A1B3"
+accent = "#EA4335"
+accent_end = "#FB8C00"
+accent_hover = "#FF4E78"
+accent_active = "#C73226"
+accent_text = "#FFFFFF"
+surface = "#202533"
+surface_hover = "#2B3244"
+surface_active = "#161A24"
+input_bg = "#0D1017"
+input_focus_border = "#FF4E78"
+success = "#2DD4BF"
+warning = "#F59E0B"
+danger = "#FF5A6E"
+shadow = "#000000A5"

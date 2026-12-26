@@ -154,7 +154,7 @@ class DemoState
   def initialize()
     @active_tab = 0
     @count = 7
-    @theme_idx = 0
+    @theme_idx = 12
     @themes = theme_discover_catalog("hlgui")
     @show_metrics = true
     @accent_mix = 35.0.to_f32

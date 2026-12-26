@@ -6781,6 +6781,12 @@ fn hlgui.lib.theme_linen() -> color.Theme @[nogc]
 fn hlgui.lib.theme_telemetry() -> color.Theme @[nogc]
 fn hlgui.lib.theme_bento() -> color.Theme @[nogc]
 fn hlgui.lib.theme_monochrome() -> color.Theme @[nogc]
+fn hlgui.lib.theme_h_daylight() -> color.Theme @[nogc]
+fn hlgui.lib.theme_h_obsidian() -> color.Theme @[nogc]
+fn hlgui.lib.theme_hv_daylight() -> color.Theme @[nogc]
+fn hlgui.lib.theme_hv_midnight() -> color.Theme @[nogc]
+fn hlgui.lib.theme_h_wave() -> color.Theme @[nogc]
+fn hlgui.lib.theme_h_workbench() -> color.Theme @[nogc]
 fn hlgui.lib.theme_preset_count() -> I32 @[nogc]
 fn hlgui.lib.theme_by_index(idx: I32) -> color.Theme @[nogc]
 fn hlgui.lib.theme_preset_name(idx: I32) -> String
@@ -6820,6 +6826,12 @@ fn hlgui.theme.theme_linen() -> color.Theme @[nogc]
 fn hlgui.theme.theme_telemetry() -> color.Theme @[nogc]
 fn hlgui.theme.theme_bento() -> color.Theme @[nogc]
 fn hlgui.theme.theme_monochrome() -> color.Theme @[nogc]
+fn hlgui.theme.theme_h_daylight() -> color.Theme @[nogc]
+fn hlgui.theme.theme_h_obsidian() -> color.Theme @[nogc]
+fn hlgui.theme.theme_hv_daylight() -> color.Theme @[nogc]
+fn hlgui.theme.theme_hv_midnight() -> color.Theme @[nogc]
+fn hlgui.theme.theme_h_wave() -> color.Theme @[nogc]
+fn hlgui.theme.theme_h_workbench() -> color.Theme @[nogc]
 fn hlgui.theme.theme_preset_count() -> I32 @[nogc]
 fn hlgui.theme.theme_by_index(idx: I32) -> color.Theme @[nogc]
 fn hlgui.theme.theme_preset_name(idx: I32) -> String
@@ -6867,6 +6879,12 @@ fn hlgui.ui.theme_linen() -> Theme @[nogc]
 fn hlgui.ui.theme_telemetry() -> Theme @[nogc]
 fn hlgui.ui.theme_bento() -> Theme @[nogc]
 fn hlgui.ui.theme_monochrome() -> Theme @[nogc]
+fn hlgui.ui.theme_h_daylight() -> Theme @[nogc]
+fn hlgui.ui.theme_h_obsidian() -> Theme @[nogc]
+fn hlgui.ui.theme_hv_daylight() -> Theme @[nogc]
+fn hlgui.ui.theme_hv_midnight() -> Theme @[nogc]
+fn hlgui.ui.theme_h_wave() -> Theme @[nogc]
+fn hlgui.ui.theme_h_workbench() -> Theme @[nogc]
 fn hlgui.ui.theme_preset_count() -> I32 @[nogc]
 fn hlgui.ui.theme_by_index(idx: I32) -> Theme @[nogc]
 fn hlgui.ui.theme_preset_name(idx: I32) -> String
@@ -6956,6 +6974,8 @@ method hlgui.ui.Ui.hstack(height: I32, gap: I32) -> Void
 method hlgui.ui.Ui.columns(height: I32, gap: I32) -> Void
 method hlgui.ui.Ui.scroll_area(id: String, width: I32, height: I32) -> Void
 method hlgui.ui.Ui.theme_radius(max_rad: I32) -> I32
+method hlgui.ui.Ui.expressive_radius(base_max: I32, pill_max: I32) -> I32
+method hlgui.ui.Ui.header_bar_branded(mark: String, title: String, subtitle: String) -> Void
 method hlgui.ui.Ui.header_bar(title: String, subtitle: String) -> Void
 method hlgui.ui.Ui.push_right(reserve_w: I32) -> Void
 method hlgui.ui.Ui.badge(text: String, tint: Color) -> Void

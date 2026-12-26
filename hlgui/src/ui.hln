@@ -69,6 +69,36 @@ def theme_monochrome() -> Theme
 end
 
 @[nogc]
+def theme_h_daylight() -> Theme
+  th.theme_h_daylight()
+end
+
+@[nogc]
+def theme_h_obsidian() -> Theme
+  th.theme_h_obsidian()
+end
+
+@[nogc]
+def theme_hv_daylight() -> Theme
+  th.theme_hv_daylight()
+end
+
+@[nogc]
+def theme_hv_midnight() -> Theme
+  th.theme_hv_midnight()
+end
+
+@[nogc]
+def theme_h_wave() -> Theme
+  th.theme_h_wave()
+end
+
+@[nogc]
+def theme_h_workbench() -> Theme
+  th.theme_h_workbench()
+end
+
+@[nogc]
 def theme_preset_count() -> I32
   th.theme_preset_count()
 end
@@ -1384,9 +1414,16 @@ class Ui
     r
   end
 
-  def header_bar(title: String, subtitle: String) -> Void
+  def expressive_radius(base_max: I32, pill_max: I32) -> I32
+    if @theme.corner_radius >= 16
+      return self.theme_radius(pill_max)
+    end
+    self.theme_radius(base_max)
+  end
+
+  def header_bar_branded(mark: String, title: String, subtitle: String) -> Void
     r = self.allocate(0, 56)
-    hdr_rad = self.theme_radius(14)
+    hdr_rad = self.expressive_radius(14, 20)
     if @theme.corner_radius >= 10 and hdr_rad < 12
       hdr_rad = 12
     end
@@ -1407,17 +1444,25 @@ class Ui
       false, bw, @theme.panel_border, @theme.panel_highlight
     )
 
-    # Gradient H brand emblem pill
+    # Gradient H / HV brand emblem pill
     logo = Rect.new(r.x + 12, r.y + 10, 36, 36)
-    logo_rad = self.theme_radius(9)
+    logo_rad = self.expressive_radius(9, 12)
     canvas_fill_rounded_gradient(
       &@canvas, logo, logo_rad,
       @theme.accent, @theme.accent_end,
       true, 0, @theme.accent, rgba(255, 255, 255, 70)
     )
-    lw = canvas_measure_styled_text_px(&@canvas, "H", 20, true, @style.heading_font)
-    lh = canvas_text_height_px(&@canvas, 20, true)
-    canvas_draw_styled_text_px(&@canvas, logo.x + (logo.w - lw) / 2, logo.y + (logo.h - lh) / 2 + 1, "H", 20, true, @style.heading_font, @theme.accent_text)
+    brand_txt = mark
+    if brand_txt.len == 0
+      brand_txt = "H"
+    end
+    brand_px: I32 = 20
+    if brand_txt.len >= 2
+      brand_px = 15
+    end
+    lw = canvas_measure_styled_text_px(&@canvas, brand_txt, brand_px, true, @style.heading_font)
+    lh = canvas_text_height_px(&@canvas, brand_px, true)
+    canvas_draw_styled_text_px(&@canvas, logo.x + (logo.w - lw) / 2, logo.y + (logo.h - lh) / 2 + 1, brand_txt, brand_px, true, @style.heading_font, @theme.accent_text)
 
     # Title + subtitle
     canvas_draw_styled_text_px(&@canvas, r.x + 58, r.y + 9, title, 18, true, @style.heading_font, @theme.text)
@@ -1431,6 +1476,18 @@ class Ui
       @layouts.push(LayoutFrame.new(slot, 8, LayoutDir.horizontal))
       yield self
       _ = @layouts.pop()
+    end
+  end
+
+  def header_bar(title: String, subtitle: String) -> Void
+    mark = "H"
+    if title.len >= 2 and title[0] == 'H' and title[1] == 'V'
+      if title.len == 2 or title[2] == ' ' or title[2] == '-' or title[2] == ':'
+        mark = "HV"
+      end
+    end
+    self.header_bar_branded(mark, title, subtitle) do |bar|
+      yield bar
     end
   end
 
@@ -1464,8 +1521,8 @@ class Ui
 
   def tabs(labels: Array[String], active_idx: I32) -> I32
     r = self.allocate(0, 40)
-    outer_rad = self.theme_radius(10)
-    inner_rad = self.theme_radius(7)
+    outer_rad = self.expressive_radius(10, 20)
+    inner_rad = self.expressive_radius(7, 16)
     tbw = @style.border_width
     if tbw < 0
       tbw = 0
@@ -2016,7 +2073,7 @@ class Ui
       border = @theme.accent
     end
 
-    canvas_fill_rounded_gradient(&@canvas, r, self.scaled_i32(self.theme_radius(8)), top_c, bot_c, false, 1, border, @theme.panel_highlight)
+    canvas_fill_rounded_gradient(&@canvas, r, self.scaled_i32(self.expressive_radius(8, 17)), top_c, bot_c, false, 1, border, @theme.panel_highlight)
     tx = r.x + (r.w - tw) / 2
     ty = r.y + (r.h - th) / 2 + 1
     canvas_draw_text_px(&@canvas, tx, ty, text, fpx, true, @theme.text)
@@ -2059,7 +2116,7 @@ class Ui
     if hovered or @focused_id == id
       border = @theme.accent
     end
-    canvas_fill_rounded_rect(&@canvas, r, self.theme_radius(7), fill, 1, border)
+    canvas_fill_rounded_rect(&@canvas, r, self.expressive_radius(7, 14), fill, 1, border)
     canvas_draw_text_px(&@canvas, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2 + 1, text, 12, true, @theme.text)
     clicked
   end
@@ -2100,7 +2157,7 @@ class Ui
       c1 = color_lerp(@theme.accent_end, rgb(255, 255, 255), 0.14.to_f32)
     end
 
-    canvas_fill_rounded_gradient(&@canvas, r, self.theme_radius(8), c0, c1, true, 0, c0, rgba(255, 255, 255, 75))
+    canvas_fill_rounded_gradient(&@canvas, r, self.expressive_radius(8, 17), c0, c1, true, 0, c0, rgba(255, 255, 255, 75))
     tx = r.x + (r.w - tw) / 2
     ty = r.y + (r.h - th) / 2 + 1
     canvas_draw_text_px(&@canvas, tx, ty, text, 14, true, @theme.accent_text)

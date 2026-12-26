@@ -443,10 +443,10 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
   sub = "#{render_svg.fmt_num(report.total_files)} files · #{render_svg.fmt_num(report.total_code)} code LOC · #{report.lang_stats.len} languages"
   u.header_bar("prism — #{report.repo_name}", sub) do |bar|
     hv_lbl = "Direct"
-    hv_col = hcol.color_from_hex(0xF59E0B)
+    hv_col = hcol.color_from_hex(0xFB8C00)
     if report.hv_active
       hv_lbl = "HV Sandbox"
-      hv_col = hcol.color_from_hex(0x10B981)
+      hv_col = hcol.color_from_hex(0x1A73E8)
     end
     lic_lbl = report.repo_license
     if lic_lbl.len > 18
@@ -484,10 +484,10 @@ priv def render_gui_dashboard(u: hgui.Ui, report: graph.RepoReport, st: GuiState
       top_lang_sub = "#{lang_name_gui(report, t0.lang_id)} (#{render_svg.fmt_pct(t0.code_lines, report.total_code)})"
     end
     u.hstack(88, col_gap) do |row|
-      row.stat_card("Source Files", render_svg.fmt_num(report.total_files), "#{fmt_bytes_gui(report.total_bytes)} · #{report.skipped_binaries} bin skipped", hcol.color_from_hex(0x38BDF8), card_w, 86)
-      row.stat_card("Lines of Code", render_svg.fmt_num(report.total_code), "#{render_svg.fmt_num(report.total_lines)} total · #{render_svg.fmt_num(report.total_comment)} comments", hcol.color_from_hex(0x10B981), card_w, 86)
-      row.stat_card("Languages", "#{report.lang_stats.len}", "Lead: #{top_lang_sub}", hcol.color_from_hex(0xF59E0B), card_w, 86)
-      row.stat_card("Dependency Edges", render_svg.fmt_num(report.edges.len.to_i64), "#{report.builds.len} build(s) · #{report.lang_flows.len} cross-lang", hcol.color_from_hex(0xA78BFA), card_w, 86)
+      row.stat_card("Source Files", render_svg.fmt_num(report.total_files), "#{fmt_bytes_gui(report.total_bytes)} · #{report.skipped_binaries} bin skipped", hcol.color_from_hex(0xEA4335), card_w, 86)
+      row.stat_card("Lines of Code", render_svg.fmt_num(report.total_code), "#{render_svg.fmt_num(report.total_lines)} total · #{render_svg.fmt_num(report.total_comment)} comments", hcol.color_from_hex(0xFB8C00), card_w, 86)
+      row.stat_card("Languages", "#{report.lang_stats.len}", "Lead: #{top_lang_sub}", hcol.color_from_hex(0x1A73E8), card_w, 86)
+      row.stat_card("Dependency Edges", render_svg.fmt_num(report.edges.len.to_i64), "#{report.builds.len} build(s) · #{report.lang_flows.len} cross-lang", hcol.color_from_hex(0x6366F1), card_w, 86)
     end
     u.space(6)
 
@@ -912,7 +912,7 @@ def render_gui_screenshot_spec(
   _ = hfont.font_engine_init(&fe)
   defer hfont.font_engine_close(&fe)
 
-  st = build_gui_state(report, active_tab, 2)
+  st = build_gui_state(report, active_tab, 12)
   apply_theme_spec(st, theme_spec)
   inp = hgui.InputState.new()
   c = hcan.canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
@@ -949,9 +949,9 @@ def render_gui_screenshot(
   active_tab: I32,
   dark_mode: Bool
 ) -> Bool
-  spec = "midnight"
+  spec = "h-obsidian"
   if !dark_mode
-    spec = "warm-paper"
+    spec = "h-daylight"
   end
   render_gui_screenshot_spec(report, out_path, width, height, active_tab, spec)
 end
@@ -984,7 +984,7 @@ def run_gui_interactive_spec(
   end
   defer hwin.window_close(&win)
 
-  st = build_gui_state(report, initial_tab, 2)
+  st = build_gui_state(report, initial_tab, 12)
   apply_theme_spec(st, theme_spec)
   inp = hgui.InputState.new()
 
@@ -1053,9 +1053,9 @@ def run_gui_interactive(
   initial_tab: I32,
   dark_mode: Bool
 ) -> I32
-  spec = "midnight"
+  spec = "h-obsidian"
   if !dark_mode
-    spec = "warm-paper"
+    spec = "h-daylight"
   end
   run_gui_interactive_spec(report, width, height, initial_tab, spec)
 end

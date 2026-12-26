@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `hlgui`: Added 6 `@[nogc]` Material 3 Expressive H & HV theme presets at indices `11..16` (`theme_h_daylight`, `theme_h_obsidian`, `theme_hv_daylight`, `theme_hv_midnight`, `theme_h_wave`, `theme_h_workbench`, bringing `theme_preset_count()` to `17`) with full slug/alias lookup, expressive pill geometry (`corner_radius >= 16` without changing legacy presets), `Ui.header_bar_branded(mark, title, subtitle)` (plus automatic `"HV"` monogram detection in `header_bar`), and 7 ready-to-use external `.toml` theme packs in `hlgui/themes/` (`h-daylight.toml`, `h-obsidian.toml`, `hv-daylight.toml`, `hv-midnight.toml`, `h-wave.toml`, `h-workbench.toml`, `h-studio-hub.toml`), updating `examples/demo.hln`, `tests/hlgui_test.hln`, and `hllibs.sig` (32 packages, 174 modules, 8,761 symbols).
+
+### Changed
+- `hl_prism`: Updated H (`#ea4335`) and HV (`#1a73e8`) language brand colors, switched native GUI defaults to `"h-obsidian"` / `"h-daylight"` via `Ui.begin_frame_pack`, upgraded the HTML export to a Material 3 Expressive layout with a 4-theme switcher (`h-daylight`, `h-obsidian`, `hv-daylight`, `hv-midnight`), and updated the SVG card to Obsidian surfaces with H/HV `<linearGradient>` brand marks.
+- `wiki/Desktop-and-Graphics.md`: Updated `hlgui` and `hl_prism` documentation for all 17 built-in themes, `header_bar_branded`, and shipped `hlgui/themes/*.toml` packs.
+
 ## 0.5.4
 
 ### Fixed

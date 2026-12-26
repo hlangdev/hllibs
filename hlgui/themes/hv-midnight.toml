@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# HV Midnight — Google Material 3 Expressive midnight navy and Royal-Blue-Indigo-Cyan theme for hlgui.
+
+name = "HV Midnight"
+slug = "hv-midnight"
+base = "hv-midnight"
+
+[style]
+is_dark = true
+corner_radius = 18
+border_width = 1
+panel_padding = 18
+item_gap = 10
+shadow_blur = 14
+heading_font = "sans"
+body_font = "sans"
+show_accent_bar = true
+
+[colors]
+bg = "#0B0F1A"
+bg_bottom = "#101627"
+panel_bg = "#121829"
+panel_header_bg = "#1A2238"
+panel_border = "#2A3759"
+panel_highlight = "#38BDF816"
+text = "#EAF0FF"
+text_muted = "#94A3C4"
+accent = "#1A73E8"
+accent_end = "#38BDF8"
+accent_hover = "#6366F1"
+accent_active = "#165CC0"
+accent_text = "#FFFFFF"
+surface = "#1A2238"
+surface_hover = "#24304E"
+surface_active = "#141B2E"
+input_bg = "#0E1424"
+input_focus_border = "#38BDF8"
+success = "#34D399"
+warning = "#FBBF24"
+danger = "#F87171"
+shadow = "#020614A5"
