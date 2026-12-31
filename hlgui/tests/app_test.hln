@@ -29,11 +29,15 @@ def test_app_config_defaults_and_builders() -> Void
   t.assert(!cfg.esc_quits, "esc_quits disabled by default")
   t.assert_eq(cfg.font_path, "", "default font_path empty for auto-discovery")
   t.assert_eq(cfg.font_size, 14, "default font size is 14")
+  t.assert_eq(cfg.app_id, "", "default app_id is empty")
+  t.assert(cfg.icon_argb == nil, "default icon_argb is nil")
+  t.assert_eq(cfg.icon_w, 0, "default icon_w is 0")
+  t.assert_eq(cfg.icon_h, 0, "default icon_h is 0")
 
   empty_cfg = app.app_config_default("")
   t.assert_eq(empty_cfg.title, "hlgui App", "empty title falls back to default")
 
-  custom = cfg.with_size(1024, 640).with_theme(th.theme_light()).with_backend(app.AppBackend.software).with_redraw_mode(app.AppRedrawMode.continuous).with_target_fps(120).with_hidpi(false).with_ui_scale(1.5.to_f32).with_font("/nonexistent.ttf", 18).with_esc_quits(true).with_max_frames(4)
+  custom = cfg.with_size(1024, 640).with_theme(th.theme_light()).with_backend(app.AppBackend.software).with_redraw_mode(app.AppRedrawMode.continuous).with_target_fps(120).with_hidpi(false).with_ui_scale(1.5.to_f32).with_font("/nonexistent.ttf", 18).with_esc_quits(true).with_max_frames(4).with_app_id("demo-app")
   t.assert_eq(custom.width, 1024, "builder sets width")
   t.assert_eq(custom.height, 640, "builder sets height")
   t.assert(!custom.theme.is_dark, "builder sets light theme")
@@ -46,6 +50,7 @@ def test_app_config_defaults_and_builders() -> Void
   t.assert_eq(custom.font_size, 18, "builder sets font_size")
   t.assert(custom.esc_quits, "builder sets esc_quits")
   t.assert_eq(custom.max_frames, 4, "builder sets max_frames")
+  t.assert_eq(custom.app_id, "demo-app", "builder sets app_id")
 end
 
 def test_headless_render_pixels_and_ppm_dump() -> Void

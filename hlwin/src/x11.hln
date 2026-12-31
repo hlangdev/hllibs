@@ -519,6 +519,7 @@ def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: 
     w.utf8_string_atom = intern(dpy, "UTF8_STRING", 0)
     w.targets_atom = intern(dpy, "TARGETS", 0)
     w.hlwin_sel_atom = intern(dpy, "HLWIN_CLIPBOARD", 0)
+    _ = x11_set_utf8_title(w, title)
     if fullscreen and w.net_wm_state_atom != 0 and w.net_wm_state_fs_atom != 0 and w.fn_change_property != nil
       cp_opt = w.fn_change_property
       if cp_opt != nil
@@ -556,6 +557,136 @@ def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: 
     x11_window_set_fullscreen(w, true)
   end
   w.needs_redraw = true
+  true
+end
+
+@[nogc]
+def x11_cstr_len(s: Ptr[U8], max_len: Usize) -> Usize
+  i: Usize = 0
+  while i < max_len and s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+def x11_set_utf8_title(w: Ptr[X11Window], title: Ptr[U8]) -> Bool
+  dpy_opt = w.display
+  ia_opt = w.fn_intern_atom
+  cp_opt = w.fn_change_property
+  if dpy_opt == nil or w.win_id == 0 or ia_opt == nil or cp_opt == nil
+    return false
+  end
+  dpy: Ptr[U8] = dpy_opt
+  intern = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32) -> U64](ia_opt)
+  chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](cp_opt)
+  utf8_atom = w.utf8_string_atom
+  if utf8_atom == 0
+    utf8_atom = intern(dpy, "UTF8_STRING", 0)
+    w.utf8_string_atom = utf8_atom
+  end
+  name_atom = intern(dpy, "_NET_WM_NAME", 0)
+  if name_atom == 0 or utf8_atom == 0
+    return false
+  end
+  tlen = x11_cstr_len(title, 4096)
+  _ = chg_prop(dpy, w.win_id, name_atom, utf8_atom, 8, 0, title, tlen.to_i32)
+  true
+end
+
+@[nogc]
+def x11_window_set_app_id(w: Ptr[X11Window], app_id: Ptr[U8]) -> Bool
+  if !w.connected or w.win_id == 0
+    return false
+  end
+  dpy_opt = w.display
+  ia_opt = w.fn_intern_atom
+  cp_opt = w.fn_change_property
+  if dpy_opt == nil or ia_opt == nil or cp_opt == nil
+    return false
+  end
+  id_len = x11_cstr_len(app_id, 256)
+  if id_len == 0 or id_len >= 256
+    return false
+  end
+  dpy: Ptr[U8] = dpy_opt
+  intern = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32) -> U64](ia_opt)
+  chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](cp_opt)
+  cls_atom = intern(dpy, "WM_CLASS", 0)
+  str_atom = intern(dpy, "STRING", 0)
+  if cls_atom == 0 or str_atom == 0
+    return false
+  end
+  # ICCCM WM_CLASS holds two NUL-terminated strings: res_name and res_class.
+  total = id_len * 2 + 2
+  buf_opt = x11_calloc(1, total)
+  if buf_opt == nil
+    return false
+  end
+  buf: Ptr[U8] = buf_opt
+  i: Usize = 0
+  while i < id_len
+    buf[i] = app_id[i]
+    buf[id_len + 1 + i] = app_id[i]
+    i += 1
+  end
+  buf[id_len] = 0
+  buf[total - 1] = 0
+  _ = chg_prop(dpy, w.win_id, cls_atom, str_atom, 8, 0, buf, total.to_i32)
+  x11_free(buf)
+  fl_opt = w.fn_flush
+  if fl_opt != nil
+    flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+    _ = flush(dpy)
+  end
+  true
+end
+
+@[nogc]
+def x11_window_set_icon_argb(w: Ptr[X11Window], argb: Ptr[U32], width: I32, height: I32) -> Bool
+  if !w.connected or w.win_id == 0
+    return false
+  end
+  if width <= 0 or height <= 0 or width > 512 or height > 512
+    return false
+  end
+  dpy_opt = w.display
+  ia_opt = w.fn_intern_atom
+  cp_opt = w.fn_change_property
+  if dpy_opt == nil or ia_opt == nil or cp_opt == nil
+    return false
+  end
+  dpy: Ptr[U8] = dpy_opt
+  intern = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32) -> U64](ia_opt)
+  chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](cp_opt)
+  icon_atom = intern(dpy, "_NET_WM_ICON", 0)
+  card_atom = intern(dpy, "CARDINAL", 0)
+  if icon_atom == 0 or card_atom == 0
+    return false
+  end
+  px_count = width.to_usize * height.to_usize
+  total = px_count + 2
+  # Xlib format 32 expects an array of C unsigned long (pointer-sized on LP64/ILP32 Unix).
+  raw_opt = x11_calloc(total, sizeof[Usize]())
+  if raw_opt == nil
+    return false
+  end
+  raw: Ptr[U8] = raw_opt
+  out = bitcast[Ptr[Usize]](raw)
+  out[0] = width.to_usize
+  out[1] = height.to_usize
+  i: Usize = 0
+  while i < px_count
+    out[2 + i] = argb[i].to_usize
+    i += 1
+  end
+  _ = chg_prop(dpy, w.win_id, icon_atom, card_atom, 32, 0, raw, total.to_i32)
+  x11_free(raw)
+  fl_opt = w.fn_flush
+  if fl_opt != nil
+    flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+    _ = flush(dpy)
+  end
   true
 end
 

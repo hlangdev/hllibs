@@ -2715,3 +2715,131 @@ def test_win32_resize_clipboard_surrogates_setcursor_and_dims() -> Void
   cw_bad = cocoa_window_empty()
   t.assert(!cocoa_window_open_mode(&cw_bad, "bad", 0, 100, false), "cocoa rejects width == 0")
 end
+
+g_mock_x11_prop_calls: I32 = 0
+g_mock_x11_prop_last_atom: U64 = 0
+g_mock_x11_prop_last_type: U64 = 0
+g_mock_x11_prop_last_fmt: I32 = 0
+g_mock_x11_prop_last_nelem: I32 = 0
+g_mock_x11_prop_last_bytes: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_mock_x11_prop_last_len: Usize = 0
+g_mock_x11_prop_flush_calls: I32 = 0
+
+@[nogc]
+def mock_x11_intern_atom(dpy: Ptr[U8], name: Ptr[U8], only_if: I32) -> U64
+  _ = dpy
+  _ = only_if
+  if name[0] == 95 and name[1] == 78 and name[8] == 78 # "_NET_WM_NAME"
+    return 101.to_u64
+  elsif name[0] == 85 and name[1] == 84 # "UTF8_STRING"
+    return 102.to_u64
+  elsif name[0] == 87 and name[1] == 77 # "WM_CLASS"
+    return 103.to_u64
+  elsif name[0] == 83 and name[1] == 84 # "STRING"
+    return 104.to_u64
+  elsif name[0] == 95 and name[1] == 78 and name[8] == 73 # "_NET_WM_ICON"
+    return 105.to_u64
+  elsif name[0] == 67 and name[1] == 65 # "CARDINAL"
+    return 106.to_u64
+  end
+  199.to_u64
+end
+
+@[nogc]
+def mock_x11_change_property(
+  dpy: Ptr[U8],
+  win: U64,
+  prop: U64,
+  ty: U64,
+  fmt: I32,
+  mode: I32,
+  data: Ptr[U8],
+  nelem: I32
+) -> I32
+  _ = dpy
+  _ = win
+  _ = mode
+  g_mock_x11_prop_calls += 1
+  g_mock_x11_prop_last_atom = prop
+  g_mock_x11_prop_last_type = ty
+  g_mock_x11_prop_last_fmt = fmt
+  g_mock_x11_prop_last_nelem = nelem
+  nbytes: Usize = 0
+  if fmt == 8 and nelem > 0
+    nbytes = nelem.to_usize
+  elsif fmt == 32 and nelem > 0
+    nbytes = nelem.to_usize * sizeof[Usize]()
+  end
+  if nbytes > 256
+    nbytes = 256
+  end
+  i: Usize = 0
+  while i < nbytes
+    g_mock_x11_prop_last_bytes[i] = data[i]
+    i += 1
+  end
+  g_mock_x11_prop_last_len = nbytes
+  1
+end
+
+@[nogc]
+def mock_x11_flush_noop(dpy: Ptr[U8]) -> I32
+  _ = dpy
+  g_mock_x11_prop_flush_calls += 1
+  1
+end
+
+def test_x11_window_properties_and_icon() -> Void
+  xw = x11_window_empty()
+  t.assert(!x11_window_set_app_id(&xw, "samm-linux"), "disconnected app_id fails safely")
+  icon_px = StaticArray[U32, 4].zero()
+  icon_px[0] = 0xFF112233.to_u32
+  icon_px[1] = 0xFF445566.to_u32
+  icon_px[2] = 0xFF778899.to_u32
+  icon_px[3] = 0xFFAABBCC.to_u32
+  t.assert(!x11_window_set_icon_argb(&xw, &icon_px[0], 2, 2), "disconnected icon fails safely")
+
+  xw.connected = true
+  xw.display = &g_mock_alloc_buf[0]
+  xw.win_id = 42.to_u64
+  xw.fn_intern_atom = bitcast[Ptr[U8]](&mock_x11_intern_atom)
+  xw.fn_change_property = bitcast[Ptr[U8]](&mock_x11_change_property)
+  xw.fn_flush = bitcast[Ptr[U8]](&mock_x11_flush_noop)
+
+  g_mock_x11_prop_calls = 0
+  g_mock_x11_prop_flush_calls = 0
+  t.assert(x11_set_utf8_title(&xw, "SAMM Linux"), "x11_set_utf8_title succeeds")
+  t.assert_eq(g_mock_x11_prop_last_atom, 101.to_u64, "_NET_WM_NAME atom used")
+  t.assert_eq(g_mock_x11_prop_last_type, 102.to_u64, "UTF8_STRING type used")
+  t.assert_eq(g_mock_x11_prop_last_fmt, 8, "_NET_WM_NAME format 8")
+  t.assert_eq(g_mock_x11_prop_last_nelem, 10, "_NET_WM_NAME length")
+  t.assert(wl_bytes_eq_cstr(&g_mock_x11_prop_last_bytes[0], 10, "SAMM Linux"), "_NET_WM_NAME payload matches")
+
+  t.assert(!x11_window_set_app_id(&xw, ""), "empty app_id rejected")
+  t.assert(x11_window_set_app_id(&xw, "samm"), "x11_window_set_app_id succeeds")
+  t.assert_eq(g_mock_x11_prop_last_atom, 103.to_u64, "WM_CLASS atom used")
+  t.assert_eq(g_mock_x11_prop_last_type, 104.to_u64, "STRING type used")
+  t.assert_eq(g_mock_x11_prop_last_nelem, 10, "WM_CLASS holds name\\0class\\0")
+  t.assert_eq(g_mock_x11_prop_last_bytes[4], 0.to_u8, "WM_CLASS first NUL")
+  t.assert_eq(g_mock_x11_prop_last_bytes[9], 0.to_u8, "WM_CLASS second NUL")
+  t.assert(wl_bytes_eq_cstr(&g_mock_x11_prop_last_bytes[5], 4, "samm"), "WM_CLASS res_class matches")
+  t.assert_eq(g_mock_x11_prop_flush_calls, 1, "WM_CLASS flushed display")
+
+  t.assert(!x11_window_set_icon_argb(&xw, &icon_px[0], 0, 2), "zero icon width rejected")
+  t.assert(!x11_window_set_icon_argb(&xw, &icon_px[0], 600, 2), "oversized icon rejected")
+  t.assert(x11_window_set_icon_argb(&xw, &icon_px[0], 2, 2), "x11_window_set_icon_argb succeeds")
+  t.assert_eq(g_mock_x11_prop_last_atom, 105.to_u64, "_NET_WM_ICON atom used")
+  t.assert_eq(g_mock_x11_prop_last_type, 106.to_u64, "CARDINAL type used")
+  t.assert_eq(g_mock_x11_prop_last_fmt, 32, "_NET_WM_ICON format 32")
+  t.assert_eq(g_mock_x11_prop_last_nelem, 6, "_NET_WM_ICON count = 2 + w*h")
+  icon_out = bitcast[Ptr[Usize]](&g_mock_x11_prop_last_bytes[0])
+  t.assert_eq(icon_out[0], 2.to_usize, "_NET_WM_ICON width slot")
+  t.assert_eq(icon_out[1], 2.to_usize, "_NET_WM_ICON height slot")
+  t.assert_eq(icon_out[2], 0xFF112233.to_usize, "_NET_WM_ICON pixel 0")
+  t.assert_eq(icon_out[5], 0xFFAABBCC.to_usize, "_NET_WM_ICON pixel 3")
+  t.assert_eq(g_mock_x11_prop_flush_calls, 2, "_NET_WM_ICON flushed display")
+
+  xw.display = nil
+  xw.connected = false
+  x11_window_close(&xw)
+end

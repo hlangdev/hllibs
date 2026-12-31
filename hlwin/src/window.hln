@@ -252,6 +252,24 @@ def window_open(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, request
 end
 
 @[nogc]
+def window_set_app_id(w: Ptr[Window], app_id: Ptr[U8]) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return wl_window_set_app_id(&w.wl, app_id)
+  elsif w.active_backend == DisplayBackend.x11
+    return x11_window_set_app_id(&w.x11, app_id)
+  end
+  false
+end
+
+@[nogc]
+def window_set_icon_argb(w: Ptr[Window], argb: Ptr[U32], width: I32, height: I32) -> Bool
+  if w.active_backend == DisplayBackend.x11
+    return x11_window_set_icon_argb(&w.x11, argb, width, height)
+  end
+  false
+end
+
+@[nogc]
 def window_set_fullscreen(w: Ptr[Window], enable: Bool) -> Void
   if w.active_backend == DisplayBackend.wayland
     wl_window_set_fullscreen(&w.wl, enable)

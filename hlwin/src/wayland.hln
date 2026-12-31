@@ -1785,6 +1785,23 @@ def wl_send_fullscreen_req(w: Ptr[WlWindow], enable: Bool) -> Void
 end
 
 @[nogc]
+def wl_window_set_app_id(w: Ptr[WlWindow], app_id: Ptr[U8]) -> Bool
+  if !w.connected or w.fd < 0 or w.xdg_toplevel_id == 0 or app_id[0] == 0
+    return false
+  end
+  m = WlMsgBuf.zero()
+  # xdg_toplevel.set_app_id(app_id) -> opcode 3
+  s = wl_msg_begin(&m, w.xdg_toplevel_id, 3)
+  wl_msg_str(&m, app_id)
+  wl_msg_end(&m, s, 3)
+  if w.surface_id != 0
+    sc = wl_msg_begin(&m, w.surface_id, 6)
+    wl_msg_end(&m, sc, 6)
+  end
+  wl_send_msg(w.fd, &m, -1)
+end
+
+@[nogc]
 def wl_window_set_fullscreen(w: Ptr[WlWindow], enable: Bool) -> Void
   w.want_fullscreen = enable
   w.fs_retries = 0

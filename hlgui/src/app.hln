@@ -58,6 +58,10 @@ struct AppConfig
   font_size: I32
   max_frames: I32
   headless_dpi_percent: I32
+  app_id: String
+  icon_argb: Ptr[U32]?
+  icon_w: I32
+  icon_h: I32
 
   def with_size(w: I32, h: I32) -> AppConfig
     cfg = self
@@ -162,6 +166,20 @@ struct AppConfig
     cfg.headless_dpi_percent = pct
     cfg
   end
+
+  def with_app_id(id: String) -> AppConfig
+    cfg = self
+    cfg.app_id = id
+    cfg
+  end
+
+  def with_icon_argb(argb: Ptr[U32]?, w: I32, h: I32) -> AppConfig
+    cfg = self
+    cfg.icon_argb = argb
+    cfg.icon_w = w
+    cfg.icon_h = h
+    cfg
+  end
 end
 
 def app_config_default(title: String) -> AppConfig
@@ -186,7 +204,11 @@ def app_config_default(title: String) -> AppConfig
     "",
     app_default_font_px,
     0,
-    100
+    100,
+    "",
+    nil,
+    0,
+    0
   )
 end
 
@@ -613,6 +635,14 @@ def app_run(cfg: AppConfig, on_frame: Fn(Ptr[ui.Ui], Ptr[AppFrame]) -> Void) -> 
     return 1
   end
   defer win.window_close(&w)
+  if cfg.app_id.len > 0
+    _ = win.window_set_app_id(&w, cfg.app_id.cstr)
+  end
+  ic_opt = cfg.icon_argb
+  if ic_opt != nil and cfg.icon_w > 0 and cfg.icon_h > 0
+    ic_ptr: Ptr[U32] = ic_opt
+    _ = win.window_set_icon_argb(&w, ic_ptr, cfg.icon_w, cfg.icon_h)
+  end
 
   display_name = win.window_backend_label(&w)
   explicit_sync = win.window_has_explicit_sync(&w)
