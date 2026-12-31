@@ -159,3 +159,29 @@ def test_decimal_exact_and_rounding() -> Void
     t.fail(e)
   end
 end
+
+def assert_dec_err(s: String, expected_err: String, label: String) -> Void
+  match mb.dec_parse(s)
+  when .ok(_)
+    t.fail(label + ": expected error")
+  when .err(e)
+    t.assert_eq_str(e, expected_err, label)
+  end
+end
+
+def test_decimal_parse_exponent_edge_cases() -> Void
+  assert_dec_err("1e", "missing exponent digits", "trailing lowercase e")
+  assert_dec_err("1.5E", "missing exponent digits", "trailing uppercase E")
+  assert_dec_err("1.5e", "missing exponent digits", "trailing lowercase e after frac")
+  assert_dec_err("1e+", "missing exponent digits", "trailing e+")
+  assert_dec_err("1e-", "missing exponent digits", "trailing e-")
+  assert_dec_err("0e", "missing exponent digits", "zero trailing e")
+  assert_dec_err("0E", "missing exponent digits", "zero trailing E")
+
+  t.assert_eq_str(must_dec("1e2").to_string(), "100", "1e2")
+  t.assert_eq_str(must_dec("1.5E-2").to_string(), "0.015", "1.5E-2")
+  t.assert_eq_str(must_dec("2.5e+1").to_string(), "25", "2.5e+1")
+  t.assert_eq_str(must_dec("1.5E0").to_string(), "1.5", "1.5E0")
+  t.assert_eq_str(must_dec("1e+2").to_string(), "100", "1e+2")
+  t.assert_eq_str(must_dec("1e-2").to_string(), "0.01", "1e-2")
+end

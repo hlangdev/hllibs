@@ -1050,7 +1050,6 @@ struct Decimal
     end
     c = @coeff.clone()
     sc = @scale
-    ten = big_from_u64(10)
     while sc > 0
       dr = div_rem_u32_mag(c.limbs, 10)
       if dr.rem != 0
@@ -1059,7 +1058,6 @@ struct Decimal
       c = BigInt.new(c.neg, dr.quot)
       sc -= 1
     end
-    _ = ten
     Decimal { coeff: c, scale: sc }
   end
 
@@ -1230,6 +1228,7 @@ def dec_parse(s: String) -> Result[Decimal, String]
   end
   digits = Array[U8].new()
   seen_dot = false
+  saw_exp = false
   frac_digits: I32 = 0
   while pos < s.len
     ch = s[pos]
@@ -1243,6 +1242,7 @@ def dec_parse(s: String) -> Result[Decimal, String]
       seen_dot = true
       pos += 1
     elsif ch == 101 or ch == 69
+      saw_exp = true
       pos += 1
       break
     else
@@ -1253,7 +1253,10 @@ def dec_parse(s: String) -> Result[Decimal, String]
     return Result[Decimal, String].err("no digits in decimal")
   end
   exp: I32 = 0
-  if pos < s.len
+  if saw_exp or pos < s.len
+    if pos >= s.len
+      return Result[Decimal, String].err("missing exponent digits")
+    end
     exp_neg = false
     if s[pos] == 45
       exp_neg = true
