@@ -52,6 +52,7 @@ Contributions are submitted under the license of the repository or package being
 
 ## Pull requests
 
+- **Signed commits required:** All pull request commits must carry a GitHub-verified commit signature (SSH or GPG).
 - Keep each pull request focused on one change.
 - Build and test your changes locally before opening a pull request; untested AI-generated diffs will be closed.
 - Say what changed and which test commands you ran.
