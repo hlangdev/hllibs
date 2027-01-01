@@ -45,6 +45,48 @@ struct PgResult
   command_tag: String
 end
 
+enum PgAuthState
+  initial
+  cleartext_sent
+  sasl_initial_sent
+  sasl_final_sent
+  sasl_verified
+  authenticated
+end
+
+class ScramScratch
+  pw_b: Array[U8]
+  salted: Array[U8]
+  client_key: StaticArray[U8, 32]
+  stored_key: StaticArray[U8, 32]
+  server_key: StaticArray[U8, 32]
+  client_sig: StaticArray[U8, 32]
+  server_sig: StaticArray[U8, 32]
+  proof: StaticArray[U8, 32]
+
+  def initialize()
+    @pw_b = Array[U8].new()
+    @salted = Array[U8].new()
+    @client_key = StaticArray[U8, 32].zero()
+    @stored_key = StaticArray[U8, 32].zero()
+    @server_key = StaticArray[U8, 32].zero()
+    @client_sig = StaticArray[U8, 32].zero()
+    @server_sig = StaticArray[U8, 32].zero()
+    @proof = StaticArray[U8, 32].zero()
+  end
+
+  def zero() -> Void
+    crypto.secure_zero(@pw_b.as_slice)
+    crypto.secure_zero(@salted.as_slice)
+    crypto.secure_zero(@client_key.as_slice)
+    crypto.secure_zero(@stored_key.as_slice)
+    crypto.secure_zero(@server_key.as_slice)
+    crypto.secure_zero(@client_sig.as_slice)
+    crypto.secure_zero(@server_sig.as_slice)
+    crypto.secure_zero(@proof.as_slice)
+  end
+end
+
 struct ScramClientFinal
   client_final_msg: String
   expected_server_sig_b64: String
@@ -74,13 +116,21 @@ priv def push_i32_be(out: Array[U8], v: I32) -> Void
   push_u32_be(out, v.to_u32)
 end
 
-priv def push_cstr(out: Array[U8], s: String) -> Void
+priv def push_cstr(out: Array[U8], s: String) -> Result[Bool, String]
   i: Usize = 0
+  while i < s.len
+    if s[i] == 0
+      return Result[Bool, String].err("PostgreSQL C-string contains embedded NUL byte")
+    end
+    i += 1
+  end
+  i = 0
   while i < s.len
     out.push(s[i])
     i += 1
   end
   out.push(0)
+  Result[Bool, String].ok(true)
 end
 
 priv def bytes_of_str(s: String) -> Array[U8]
@@ -112,17 +162,17 @@ def encode_ssl_request() -> Array[U8]
   out
 end
 
-def encode_startup_message(user: String, database: String) -> Array[U8]
+def encode_startup_message(user: String, database: String) -> Result[Array[U8], String]
   body = Array[U8].new()
   push_u32_be(body, 196608)
-  push_cstr(body, "user")
-  push_cstr(body, user)
+  _ = push_cstr(body, "user")?
+  _ = push_cstr(body, user)?
   if database.len > 0
-    push_cstr(body, "database")
-    push_cstr(body, database)
+    _ = push_cstr(body, "database")?
+    _ = push_cstr(body, database)?
   end
-  push_cstr(body, "client_encoding")
-  push_cstr(body, "UTF8")
+  _ = push_cstr(body, "client_encoding")?
+  _ = push_cstr(body, "UTF8")?
   body.push(0)
 
   out = Array[U8].new()
@@ -132,31 +182,31 @@ def encode_startup_message(user: String, database: String) -> Array[U8]
     out.push(body[i])
     i += 1
   end
-  out
+  Result[Array[U8], String].ok(out)
 end
 
-def encode_query(sql: String) -> Array[U8]
+def encode_query(sql: String) -> Result[Array[U8], String]
   p = Array[U8].new()
-  push_cstr(p, sql)
-  encode_packet(81, p.as_slice)
+  _ = push_cstr(p, sql)?
+  Result[Array[U8], String].ok(encode_packet(81, p.as_slice))
 end
 
-def encode_password(pw: String) -> Array[U8]
+def encode_password(pw: String) -> Result[Array[U8], String]
   p = Array[U8].new()
-  push_cstr(p, pw)
-  encode_packet(112, p.as_slice)
+  _ = push_cstr(p, pw)?
+  Result[Array[U8], String].ok(encode_packet(112, p.as_slice))
 end
 
-def encode_sasl_initial(mechanism: String, client_first: String) -> Array[U8]
+def encode_sasl_initial(mechanism: String, client_first: String) -> Result[Array[U8], String]
   p = Array[U8].new()
-  push_cstr(p, mechanism)
+  _ = push_cstr(p, mechanism)?
   push_i32_be(p, client_first.len.to_i32)
   i: Usize = 0
   while i < client_first.len
     p.push(client_first[i])
     i += 1
   end
-  encode_packet(112, p.as_slice)
+  Result[Array[U8], String].ok(encode_packet(112, p.as_slice))
 end
 
 def encode_sasl_response(client_final: String) -> Array[U8]
@@ -164,23 +214,23 @@ def encode_sasl_response(client_final: String) -> Array[U8]
   encode_packet(112, b.as_slice)
 end
 
-def encode_parse(stmt_name: String, sql: String, param_oids: Array[U32]) -> Array[U8]
+def encode_parse(stmt_name: String, sql: String, param_oids: Array[U32]) -> Result[Array[U8], String]
   p = Array[U8].new()
-  push_cstr(p, stmt_name)
-  push_cstr(p, sql)
+  _ = push_cstr(p, stmt_name)?
+  _ = push_cstr(p, sql)?
   push_u16_be(p, param_oids.len.to_u16)
   i: Usize = 0
   while i < param_oids.len
     push_u32_be(p, param_oids[i])
     i += 1
   end
-  encode_packet(80, p.as_slice)
+  Result[Array[U8], String].ok(encode_packet(80, p.as_slice))
 end
 
-def encode_bind(portal_name: String, stmt_name: String, params: Array[String?]) -> Array[U8]
+def encode_bind(portal_name: String, stmt_name: String, params: Array[String?]) -> Result[Array[U8], String]
   p = Array[U8].new()
-  push_cstr(p, portal_name)
-  push_cstr(p, stmt_name)
+  _ = push_cstr(p, portal_name)?
+  _ = push_cstr(p, stmt_name)?
   # 0 parameter format codes -> all text.
   push_u16_be(p, 0)
   push_u16_be(p, params.len.to_u16)
@@ -201,21 +251,21 @@ def encode_bind(portal_name: String, stmt_name: String, params: Array[String?]) 
   end
   # 0 result format codes -> all text.
   push_u16_be(p, 0)
-  encode_packet(66, p.as_slice)
+  Result[Array[U8], String].ok(encode_packet(66, p.as_slice))
 end
 
-def encode_describe(kind: U8, name: String) -> Array[U8]
+def encode_describe(kind: U8, name: String) -> Result[Array[U8], String]
   p = Array[U8].new()
   p.push(kind)
-  push_cstr(p, name)
-  encode_packet(68, p.as_slice)
+  _ = push_cstr(p, name)?
+  Result[Array[U8], String].ok(encode_packet(68, p.as_slice))
 end
 
-def encode_execute(portal_name: String, max_rows: I32 = 0) -> Array[U8]
+def encode_execute(portal_name: String, max_rows: I32 = 0) -> Result[Array[U8], String]
   p = Array[U8].new()
-  push_cstr(p, portal_name)
+  _ = push_cstr(p, portal_name)?
   push_i32_be(p, max_rows)
-  encode_packet(69, p.as_slice)
+  Result[Array[U8], String].ok(encode_packet(69, p.as_slice))
 end
 
 def encode_sync() -> Array[U8]
@@ -285,15 +335,21 @@ def decode_data_row(payload: Slice[U8]) -> Result[PgRow, String]
     end
     flen = binary.get_u32_be(payload, off).to_i32
     off += 4
-    if flen < 0
+    if flen == -1
       vals.push(nil)
+    elsif flen < -1
+      return Result[PgRow, String].err("invalid negative DataRow field length")
     else
       ul = flen.to_usize
-      if off + ul > payload.len
+      if ul > payload.len - off
         return Result[PgRow, String].err("truncated DataRow field")
       end
-      vals.push(String.from_bytes(&payload[off], ul))
-      off += ul
+      if ul == 0
+        vals.push("")
+      else
+        vals.push(String.from_bytes(&payload[off], ul))
+        off += ul
+      end
     end
     i += 1
   end
@@ -394,67 +450,170 @@ def scram_client_first(user: String, client_nonce: String) -> String
   "n,," + scram_client_first_bare(user, client_nonce)
 end
 
-def scram_compute_final(
+def sasl_has_mechanism(mechs: Slice[U8], target: String) -> Bool
+  if target.len == 0 or mechs.len == 0
+    return false
+  end
+  off: Usize = 0
+  while off < mechs.len
+    if mechs[off] == 0
+      return false
+    end
+    p = off
+    while p < mechs.len and mechs[p] != 0
+      p += 1
+    end
+    if p >= mechs.len
+      return false
+    end
+    if p - off == target.len
+      matched = true
+      j: Usize = 0
+      while j < target.len
+        if mechs[off + j] != target[j]
+          matched = false
+          break
+        end
+        j += 1
+      end
+      if matched
+        return true
+      end
+    end
+    off = p + 1
+  end
+  false
+end
+
+def pg_auth_next_state(state: PgAuthState, auth_code: U32) -> Result[PgAuthState, String]
+  if auth_code == 0
+    if state == PgAuthState.initial or state == PgAuthState.cleartext_sent or state == PgAuthState.sasl_verified
+      return Result[PgAuthState, String].ok(PgAuthState.authenticated)
+    end
+    return Result[PgAuthState, String].err("unexpected AuthenticationOk before authentication completed")
+  elsif auth_code == 3
+    if state == PgAuthState.initial
+      return Result[PgAuthState, String].ok(PgAuthState.cleartext_sent)
+    end
+    return Result[PgAuthState, String].err("unexpected AuthenticationCleartextPassword in current auth state")
+  elsif auth_code == 10
+    if state == PgAuthState.initial
+      return Result[PgAuthState, String].ok(PgAuthState.sasl_initial_sent)
+    end
+    return Result[PgAuthState, String].err("unexpected AuthenticationSASL in current auth state")
+  elsif auth_code == 11
+    if state == PgAuthState.sasl_initial_sent
+      return Result[PgAuthState, String].ok(PgAuthState.sasl_final_sent)
+    end
+    return Result[PgAuthState, String].err("unexpected AuthenticationSASLContinue in current auth state")
+  elsif auth_code == 12
+    if state == PgAuthState.sasl_final_sent
+      return Result[PgAuthState, String].ok(PgAuthState.sasl_verified)
+    end
+    return Result[PgAuthState, String].err("unexpected AuthenticationSASLFinal in current auth state")
+  end
+  Result[PgAuthState, String].err("unsupported PostgreSQL auth mechanism")
+end
+
+def scram_compute_final_with_scratch(
   password: String,
   client_first_bare: String,
   server_first: String,
-  client_nonce: String
+  client_nonce: String,
+  scratch: ScramScratch
 ) -> Result[ScramClientFinal, String]
+  defer scratch.zero()
+  if client_nonce.len == 0
+    return Result[ScramClientFinal, String].err("empty SCRAM client nonce")
+  end
   # Parse server-first-message: r=<nonce>,s=<salt_b64>,i=<iter>
   r_val = ""
   s_val = ""
   i_val = ""
+  seen_r = false
+  seen_s = false
+  seen_i = false
   parts = str.split(server_first, 44)
   pi: Usize = 0
   while pi < parts.len
     p = parts[pi]
-    if str.starts_with(p, "r=")
+    if p.len == 0
+      return Result[ScramClientFinal, String].err("malformed SCRAM server-first-message")
+    end
+    if str.starts_with(p, "m=")
+      return Result[ScramClientFinal, String].err("unsupported SCRAM mandatory extension")
+    elsif str.starts_with(p, "r=")
+      if seen_r
+        return Result[ScramClientFinal, String].err("duplicate SCRAM r= attribute")
+      end
+      seen_r = true
       r_val = substr(p, 2, p.len)
     elsif str.starts_with(p, "s=")
+      if seen_s
+        return Result[ScramClientFinal, String].err("duplicate SCRAM s= attribute")
+      end
+      seen_s = true
       s_val = substr(p, 2, p.len)
     elsif str.starts_with(p, "i=")
+      if seen_i
+        return Result[ScramClientFinal, String].err("duplicate SCRAM i= attribute")
+      end
+      seen_i = true
       i_val = substr(p, 2, p.len)
     end
     pi += 1
   end
-  if r_val.len == 0 or s_val.len == 0 or i_val.len == 0
+  if !seen_r or !seen_s or !seen_i or r_val.len == 0 or s_val.len == 0 or i_val.len == 0
     return Result[ScramClientFinal, String].err("malformed SCRAM server-first-message")
   end
   if !str.starts_with(r_val, client_nonce) or r_val.len <= client_nonce.len
     return Result[ScramClientFinal, String].err("SCRAM server nonce does not extend client nonce")
   end
   salt = b64.decode(s_val)?
+  if salt.len == 0
+    return Result[ScramClientFinal, String].err("empty SCRAM salt")
+  end
   iter_opt = str.parse_u64(i_val)
   if iter_opt == nil or iter_opt < 1 or iter_opt > 1000000
     return Result[ScramClientFinal, String].err("invalid SCRAM iteration count")
   end
-  pw_b = bytes_of_str(password)
-  salted = crypto.pbkdf2_hmac_sha256(pw_b.as_slice, salt.as_slice, iter_opt.to_u32, 32)?
-  defer crypto.secure_zero(salted.as_slice)
+  scratch.pw_b = bytes_of_str(password)
+  scratch.salted = crypto.pbkdf2_hmac_sha256(scratch.pw_b.as_slice, salt.as_slice, iter_opt.to_u32, 32)?
 
   ck_label = bytes_of_str("Client Key")
   sk_label = bytes_of_str("Server Key")
-  client_key = crypto.hmac_sha256(salted.as_slice, ck_label.as_slice)
-  stored_key = sha256.digest(client_key.as_slice)
-  server_key = crypto.hmac_sha256(salted.as_slice, sk_label.as_slice)
+  scratch.client_key = crypto.hmac_sha256(scratch.salted.as_slice, ck_label.as_slice)
+  scratch.stored_key = sha256.digest(scratch.client_key.as_slice)
+  scratch.server_key = crypto.hmac_sha256(scratch.salted.as_slice, sk_label.as_slice)
 
   cf_without_proof = "c=biws,r=" + r_val
   auth_msg = client_first_bare + "," + server_first + "," + cf_without_proof
   am_b = bytes_of_str(auth_msg)
-  client_sig = crypto.hmac_sha256(stored_key.as_slice, am_b.as_slice)
-  server_sig = crypto.hmac_sha256(server_key.as_slice, am_b.as_slice)
+  scratch.client_sig = crypto.hmac_sha256(scratch.stored_key.as_slice, am_b.as_slice)
+  scratch.server_sig = crypto.hmac_sha256(scratch.server_key.as_slice, am_b.as_slice)
 
-  proof = StaticArray[U8, 32].zero()
+  scratch.proof = StaticArray[U8, 32].zero()
   k: Usize = 0
   while k < 32
-    proof[k] = client_key[k] ^ client_sig[k]
+    scratch.proof[k] = scratch.client_key[k] ^ scratch.client_sig[k]
     k += 1
   end
-  final_msg = cf_without_proof + ",p=" + b64.encode(proof.as_slice)
+  final_msg = cf_without_proof + ",p=" + b64.encode(scratch.proof.as_slice)
+  expected_sig_b64 = b64.encode(scratch.server_sig.as_slice)
   Result[ScramClientFinal, String].ok(ScramClientFinal {
     client_final_msg: final_msg,
-    expected_server_sig_b64: b64.encode(server_sig.as_slice)
+    expected_server_sig_b64: expected_sig_b64
   })
+end
+
+def scram_compute_final(
+  password: String,
+  client_first_bare: String,
+  server_first: String,
+  client_nonce: String
+) -> Result[ScramClientFinal, String]
+  scratch = ScramScratch.new()
+  scram_compute_final_with_scratch(password, client_first_bare, server_first, client_nonce, scratch)
 end
 
 def scram_verify_server_final(server_final: String, expected_sig_b64: String) -> Bool
@@ -463,7 +622,9 @@ def scram_verify_server_final(server_final: String, expected_sig_b64: String) ->
   end
   got = substr(server_final, 2, server_final.len)
   gb = bytes_of_str(got)
+  defer crypto.secure_zero(gb.as_slice)
   eb = bytes_of_str(expected_sig_b64)
+  defer crypto.secure_zero(eb.as_slice)
   crypto.constant_time_eq(gb.as_slice, eb.as_slice)
 end
 
@@ -543,6 +704,11 @@ class PgConn
     Result[PgFrame, String].ok(PgFrame { tag: tag, payload: payload })
   end
 
+  priv def upgrade_tls(t_s: tls.TlsStream) -> Void
+    @tcp = nil
+    @tls_s = t_s
+  end
+
   def close() -> Void
     ts = @tls_s
     if ts != nil
@@ -591,16 +757,16 @@ class PgClient
   end
 
   def query(sql: String) -> Result[PgResult, String]
-    pkt = encode_query(sql)
+    pkt = encode_query(sql)?
     _ = @conn.write_all(pkt.as_slice)?
     self.read_query_result()
   end
 
   def query_params(sql: String, params: Array[String?]) -> Result[PgResult, String]
-    p_pkt = encode_parse("", sql, Array[U32].new())
-    b_pkt = encode_bind("", "", params)
-    d_pkt = encode_describe(80, "")
-    e_pkt = encode_execute("", 0)
+    p_pkt = encode_parse("", sql, Array[U32].new())?
+    b_pkt = encode_bind("", "", params)?
+    d_pkt = encode_describe(80, "")?
+    e_pkt = encode_execute("", 0)?
     s_pkt = encode_sync()
     _ = @conn.write_all(p_pkt.as_slice)?
     _ = @conn.write_all(b_pkt.as_slice)?
@@ -617,6 +783,101 @@ class PgClient
   end
 end
 
+priv def connect_handshake(
+  conn: PgConn,
+  host: String,
+  user: String,
+  password: String,
+  database: String,
+  ssl_mode: PgSslMode
+) -> Result[PgClient, String]
+  if ssl_mode != PgSslMode.disable
+    ssl_req = encode_ssl_request()
+    _ = conn.write_all(ssl_req.as_slice)?
+    reply = conn.read_exact(1)?
+    if reply[0] != 83
+      return Result[PgClient, String].err("PostgreSQL server refused SSL")
+    end
+    insecure = ssl_mode == PgSslMode.require_insecure
+    t = conn.tcp
+    if t == nil
+      return Result[PgClient, String].err("PostgreSQL connection closed")
+    end
+    t_s = tls.wrap_client(t, host, insecure)?
+    conn.upgrade_tls(t_s)
+  end
+
+  startup = encode_startup_message(user, database)?
+  _ = conn.write_all(startup.as_slice)?
+
+  auth_state = PgAuthState.initial
+  scram_expected_sig = ""
+  scram_cf_bare = ""
+  scram_nonce = ""
+  while true
+    fr = conn.read_frame()?
+    if fr.tag == 82
+      if fr.payload.len < 4
+        return Result[PgClient, String].err("truncated Authentication message")
+      end
+      code = binary.get_u32_be(fr.payload.as_slice, 0)
+      next_state = pg_auth_next_state(auth_state, code)?
+      if code == 0
+        # AuthenticationOk
+      elsif code == 3
+        pw_pkt = encode_password(password)?
+        w_res = conn.write_all(pw_pkt.as_slice)
+        crypto.secure_zero(pw_pkt.as_slice)
+        _ = w_res?
+      elsif code == 10
+        # AuthenticationSASL
+        if fr.payload.len <= 4
+          return Result[PgClient, String].err("server did not offer SCRAM-SHA-256")
+        end
+        mechs = fr.payload.as_slice.slice(4, fr.payload.len)
+        if !sasl_has_mechanism(mechs, "SCRAM-SHA-256")
+          return Result[PgClient, String].err("server did not offer SCRAM-SHA-256")
+        end
+        nb = rand.bytes(18)?
+        scram_nonce = b64.encode(nb.as_slice)
+        crypto.secure_zero(nb.as_slice)
+        scram_cf_bare = scram_client_first_bare(user, scram_nonce)
+        pkt = encode_sasl_initial("SCRAM-SHA-256", scram_client_first(user, scram_nonce))?
+        _ = conn.write_all(pkt.as_slice)?
+      elsif code == 11
+        # AuthenticationSASLContinue
+        sf = ""
+        if fr.payload.len > 4
+          sf = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
+        end
+        cf = scram_compute_final(password, scram_cf_bare, sf, scram_nonce)?
+        scram_expected_sig = cf.expected_server_sig_b64
+        pkt = encode_sasl_response(cf.client_final_msg)
+        _ = conn.write_all(pkt.as_slice)?
+      elsif code == 12
+        # AuthenticationSASLFinal
+        sfin = ""
+        if fr.payload.len > 4
+          sfin = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
+        end
+        if !scram_verify_server_final(sfin, scram_expected_sig)
+          return Result[PgClient, String].err("SCRAM-SHA-256 server signature verification failed")
+        end
+      end
+      auth_state = next_state
+    elsif fr.tag == 69
+      err_s = decode_error_response(fr.payload.as_slice)
+      return Result[PgClient, String].err(err_s)
+    elsif fr.tag == 90
+      if auth_state != PgAuthState.authenticated
+        return Result[PgClient, String].err("unexpected ReadyForQuery before authentication completed")
+      end
+      return Result[PgClient, String].ok(PgClient.new(conn))
+    end
+  end
+  Result[PgClient, String].err("unreachable")
+end
+
 def connect(
   host: String,
   port: U16,
@@ -629,75 +890,12 @@ def connect(
   tcp = net.tcp_connect_timeout(host, port, timeout_ms)?
   _ = tcp.set_timeout_ms(timeout_ms)
   conn = PgConn.new(tcp, nil)
-  if ssl_mode != PgSslMode.disable
-    ssl_req = encode_ssl_request()
-    _ = conn.write_all(ssl_req.as_slice)?
-    reply = conn.read_exact(1)?
-    if reply[0] != 83
-      conn.close()
-      return Result[PgClient, String].err("PostgreSQL server refused SSL")
-    end
-    insecure = ssl_mode == PgSslMode.require_insecure
-    t_s = tls.wrap_client(tcp, host, insecure)?
-    conn = PgConn.new(nil, t_s)
-  end
-
-  startup = encode_startup_message(user, database)
-  _ = conn.write_all(startup.as_slice)?
-
-  scram_expected_sig = ""
-  scram_cf_bare = ""
-  scram_nonce = ""
-  while true
-    fr = conn.read_frame()?
-    if fr.tag == 82
-      if fr.payload.len < 4
-        conn.close()
-        return Result[PgClient, String].err("truncated Authentication message")
-      end
-      code = binary.get_u32_be(fr.payload.as_slice, 0)
-      if code == 0
-        # AuthenticationOk
-      elsif code == 3
-        pw_pkt = encode_password(password)
-        _ = conn.write_all(pw_pkt.as_slice)?
-      elsif code == 10
-        # AuthenticationSASL
-        mechs = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
-        if !str.contains(mechs, "SCRAM-SHA-256")
-          conn.close()
-          return Result[PgClient, String].err("server did not offer SCRAM-SHA-256")
-        end
-        nb = rand.bytes(18)?
-        scram_nonce = b64.encode(nb.as_slice)
-        scram_cf_bare = scram_client_first_bare(user, scram_nonce)
-        pkt = encode_sasl_initial("SCRAM-SHA-256", scram_client_first(user, scram_nonce))
-        _ = conn.write_all(pkt.as_slice)?
-      elsif code == 11
-        # AuthenticationSASLContinue
-        sf = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
-        cf = scram_compute_final(password, scram_cf_bare, sf, scram_nonce)?
-        scram_expected_sig = cf.expected_server_sig_b64
-        pkt = encode_sasl_response(cf.client_final_msg)
-        _ = conn.write_all(pkt.as_slice)?
-      elsif code == 12
-        # AuthenticationSASLFinal
-        sfin = String.from_bytes(&fr.payload[4], fr.payload.len - 4)
-        if !scram_verify_server_final(sfin, scram_expected_sig)
-          conn.close()
-          return Result[PgClient, String].err("SCRAM-SHA-256 server signature verification failed")
-        end
-      else
-        conn.close()
-        return Result[PgClient, String].err("unsupported PostgreSQL auth mechanism")
-      end
-    elsif fr.tag == 69
-      err_s = decode_error_response(fr.payload.as_slice)
-      conn.close()
-      return Result[PgClient, String].err(err_s)
-    elsif fr.tag == 90
-      return Result[PgClient, String].ok(PgClient.new(conn))
-    end
+  match connect_handshake(conn, host, user, password, database, ssl_mode)
+  when .ok(client)
+    return Result[PgClient, String].ok(client)
+  when .err(e)
+    conn.close()
+    return Result[PgClient, String].err(e)
   end
   Result[PgClient, String].err("unreachable")
 end

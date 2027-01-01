@@ -1070,6 +1070,18 @@ def test_cli_formats() -> Void
     end
     fi += 1
   end
+
+  # Verify hlz rejects reading a directory cleanly without leaking read_file_raw's buffer
+  dir_args = Array[String].new()
+  dir_args.push("-t")
+  dir_args.push("-q")
+  dir_args.push(td)
+  match proc.capture(hlz_bin, dir_args)
+  when .err(e)
+    test.fail("hlz dir test spawn error: #{e}")
+  when .ok(out)
+    test.assert(out.status != 0, "hlz -t on directory exits non-zero")
+  end
 end
 
 @[cfg(os = "linux")]

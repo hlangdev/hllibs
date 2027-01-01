@@ -221,10 +221,15 @@ def read_file_raw(path: String) -> Result[RawFileData, String]
     return Result[RawFileData, String].ok(RawFileData.new("".slice(0, 0), 0, false))
   end
   buf = Heap.alloc_slice[U8](sz)
-  got = f.read_full(buf)?
-  if got != sz
+  match f.read_full(buf)
+  when .err(e)
     Heap.free_slice(buf)
-    return Result[RawFileData, String].err("short read on '#{path}' (#{got}/#{sz})")
+    return Result[RawFileData, String].err(e)
+  when .ok(got)
+    if got != sz
+      Heap.free_slice(buf)
+      return Result[RawFileData, String].err("short read on '#{path}' (#{got}/#{sz})")
+    end
   end
   Result[RawFileData, String].ok(RawFileData.new(buf, sz, true))
 end

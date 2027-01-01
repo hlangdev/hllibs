@@ -19,6 +19,7 @@ import "std/hash/sha1" as sha1
 
 const ws_guid: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const ws_default_max_frame: Usize = 16777216
+const ws_default_max_pending_frames: Usize = 1024
 const ws_deflate_ext: String = "permessage-deflate; client_no_context_takeover; server_no_context_takeover"
 const ws_rsv1: U8 = 4
 
@@ -659,6 +660,127 @@ class WsHandshakeRequest
   end
 end
 
+priv struct DeflateParams
+  server_no_ctx: Bool
+  client_no_ctx: Bool
+  has_server_max_win: Bool
+  server_max_win: U8
+  has_client_max_win: Bool
+  client_max_win: U8
+end
+
+priv def parse_deflate_window_bits(raw: String) -> U8?
+  s = raw
+  if s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"'
+    s = s.slice(1, s.len - 1).to_string
+  end
+  if s == "8"
+    return 8.to_u8
+  elsif s == "9"
+    return 9.to_u8
+  elsif s == "10"
+    return 10.to_u8
+  elsif s == "11"
+    return 11.to_u8
+  elsif s == "12"
+    return 12.to_u8
+  elsif s == "13"
+    return 13.to_u8
+  elsif s == "14"
+    return 14.to_u8
+  elsif s == "15"
+    return 15.to_u8
+  end
+  nil
+end
+
+priv def parse_deflate_element(item: String, is_response: Bool) -> Result[DeflateParams, String]
+  params = str.split(item, ';')
+  if params.len == 0
+    return Result[DeflateParams, String].err("empty permessage-deflate extension element")
+  end
+  ext_name = str.to_lower(str.trim(params[0]))
+  if ext_name != "permessage-deflate"
+    return Result[DeflateParams, String].err("unexpected WebSocket extension '#{ext_name}'")
+  end
+  server_no_ctx = false
+  client_no_ctx = false
+  has_server_max_win = false
+  server_max_win: U8 = 0
+  has_client_max_win = false
+  client_max_win: U8 = 0
+  pi: Usize = 1
+  while pi < params.len
+    raw_p = str.trim(params[pi])
+    if raw_p.len == 0
+      return Result[DeflateParams, String].err("empty permessage-deflate parameter")
+    end
+    eq = str.index_of(raw_p, "=")
+    has_val = false
+    pname = ""
+    pval = ""
+    if eq != nil
+      has_val = true
+      pname = str.to_lower(raw_p.slice(0, eq).to_string)
+      pval = raw_p.slice(eq + 1, raw_p.len).to_string
+    else
+      pname = str.to_lower(raw_p)
+    end
+    if pname == "server_no_context_takeover"
+      if server_no_ctx
+        return Result[DeflateParams, String].err("duplicate permessage-deflate parameter 'server_no_context_takeover'")
+      end
+      if has_val
+        return Result[DeflateParams, String].err("permessage-deflate parameter 'server_no_context_takeover' must not have a value")
+      end
+      server_no_ctx = true
+    elsif pname == "client_no_context_takeover"
+      if client_no_ctx
+        return Result[DeflateParams, String].err("duplicate permessage-deflate parameter 'client_no_context_takeover'")
+      end
+      if has_val
+        return Result[DeflateParams, String].err("permessage-deflate parameter 'client_no_context_takeover' must not have a value")
+      end
+      client_no_ctx = true
+    elsif pname == "server_max_window_bits"
+      if has_server_max_win
+        return Result[DeflateParams, String].err("duplicate permessage-deflate parameter 'server_max_window_bits'")
+      end
+      if !has_val
+        return Result[DeflateParams, String].err("permessage-deflate parameter 'server_max_window_bits' requires a value (8..15)")
+      end
+      bits = parse_deflate_window_bits(pval)
+      if bits == nil
+        return Result[DeflateParams, String].err("invalid permessage-deflate 'server_max_window_bits' value '#{pval}'")
+      end
+      has_server_max_win = true
+      server_max_win = bits
+    elsif pname == "client_max_window_bits"
+      if has_client_max_win
+        return Result[DeflateParams, String].err("duplicate permessage-deflate parameter 'client_max_window_bits'")
+      end
+      if has_val
+        bits = parse_deflate_window_bits(pval)
+        if bits == nil
+          return Result[DeflateParams, String].err("invalid permessage-deflate 'client_max_window_bits' value '#{pval}'")
+        end
+        has_client_max_win = true
+        client_max_win = bits
+      else
+        if is_response
+          return Result[DeflateParams, String].err("permessage-deflate response parameter 'client_max_window_bits' requires a value (8..15)")
+        end
+        has_client_max_win = true
+        client_max_win = 0
+      end
+    else
+      return Result[DeflateParams, String].err("unknown permessage-deflate parameter '#{pname}'")
+    end
+    pi += 1
+  end
+  Result[DeflateParams, String].ok(DeflateParams.new(server_no_ctx, client_no_ctx, has_server_max_win, server_max_win, has_client_max_win, client_max_win))
+end
+
 def offer_has_permessage_deflate(ext_header: String) -> Bool
   if ext_header.len == 0
     return false
@@ -672,7 +794,9 @@ def offer_has_permessage_deflate(ext_header: String) -> Bool
       if params.len > 0
         ext_name = str.to_lower(str.trim(params[0]))
         if ext_name == "permessage-deflate"
-          return true
+          if parse_deflate_element(item, false).is_ok
+            return true
+          end
         end
       end
     end
@@ -682,8 +806,33 @@ def offer_has_permessage_deflate(ext_header: String) -> Bool
 end
 
 def negotiate_deflate_extension(offered_header: String) -> String
-  if offer_has_permessage_deflate(offered_header)
-    return ws_deflate_ext
+  if offered_header.len == 0
+    return ""
+  end
+  offers = str.split(offered_header, ',')
+  i: Usize = 0
+  while i < offers.len
+    item = str.trim(offers[i])
+    if item.len > 0
+      params = str.split(item, ';')
+      if params.len > 0
+        ext_name = str.to_lower(str.trim(params[0]))
+        if ext_name == "permessage-deflate"
+          match parse_deflate_element(item, false)
+          when .ok(p)
+            if p.has_server_max_win
+              if p.server_max_win == 15
+                return ws_deflate_ext + "; server_max_window_bits=15"
+              end
+            else
+              return ws_deflate_ext
+            end
+          when .err(_)
+          end
+        end
+      end
+    end
+    i += 1
   end
   ""
 end
@@ -799,7 +948,7 @@ priv def split_strict_crlf_lines(raw: String) -> Result[Array[String], String]
     i += 1
   end
   if line_start < raw.len
-    lines.push(raw.slice(line_start, raw.len).to_string)
+    return Result[Array[String], String].err("missing CRLF terminator in HTTP handshake")
   end
   Result[Array[String], String].ok(lines)
 end
@@ -950,16 +1099,18 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
   if parts[0] != "GET"
     return Result[WsHandshakeRequest, String].err("WebSocket upgrade must use GET")
   end
-  if parts[2] != "HTTP/1.1" and parts[2] != "HTTP/2" and parts[2] != "HTTP/2.0"
+  if parts[2] != "HTTP/1.1"
     return Result[WsHandshakeRequest, String].err("WebSocket upgrade requires HTTP/1.1")
   end
   target = parts[1]
 
   hdrs = StrMap.new()
+  saw_end = false
   i: Usize = 1
   while i < lines.len
     line = lines[i]
     if line.len == 0
+      saw_end = true
       break
     end
     cpos = str.index_of(line, ":")
@@ -974,11 +1125,17 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
     val = str.trim(line.slice(cpos + 1, line.len).to_string)
     prev = hdrs.get(name)
     if prev != nil
+      if name == "host"
+        return Result[WsHandshakeRequest, String].err("duplicate Host header")
+      end
       hdrs.set(name, prev + ", " + val)
     else
       hdrs.set(name, val)
     end
     i += 1
+  end
+  if !saw_end
+    return Result[WsHandshakeRequest, String].err("missing terminating CRLF empty line in WebSocket upgrade request")
   end
 
   host = str.trim(hdrs.get("host") ?? "")
@@ -1039,10 +1196,12 @@ def parse_upgrade_response_details(
   end
 
   hdrs = StrMap.new()
+  saw_end = false
   i: Usize = 1
   while i < lines.len
     line = lines[i]
     if line.len == 0
+      saw_end = true
       break
     end
     cpos = str.index_of(line, ":")
@@ -1062,6 +1221,9 @@ def parse_upgrade_response_details(
       hdrs.set(name, val)
     end
     i += 1
+  end
+  if !saw_end
+    return Result[WsUpgradeResponse, String].err("missing terminating CRLF empty line in WebSocket upgrade response")
   end
 
   upg = hdrs.get("upgrade") ?? ""
@@ -1106,7 +1268,6 @@ def parse_upgrade_response_details(
     end
     ext_items = str.split(srv_ext, ',')
     saw_deflate = false
-    has_server_no_ctx = false
     ei: Usize = 0
     while ei < ext_items.len
       item = str.trim(ext_items[ei])
@@ -1116,23 +1277,22 @@ def parse_upgrade_response_details(
         if ext_name != "permessage-deflate"
           return Result[WsUpgradeResponse, String].err("server sent unsolicited WebSocket extension '#{ext_name}'")
         end
-        saw_deflate = true
-        pi: Usize = 1
-        while pi < params.len
-          p_tok = str.to_lower(str.trim(params[pi]))
-          if p_tok == "server_no_context_takeover"
-            has_server_no_ctx = true
-          end
-          pi += 1
+        if saw_deflate
+          return Result[WsUpgradeResponse, String].err("duplicate permessage-deflate extension in Sec-WebSocket-Extensions response")
         end
+        dp = parse_deflate_element(item, true)?
+        if dp.has_client_max_win
+          return Result[WsUpgradeResponse, String].err("server sent unsolicited client_max_window_bits in permessage-deflate response")
+        end
+        if !dp.server_no_ctx
+          return Result[WsUpgradeResponse, String].err("permessage-deflate response missing required server_no_context_takeover")
+        end
+        saw_deflate = true
       end
       ei += 1
     end
     if !saw_deflate
       return Result[WsUpgradeResponse, String].err("server sent invalid Sec-WebSocket-Extensions header")
-    end
-    if !has_server_no_ctx
-      return Result[WsUpgradeResponse, String].err("permessage-deflate response missing required server_no_context_takeover")
     end
     deflate_on = true
   end
@@ -1361,6 +1521,7 @@ class WsConn
   pending_frames: Array[WsFrame]
   pending_head: Usize
   pending_bytes: Usize
+  max_pending_frames: Usize
 
   def initialize(
     stream: TcpStream,
@@ -1387,6 +1548,7 @@ class WsConn
     @pending_frames = Array[WsFrame].new()
     @pending_head = 0
     @pending_bytes = 0
+    @max_pending_frames = ws_default_max_pending_frames
     i: Usize = 0
     while i < initial_rx.len
       @rx_buf.push(initial_rx[i])
@@ -1420,6 +1582,14 @@ class WsConn
 
   def get_max_message_size() -> Usize
     @max_message_size
+  end
+
+  def set_max_pending_frames(limit: Usize) -> Void
+    @max_pending_frames = limit
+  end
+
+  def get_max_pending_frames() -> Usize
+    @max_pending_frames
   end
 
   def set_heartbeat(cfg: HeartbeatConfig) -> Void
@@ -1671,6 +1841,9 @@ class WsConn
     if @closed
       return Result[Bool, String].err("WebSocket connection is closed")
     end
+    if @close_sent
+      return Result[Bool, String].err("cannot send WebSocket frame after Close frame has been sent")
+    end
     mk = StaticArray[U8, 4].zero()
     if @is_client
       if !rand.fill_bytes(mk.as_slice)
@@ -1780,8 +1953,22 @@ class WsConn
         _ = self.validate_data_frame(f)?
         return Result[I64, String].err("connection closed during ping_roundtrip")
       else
+        pending_count = @pending_frames.len - @pending_head
+        if pending_count >= @max_pending_frames
+          return Result[I64, String].err("buffered frames during ping_roundtrip exceed max_pending_frames")
+        end
         if f.payload.len > @max_message_size or @pending_bytes > @max_message_size - f.payload.len
           return Result[I64, String].err("buffered frames during ping_roundtrip exceed max_message_size")
+        end
+        if @pending_head > 0 and @pending_frames.len >= @max_pending_frames
+          compacted = Array[WsFrame].new()
+          pi = @pending_head
+          while pi < @pending_frames.len
+            compacted.push(@pending_frames[pi])
+            pi += 1
+          end
+          @pending_frames = compacted
+          @pending_head = 0
         end
         @pending_bytes += f.payload.len
         @pending_frames.push(f)
@@ -1798,8 +1985,14 @@ class WsConn
   end
 
   def send_close(code: U16 = 1000, reason: String = "") -> Result[Bool, String]
+    if !is_valid_close_code(code)
+      return Result[Bool, String].err("invalid RFC 6455 close status code #{code}")
+    end
     if 2 + reason.len > 125
       return Result[Bool, String].err("close payload must be <= 125 bytes")
+    end
+    if reason.len > 0 and !is_valid_utf8(reason.slice(0, reason.len))
+      return Result[Bool, String].err("invalid UTF-8 in WebSocket close reason")
     end
     payload = Array[U8].new()
     payload.push(((code >> 8) & 0xFF).to_u8)
@@ -1812,8 +2005,9 @@ class WsConn
     self.send_frame_rsv(WsOpcode.close, payload.as_slice, true, 0)
   end
 
-  # Reads the next non-Ping/Pong wire frame without reassembling fragments.
-  # Auto-replies Pong to Ping frames and tracks Pong timestamps for heartbeats.
+  # Reads the next non-Ping/Pong frame without reassembling fragments.
+  # Auto-replies Pong to Ping frames, tracks Pong timestamps for heartbeats,
+  # validates close frames, and inflates RSV1 + validates UTF-8 on unfragmented frames.
   def recv_stream_frame(max_bytes: Usize = ws_default_max_frame) -> Result[WsFrame, String]
     while true
       f = self.recv_raw_frame_limited(max_bytes)?
@@ -1826,6 +2020,19 @@ class WsConn
         self.record_pong(f.payload)
         next
       elsif f.opcode == WsOpcode.close
+        return self.validate_data_frame(f)
+      end
+      if f.is_compressed()
+        if !@deflate_enabled
+          return Result[WsFrame, String].err("unexpected RSV1 bit when permessage-deflate is not negotiated")
+        end
+        if !f.fin
+          return Result[WsFrame, String].err("compressed fragmented message cannot be inflated per-fragment; use recv_message")
+        end
+        dec = deflate_decompress_message(f.payload.as_slice, max_bytes)?
+        f = WsFrame.new(f.fin, f.opcode, f.masked, dec, f.rsv)
+      end
+      if f.fin and f.opcode == WsOpcode.text
         return self.validate_data_frame(f)
       end
       return Result[WsFrame, String].ok(f)
@@ -1841,6 +2048,9 @@ class WsConn
     if first.opcode == WsOpcode.pong
       self.record_pong(first.payload)
       return Result[WsFrame, String].ok(first)
+    end
+    if first.opcode == WsOpcode.close
+      return self.validate_data_frame(first)
     end
     if first.fin or is_control_opcode(first.opcode)
       if first.is_compressed()
@@ -1868,7 +2078,7 @@ class WsConn
         self.record_pong(nxt.payload)
         next
       elsif nxt.opcode == WsOpcode.close
-        return Result[WsFrame, String].ok(nxt)
+        return self.validate_data_frame(nxt)
       elsif nxt.opcode == WsOpcode.cont
         if nxt.payload.len > max_bytes or acc.len > max_bytes - nxt.payload.len
           return Result[WsFrame, String].err("reassembled WebSocket message exceeds max_message_size")
@@ -1963,7 +2173,10 @@ class WsConn
           elsif f.opcode == WsOpcode.ping
             next
           end
-        when .err(_)
+        when .err(e)
+          if str.contains(e, "invalid RFC 6455 close status code") or str.contains(e, "invalid UTF-8 in WebSocket close reason")
+            return Result[Bool, String].err(e)
+          end
           break
         end
       end

@@ -1,14 +1,73 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Unit tests for hl_pg (wire framing, RFC 7677 SCRAM-SHA-256, loopback mock server).
+# Unit tests for hl_pg (wire framing, RFC 7677 SCRAM-SHA-256, auth state machine,
+# NUL rejection, DataRow validation, secret zeroization, and loopback mock servers).
 
 import "std/binary" as binary
 import "std/net" as net
+import "std/result" as result
+import "std/str" as str
 import "std/test" as t
 import "std/thread" as thread
-import "std/result" as result
 import "lib" as pg
+
+priv def bytes_str(bytes: Array[U8]) -> String
+  String.from_bytes(bytes.as_slice.ptr, bytes.len)
+end
+
+priv def all_zero(sl: Slice[U8]) -> Bool
+  i: Usize = 0
+  while i < sl.len
+    if sl[i] != 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 255).to_u8)
+  out.push(((v >> 16) & 255).to_u8)
+  out.push(((v >> 8) & 255).to_u8)
+  out.push((v & 255).to_u8)
+end
+
+priv def push_str_bytes(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+priv def make_auth_frame(code: U32, body: Slice[U8]) -> Array[U8]
+  p = Array[U8].new()
+  push_u32_be(p, code)
+  i: Usize = 0
+  while i < body.len
+    p.push(body[i])
+    i += 1
+  end
+  pg.encode_packet(82, p.as_slice)
+end
+
+priv def wait_peer_eof(cli: net.TcpStream) -> Bool
+  buf = Array[U8].new()
+  k: Usize = 0
+  while k < 64
+    buf.push(0)
+    k += 1
+  end
+  match cli.read_bytes(buf.as_slice)
+  when .ok(n)
+    return n == 0
+  when .err(_)
+    return false
+  end
+  false
+end
 
 def test_scram_sha256_rfc7677_vector() -> Void
   # Official RFC 7677 Section 3 SCRAM-SHA-256 test vector.
@@ -35,11 +94,205 @@ def test_scram_sha256_rfc7677_vector() -> Void
   end
 end
 
+def test_scram_rejects_mandatory_ext_duplicates_and_empty_salt() -> Void
+  c_nonce = "rOprNGfwEbeRWgbNEkqO"
+  cf_bare = pg.scram_client_first_bare("user", c_nonce)
+  srv_r = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+
+  # RFC 5802 Section 5.1 mandatory m= extension must be rejected.
+  r_m1 = pg.scram_compute_final("pencil", cf_bare, "m=mandatory,r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", c_nonce)
+  t.assert(r_m1.is_err, "leading m= rejected")
+  r_m2 = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,m=ext", c_nonce)
+  t.assert(r_m2.is_err, "trailing m= rejected")
+  r_m3 = pg.scram_compute_final("pencil", cf_bare, "m=,r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", c_nonce)
+  t.assert(r_m3.is_err, "empty m= rejected")
+
+  # Duplicate r=, s=, i= keys must be rejected.
+  r_dr = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", c_nonce)
+  t.assert(r_dr.is_err, "duplicate r= rejected")
+  r_dr_empty = pg.scram_compute_final("pencil", cf_bare, "r=,r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", c_nonce)
+  t.assert(r_dr_empty.is_err, "empty then valid duplicate r= rejected")
+  r_ds = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", c_nonce)
+  t.assert(r_ds.is_err, "duplicate s= rejected")
+  r_di = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,i=4096", c_nonce)
+  t.assert(r_di.is_err, "duplicate i= rejected")
+
+  # Empty salt and malformed empty segments must be rejected.
+  r_empty_s = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=,i=4096", c_nonce)
+  t.assert(r_empty_s.is_err, "empty s= rejected")
+  r_pad_s = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=====,i=4096", c_nonce)
+  t.assert(r_pad_s.is_err, "padding-only s= rejected")
+  r_trailing_comma = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,", c_nonce)
+  t.assert(r_trailing_comma.is_err, "trailing empty SCRAM segment rejected")
+
+  # Optional unknown extension (non-m=) remains accepted per RFC 5802.
+  r_opt = pg.scram_compute_final("pencil", cf_bare, "r=" + srv_r + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,x=opt", c_nonce)
+  t.assert(r_opt.is_ok, "optional non-m= extension accepted")
+end
+
+def test_scram_zeroizes_secret_buffers() -> Void
+  c_nonce = "rOprNGfwEbeRWgbNEkqO"
+  cf_bare = pg.scram_client_first_bare("user", c_nonce)
+  sf = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
+  scratch = pg.ScramScratch.new()
+  match pg.scram_compute_final_with_scratch("pencil", cf_bare, sf, c_nonce, scratch)
+  when .ok(res)
+    t.assert_eq_str(
+      res.client_final_msg,
+      "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+      "scratch path RFC 7677 proof matches"
+    )
+    t.assert_eq_i64(scratch.pw_b.len.to_i64, 6, "pw_b populated before zeroization")
+    t.assert_eq_i64(scratch.salted.len.to_i64, 32, "salted populated before zeroization")
+    t.assert(all_zero(scratch.pw_b.as_slice), "pw_b zeroized")
+    t.assert(all_zero(scratch.salted.as_slice), "salted zeroized")
+    t.assert(all_zero(scratch.client_key.as_slice), "client_key zeroized")
+    t.assert(all_zero(scratch.stored_key.as_slice), "stored_key zeroized")
+    t.assert(all_zero(scratch.server_key.as_slice), "server_key zeroized")
+    t.assert(all_zero(scratch.client_sig.as_slice), "client_sig zeroized")
+    t.assert(all_zero(scratch.server_sig.as_slice), "server_sig zeroized")
+    t.assert(all_zero(scratch.proof.as_slice), "proof zeroized")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Verify defer zeroization also runs on early error return.
+  err_scratch = pg.ScramScratch.new()
+  err_scratch.pw_b.push(65)
+  err_scratch.pw_b.push(66)
+  err_scratch.client_key[0] = 0xAA
+  err_scratch.server_key[31] = 0x55
+  r_err = pg.scram_compute_final_with_scratch("pencil", cf_bare, "m=fail," + sf, c_nonce, err_scratch)
+  t.assert(r_err.is_err, "error path returned err")
+  t.assert(all_zero(err_scratch.pw_b.as_slice), "error path pw_b zeroized")
+  t.assert(all_zero(err_scratch.client_key.as_slice), "error path client_key zeroized")
+  t.assert(all_zero(err_scratch.server_key.as_slice), "error path server_key zeroized")
+end
+
+def test_sasl_exact_mechanism_match() -> Void
+  # Exact single mechanism: "SCRAM-SHA-256\0\0"
+  m_exact = Array[U8].new()
+  push_str_bytes(m_exact, "SCRAM-SHA-256")
+  m_exact.push(0)
+  m_exact.push(0)
+  t.assert(pg.sasl_has_mechanism(m_exact.as_slice, "SCRAM-SHA-256"), "exact single mechanism matches")
+  t.assert(!pg.sasl_has_mechanism(m_exact.as_slice, ""), "empty target rejected")
+
+  # Multiple mechanisms including PLUS before SCRAM-SHA-256.
+  m_multi = Array[U8].new()
+  push_str_bytes(m_multi, "SCRAM-SHA-256-PLUS")
+  m_multi.push(0)
+  push_str_bytes(m_multi, "SCRAM-SHA-256")
+  m_multi.push(0)
+  m_multi.push(0)
+  t.assert(pg.sasl_has_mechanism(m_multi.as_slice, "SCRAM-SHA-256"), "second mechanism exact match")
+
+  # Only SCRAM-SHA-256-PLUS (substring must NOT match SCRAM-SHA-256).
+  m_plus = Array[U8].new()
+  push_str_bytes(m_plus, "SCRAM-SHA-256-PLUS")
+  m_plus.push(0)
+  m_plus.push(0)
+  t.assert(!pg.sasl_has_mechanism(m_plus.as_slice, "SCRAM-SHA-256"), "PLUS-only substring rejected")
+
+  # Prefix-extended mechanism name must NOT match.
+  m_pref = Array[U8].new()
+  push_str_bytes(m_pref, "X-SCRAM-SHA-256")
+  m_pref.push(0)
+  m_pref.push(0)
+  t.assert(!pg.sasl_has_mechanism(m_pref.as_slice, "SCRAM-SHA-256"), "prefixed substring rejected")
+
+  # Unterminated mechanism name (missing NUL) must NOT match.
+  m_unterm = Array[U8].new()
+  push_str_bytes(m_unterm, "SCRAM-SHA-256")
+  t.assert(!pg.sasl_has_mechanism(m_unterm.as_slice, "SCRAM-SHA-256"), "unterminated mechanism rejected")
+
+  # Leading empty-string terminator ends list before mechanism.
+  m_after_end = Array[U8].new()
+  m_after_end.push(0)
+  push_str_bytes(m_after_end, "SCRAM-SHA-256")
+  m_after_end.push(0)
+  m_after_end.push(0)
+  t.assert(!pg.sasl_has_mechanism(m_after_end.as_slice, "SCRAM-SHA-256"), "mechanism after list terminator ignored")
+
+  m_empty = Array[U8].new()
+  t.assert(!pg.sasl_has_mechanism(m_empty.as_slice, "SCRAM-SHA-256"), "empty mechanism list rejected")
+end
+
+def test_pg_auth_state_machine() -> Void
+  # Trust auth: initial -> authenticated.
+  match pg.pg_auth_next_state(pg.PgAuthState.initial, 0)
+  when .ok(st)
+    t.assert(st == pg.PgAuthState.authenticated, "initial + AuthOk -> authenticated")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Cleartext flow: initial -> cleartext_sent -> authenticated.
+  match pg.pg_auth_next_state(pg.PgAuthState.initial, 3)
+  when .ok(st1)
+    t.assert(st1 == pg.PgAuthState.cleartext_sent, "initial + Cleartext -> cleartext_sent")
+    match pg.pg_auth_next_state(st1, 0)
+    when .ok(st2)
+      t.assert(st2 == pg.PgAuthState.authenticated, "cleartext_sent + AuthOk -> authenticated")
+    when .err(e)
+      t.fail(e)
+    end
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Full SCRAM flow: initial -> sasl_initial_sent -> sasl_final_sent -> sasl_verified -> authenticated.
+  match pg.pg_auth_next_state(pg.PgAuthState.initial, 10)
+  when .ok(s1)
+    t.assert(s1 == pg.PgAuthState.sasl_initial_sent, "initial + SASL -> sasl_initial_sent")
+    match pg.pg_auth_next_state(s1, 11)
+    when .ok(s2)
+      t.assert(s2 == pg.PgAuthState.sasl_final_sent, "sasl_initial_sent + SASLContinue -> sasl_final_sent")
+      match pg.pg_auth_next_state(s2, 12)
+      when .ok(s3)
+        t.assert(s3 == pg.PgAuthState.sasl_verified, "sasl_final_sent + SASLFinal -> sasl_verified")
+        match pg.pg_auth_next_state(s3, 0)
+        when .ok(s4)
+          t.assert(s4 == pg.PgAuthState.authenticated, "sasl_verified + AuthOk -> authenticated")
+        when .err(e)
+          t.fail(e)
+        end
+      when .err(e)
+        t.fail(e)
+      end
+    when .err(e)
+      t.fail(e)
+    end
+  when .err(e)
+    t.fail(e)
+  end
+
+  # Skipping SASLFinal or SASLContinue before AuthOk must fail.
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.sasl_initial_sent, 0).is_err, "AuthOk after SASLInitial rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.sasl_final_sent, 0).is_err, "AuthOk skipping SASLFinal rejected")
+
+  # Out-of-order and duplicate auth messages must fail.
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.initial, 11).is_err, "SASLContinue in initial rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.initial, 12).is_err, "SASLFinal in initial rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.sasl_initial_sent, 12).is_err, "SASLFinal before SASLContinue rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.sasl_final_sent, 11).is_err, "duplicate SASLContinue rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.sasl_verified, 12).is_err, "duplicate SASLFinal rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.authenticated, 0).is_err, "duplicate AuthOk rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.cleartext_sent, 10).is_err, "SASL after cleartext rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.sasl_initial_sent, 3).is_err, "cleartext during SASL rejected")
+  t.assert(pg.pg_auth_next_state(pg.PgAuthState.initial, 5).is_err, "unsupported MD5 auth rejected")
+end
+
 def test_pg_framing_and_decoding() -> Void
   t.assert_eq_str(pg.escape_literal("O'Reilly"), "'O''Reilly'", "escape single quote")
-  q = pg.encode_query("SELECT 1")
-  t.assert_eq_u64(q[0].to_u64, 81, "Q tag")
-  t.assert_eq_u64(binary.get_u32_be(q.as_slice, 1).to_u64, 13, "Q length")
+  match pg.encode_query("SELECT 1")
+  when .ok(q)
+    t.assert_eq_u64(q[0].to_u64, 81, "Q tag")
+    t.assert_eq_u64(binary.get_u32_be(q.as_slice, 1).to_u64, 13, "Q length")
+  when .err(e)
+    t.fail(e)
+  end
 
   # RowDescription for 1 column named "id" (int4 oid=23).
   rd_p: Array[U8] = [
@@ -61,22 +314,66 @@ def test_pg_framing_and_decoding() -> Void
     t.fail(e)
   end
 
-  # DataRow with 2 fields: "42" and NULL.
+  # DataRow with 3 fields: "42", NULL (-1), and empty string (0).
   dr_p: Array[U8] = [
-    0, 2,
+    0, 3,
     0, 0, 0, 2, 52, 50,
-    255, 255, 255, 255
+    255, 255, 255, 255,
+    0, 0, 0, 0
   ]
   match pg.decode_data_row(dr_p.as_slice)
   when .ok(row)
     t.assert_eq_i64(pg.decode_col_i64(row.values[0]) ?? -1, 42, "col 0 == 42")
     t.assert(row.values[1] == nil, "col 1 is NULL")
+    t.assert_eq_str(row.values[2] ?? "missing", "", "col 2 is empty string")
   when .err(e)
     t.fail(e)
   end
 
+  # DataRow with flen < -1 must be rejected as an error (not treated as NULL).
+  dr_neg2: Array[U8] = [
+    0, 1,
+    255, 255, 255, 254
+  ]
+  t.assert(pg.decode_data_row(dr_neg2.as_slice).is_err, "DataRow flen == -2 rejected")
+
+  dr_min_i32: Array[U8] = [
+    0, 1,
+    128, 0, 0, 0
+  ]
+  t.assert(pg.decode_data_row(dr_min_i32.as_slice).is_err, "DataRow flen == INT32_MIN rejected")
+
   t.assert(pg.decode_col_bool("t") ?? false, "bool t")
   t.assert(!(pg.decode_col_bool("f") ?? true), "bool f")
+end
+
+def test_push_cstr_rejects_embedded_nul() -> Void
+  nul_bytes: Array[U8] = [97, 0, 98]
+  with_nul = bytes_str(nul_bytes)
+  only_nul_bytes: Array[U8] = [0]
+  only_nul = bytes_str(only_nul_bytes)
+
+  t.assert(pg.encode_query(with_nul).is_err, "encode_query rejects embedded NUL")
+  t.assert(pg.encode_query(only_nul).is_err, "encode_query rejects leading NUL")
+  t.assert(pg.encode_startup_message(with_nul, "db").is_err, "encode_startup_message rejects NUL in user")
+  t.assert(pg.encode_startup_message("user", with_nul).is_err, "encode_startup_message rejects NUL in database")
+  t.assert(pg.encode_password(with_nul).is_err, "encode_password rejects embedded NUL")
+  t.assert(pg.encode_sasl_initial(with_nul, "n,,n=u,r=abc").is_err, "encode_sasl_initial rejects NUL in mechanism")
+  t.assert(pg.encode_parse(with_nul, "SELECT 1", Array[U32].new()).is_err, "encode_parse rejects NUL in stmt_name")
+  t.assert(pg.encode_parse("s1", with_nul, Array[U32].new()).is_err, "encode_parse rejects NUL in sql")
+  t.assert(pg.encode_bind(with_nul, "s1", Array[String?].new()).is_err, "encode_bind rejects NUL in portal_name")
+  t.assert(pg.encode_bind("p1", with_nul, Array[String?].new()).is_err, "encode_bind rejects NUL in stmt_name")
+  t.assert(pg.encode_describe(80, with_nul).is_err, "encode_describe rejects NUL in name")
+  t.assert(pg.encode_execute(with_nul, 0).is_err, "encode_execute rejects NUL in portal_name")
+
+  # Valid inputs without NUL succeed.
+  t.assert(pg.encode_startup_message("postgres", "mydb").is_ok, "valid startup succeeds")
+  t.assert(pg.encode_password("secret").is_ok, "valid password succeeds")
+  t.assert(pg.encode_sasl_initial("SCRAM-SHA-256", "n,,n=u,r=abc").is_ok, "valid sasl_initial succeeds")
+  t.assert(pg.encode_parse("s1", "SELECT $1", Array[U32].new()).is_ok, "valid parse succeeds")
+  t.assert(pg.encode_bind("p1", "s1", Array[String?].new()).is_ok, "valid bind succeeds")
+  t.assert(pg.encode_describe(80, "p1").is_ok, "valid describe succeeds")
+  t.assert(pg.encode_execute("p1", 0).is_ok, "valid execute succeeds")
 end
 
 def mock_pg_server(listener: net.TcpListener) -> Void
@@ -140,5 +437,433 @@ def test_pg_loopback_mock_query() -> Void
       client.close()
     end
     th.join()
+  end
+end
+
+priv def read_exact_srv(cli: net.TcpStream, need: Usize) -> Array[U8]
+  out = Array[U8].new()
+  tmp = Array[U8].new()
+  k: Usize = 0
+  while k < 256
+    tmp.push(0)
+    k += 1
+  end
+  while out.len < need
+    want = need - out.len
+    if want > tmp.len
+      want = tmp.len
+    end
+    match cli.read_bytes(tmp.as_slice.slice(0, want))
+    when .ok(n)
+      if n == 0
+        return out
+      end
+      i: Usize = 0
+      while i < n
+        out.push(tmp[i])
+        i += 1
+      end
+    when .err(_)
+      return out
+    end
+  end
+  out
+end
+
+priv def read_startup_srv(cli: net.TcpStream) -> Void
+  hdr = read_exact_srv(cli, 4)
+  if hdr.len < 4
+    return
+  end
+  total = binary.get_u32_be(hdr.as_slice, 0).to_usize
+  if total > 4
+    _ = read_exact_srv(cli, total - 4)
+  end
+end
+
+priv def read_frontend_frame_srv(cli: net.TcpStream) -> Array[U8]
+  hdr = read_exact_srv(cli, 5)
+  if hdr.len < 5
+    return Array[U8].new()
+  end
+  flen = binary.get_u32_be(hdr.as_slice, 1).to_usize
+  if flen <= 4
+    return Array[U8].new()
+  end
+  read_exact_srv(cli, flen - 4)
+end
+
+priv def extract_client_first_bare_from_sasl_initial(payload: Slice[U8]) -> String
+  # Format: mechanism\0 + i32(len) + client_first ("n,,n=...,r=...")
+  p: Usize = 0
+  while p < payload.len and payload[p] != 0
+    p += 1
+  end
+  off = p + 1 + 4
+  if off + 3 > payload.len
+    return ""
+  end
+  # Skip "n,,"
+  String.from_bytes(&payload[off + 3], payload.len - (off + 3))
+end
+
+priv def extract_nonce_from_bare(cf_bare: String) -> String
+  parts = str.split(cf_bare, 44)
+  i: Usize = 0
+  while i < parts.len
+    if str.starts_with(parts[i], "r=")
+      sl = parts[i].slice(2, parts[i].len)
+      return String.from_bytes(sl.ptr, sl.len)
+    end
+    i += 1
+  end
+  ""
+end
+
+def test_connect_rejects_scram_skipping_sasl_final() -> Void
+  eof_flag = Array[I64].new()
+  eof_flag.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          # 1) Offer SCRAM-SHA-256.
+          mechs = Array[U8].new()
+          push_str_bytes(mechs, "SCRAM-SHA-256")
+          mechs.push(0)
+          mechs.push(0)
+          f1 = make_auth_frame(10, mechs.as_slice)
+          _ = cli.write_bytes(f1.as_slice)
+          # 2) Read SASLInitialResponse and extract client nonce.
+          init_p = read_frontend_frame_srv(cli)
+          cf_bare = extract_client_first_bare_from_sasl_initial(init_p.as_slice)
+          c_nonce = extract_nonce_from_bare(cf_bare)
+          # 3) Send valid SASLContinue.
+          sf = "r=" + c_nonce + "srvnonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+          sf_b = Array[U8].new()
+          push_str_bytes(sf_b, sf)
+          f2 = make_auth_frame(11, sf_b.as_slice)
+          _ = cli.write_bytes(f2.as_slice)
+          # 4) Read SASLResponse, then maliciously skip SASLFinal and send AuthOk.
+          _ = read_frontend_frame_srv(cli)
+          auth_ok: Array[U8] = [82, 0, 0, 0, 8, 0, 0, 0, 0]
+          _ = cli.write_bytes(auth_ok.as_slice)
+          if wait_peer_eof(cli)
+            eof_flag[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "user", "pencil", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects AuthOk without SASLFinal")
+    th.join()
+    t.assert_eq_i64(eof_flag[0], 1, "socket closed when SASLFinal skipped")
+  end
+end
+
+def test_connect_rejects_sasl_substring_mechanism() -> Void
+  eof_flag = Array[I64].new()
+  eof_flag.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          mechs = Array[U8].new()
+          push_str_bytes(mechs, "SCRAM-SHA-256-PLUS")
+          mechs.push(0)
+          mechs.push(0)
+          f1 = make_auth_frame(10, mechs.as_slice)
+          _ = cli.write_bytes(f1.as_slice)
+          if wait_peer_eof(cli)
+            eof_flag[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "user", "pencil", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects SCRAM-SHA-256-PLUS-only list")
+    th.join()
+    t.assert_eq_i64(eof_flag[0], 1, "socket closed on SASL mechanism mismatch")
+  end
+end
+
+def test_connect_rejects_out_of_order_sasl_and_premature_ready() -> Void
+  # Case A: Server sends AuthenticationSASLContinue (11) before AuthenticationSASL (10).
+  eof_a = Array[I64].new()
+  eof_a.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          sf_b = Array[U8].new()
+          push_str_bytes(sf_b, "r=abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+          f = make_auth_frame(11, sf_b.as_slice)
+          _ = cli.write_bytes(f.as_slice)
+          if wait_peer_eof(cli)
+            eof_a[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "user", "pencil", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects out-of-order SASLContinue")
+    th.join()
+    t.assert_eq_i64(eof_a[0], 1, "socket closed on out-of-order SASLContinue")
+  end
+
+  # Case B: Server sends ReadyForQuery without AuthenticationOk.
+  eof_b = Array[I64].new()
+  eof_b.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          ready: Array[U8] = [90, 0, 0, 0, 5, 73]
+          _ = cli.write_bytes(ready.as_slice)
+          if wait_peer_eof(cli)
+            eof_b[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "user", "pencil", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects ReadyForQuery before AuthenticationOk")
+    th.join()
+    t.assert_eq_i64(eof_b[0], 1, "socket closed on premature ReadyForQuery")
+  end
+end
+
+def test_connect_full_scram_sha256_handshake_succeeds() -> Void
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          # Offer both SCRAM-SHA-256-PLUS and SCRAM-SHA-256.
+          mechs = Array[U8].new()
+          push_str_bytes(mechs, "SCRAM-SHA-256-PLUS")
+          mechs.push(0)
+          push_str_bytes(mechs, "SCRAM-SHA-256")
+          mechs.push(0)
+          mechs.push(0)
+          f1 = make_auth_frame(10, mechs.as_slice)
+          _ = cli.write_bytes(f1.as_slice)
+
+          init_p = read_frontend_frame_srv(cli)
+          cf_bare = extract_client_first_bare_from_sasl_initial(init_p.as_slice)
+          c_nonce = extract_nonce_from_bare(cf_bare)
+          sf = "r=" + c_nonce + "srvnonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+          sf_b = Array[U8].new()
+          push_str_bytes(sf_b, sf)
+          f2 = make_auth_frame(11, sf_b.as_slice)
+          _ = cli.write_bytes(f2.as_slice)
+
+          _ = read_frontend_frame_srv(cli)
+          match pg.scram_compute_final("pencil", cf_bare, sf, c_nonce)
+          when .ok(expected)
+            sfin_b = Array[U8].new()
+            push_str_bytes(sfin_b, "v=" + expected.expected_server_sig_b64)
+            f3 = make_auth_frame(12, sfin_b.as_slice)
+            _ = cli.write_bytes(f3.as_slice)
+            auth_ok: Array[U8] = [82, 0, 0, 0, 8, 0, 0, 0, 0, 90, 0, 0, 0, 5, 73]
+            _ = cli.write_bytes(auth_ok.as_slice)
+            _ = read_frontend_frame_srv(cli)
+          when .err(_)
+            return
+          end
+        end
+      end)
+    match pg.connect("127.0.0.1", port, "user", "pencil", "postgres", pg.PgSslMode.disable, 2000)
+    when .ok(client)
+      client.close()
+    when .err(e)
+      t.fail(e)
+    end
+    th.join()
+  end
+end
+
+def test_connect_closes_fd_on_early_errors() -> Void
+  # 1) Early ? from encode_startup_message (embedded NUL in user).
+  eof1 = Array[I64].new()
+  eof1.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          if wait_peer_eof(cli)
+            eof1[0] = 1
+          end
+        end
+      end)
+    bad_user_bytes: Array[U8] = [117, 0, 115, 101, 114]
+    res = pg.connect("127.0.0.1", port, bytes_str(bad_user_bytes), "", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects NUL in user")
+    th.join()
+    t.assert_eq_i64(eof1[0], 1, "socket closed after startup encode error")
+  end
+
+  # 2) Early ? from conn.read_frame() (invalid frame length < 4).
+  eof2 = Array[I64].new()
+  eof2.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          bad_hdr: Array[U8] = [82, 0, 0, 0, 1]
+          _ = cli.write_bytes(bad_hdr.as_slice)
+          if wait_peer_eof(cli)
+            eof2[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "postgres", "", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects invalid frame length")
+    th.join()
+    t.assert_eq_i64(eof2[0], 1, "socket closed after read_frame error")
+  end
+
+  # 3) Early ? from scram_compute_final() (server sends m= mandatory extension).
+  eof3 = Array[I64].new()
+  eof3.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          read_startup_srv(cli)
+          mechs = Array[U8].new()
+          push_str_bytes(mechs, "SCRAM-SHA-256")
+          mechs.push(0)
+          mechs.push(0)
+          f1 = make_auth_frame(10, mechs.as_slice)
+          _ = cli.write_bytes(f1.as_slice)
+          init_p = read_frontend_frame_srv(cli)
+          cf_bare = extract_client_first_bare_from_sasl_initial(init_p.as_slice)
+          c_nonce = extract_nonce_from_bare(cf_bare)
+          sf_b = Array[U8].new()
+          push_str_bytes(sf_b, "m=unsupported,r=" + c_nonce + "srv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+          f2 = make_auth_frame(11, sf_b.as_slice)
+          _ = cli.write_bytes(f2.as_slice)
+          if wait_peer_eof(cli)
+            eof3[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "user", "pencil", "postgres", pg.PgSslMode.disable, 2000)
+    t.assert(res.is_err, "connect rejects m= in SCRAM server-first")
+    th.join()
+    t.assert_eq_i64(eof3[0], 1, "socket closed after scram_compute_final error")
+  end
+
+  # 4) SSL refused ('N').
+  eof4 = Array[I64].new()
+  eof4.push(0)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .err(e)
+    t.fail(e)
+  when .ok(lis)
+    port = lis.local_port()
+    th = thread.spawn(fn() -> Void do
+        match lis.accept()
+        when .err(_)
+          lis.close()
+          return
+        when .ok(cli)
+          defer cli.close()
+          defer lis.close()
+          _ = cli.set_timeout_ms(2000)
+          _ = read_exact_srv(cli, 8)
+          no_ssl: Array[U8] = [78]
+          _ = cli.write_bytes(no_ssl.as_slice)
+          if wait_peer_eof(cli)
+            eof4[0] = 1
+          end
+        end
+      end)
+    res = pg.connect("127.0.0.1", port, "user", "", "postgres", pg.PgSslMode.require, 2000)
+    t.assert(res.is_err, "connect fails when server refuses SSL")
+    th.join()
+    t.assert_eq_i64(eof4[0], 1, "socket closed when server refuses SSL")
   end
 end

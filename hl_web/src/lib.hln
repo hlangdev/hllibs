@@ -64,16 +64,36 @@ end
 # ---------------------------------------------------------------------------
 
 def status_reason(code: I32) -> String
-  if code == 200
+  if code == 100
+    return "Continue"
+  elsif code == 101
+    return "Switching Protocols"
+  elsif code == 102
+    return "Processing"
+  elsif code == 103
+    return "Early Hints"
+  elsif code == 200
     return "OK"
   elsif code == 201
     return "Created"
   elsif code == 202
     return "Accepted"
+  elsif code == 203
+    return "Non-Authoritative Information"
   elsif code == 204
     return "No Content"
+  elsif code == 205
+    return "Reset Content"
   elsif code == 206
     return "Partial Content"
+  elsif code == 207
+    return "Multi-Status"
+  elsif code == 208
+    return "Already Reported"
+  elsif code == 226
+    return "IM Used"
+  elsif code == 300
+    return "Multiple Choices"
   elsif code == 301
     return "Moved Permanently"
   elsif code == 302
@@ -82,6 +102,8 @@ def status_reason(code: I32) -> String
     return "See Other"
   elsif code == 304
     return "Not Modified"
+  elsif code == 305
+    return "Use Proxy"
   elsif code == 307
     return "Temporary Redirect"
   elsif code == 308
@@ -90,34 +112,84 @@ def status_reason(code: I32) -> String
     return "Bad Request"
   elsif code == 401
     return "Unauthorized"
+  elsif code == 402
+    return "Payment Required"
   elsif code == 403
     return "Forbidden"
   elsif code == 404
     return "Not Found"
   elsif code == 405
     return "Method Not Allowed"
+  elsif code == 406
+    return "Not Acceptable"
+  elsif code == 407
+    return "Proxy Authentication Required"
+  elsif code == 408
+    return "Request Timeout"
   elsif code == 409
     return "Conflict"
+  elsif code == 410
+    return "Gone"
+  elsif code == 411
+    return "Length Required"
+  elsif code == 412
+    return "Precondition Failed"
   elsif code == 413
     return "Payload Too Large"
+  elsif code == 414
+    return "URI Too Long"
   elsif code == 415
     return "Unsupported Media Type"
   elsif code == 416
     return "Range Not Satisfiable"
+  elsif code == 417
+    return "Expectation Failed"
+  elsif code == 418
+    return "I'm a Teapot"
+  elsif code == 421
+    return "Misdirected Request"
   elsif code == 422
     return "Unprocessable Entity"
+  elsif code == 423
+    return "Locked"
+  elsif code == 424
+    return "Failed Dependency"
+  elsif code == 425
+    return "Too Early"
+  elsif code == 426
+    return "Upgrade Required"
+  elsif code == 428
+    return "Precondition Required"
   elsif code == 429
     return "Too Many Requests"
   elsif code == 431
     return "Request Header Fields Too Large"
+  elsif code == 451
+    return "Unavailable For Legal Reasons"
   elsif code == 500
     return "Internal Server Error"
+  elsif code == 501
+    return "Not Implemented"
   elsif code == 502
     return "Bad Gateway"
   elsif code == 503
     return "Service Unavailable"
+  elsif code == 504
+    return "Gateway Timeout"
+  elsif code == 505
+    return "HTTP Version Not Supported"
+  elsif code == 506
+    return "Variant Also Negotiates"
+  elsif code == 507
+    return "Insufficient Storage"
+  elsif code == 508
+    return "Loop Detected"
+  elsif code == 510
+    return "Not Extended"
+  elsif code == 511
+    return "Network Authentication Required"
   end
-  "OK"
+  "Unknown"
 end
 
 priv def hex_val(b: U8) -> I32
@@ -778,10 +850,11 @@ class WebResponse
     if http_only
       v = v + "; HttpOnly"
     end
-    if secure
+    clean_ss = strip_cookie_val(same_site)
+    is_ss_none = str.to_lower(str.trim(clean_ss)) == "none"
+    if secure or is_ss_none
       v = v + "; Secure"
     end
-    clean_ss = strip_cookie_val(same_site)
     if clean_ss.len > 0
       v = v + "; SameSite=#{clean_ss}"
     end
@@ -1454,6 +1527,20 @@ def accepts(req: WebRequest, media_type: String) -> Bool
   mw.accepts_media_type(req.header("accept"), media_type)
 end
 
+priv def weaken_etag(etag: String) -> String
+  et = str.trim(etag)
+  if et.len == 0
+    return et
+  end
+  if et.len >= 2 and et[0] == 'W' and et[1] == '/'
+    return et
+  end
+  if et.len >= 2 and et[0] == 'w' and et[1] == '/'
+    return "W/" + et.slice(2, et.len).to_string
+  end
+  "W/" + et
+end
+
 def gzip_middleware(cfg: GzipConfig = default_gzip_config()) -> Middleware
   fn(ctx: Context, call_next: Next) -> WebResponse do
     resp = call_next(ctx)
@@ -1484,6 +1571,13 @@ def gzip_middleware(cfg: GzipConfig = default_gzip_config()) -> Middleware
     resp.body = compressed.as_slice.to_string
     _ = resp.set_header("Content-Encoding", "gzip")
     _ = resp.set_header("Vary", mw.append_vary_token(resp.header("Vary"), "Accept-Encoding"))
+    etag_opt = resp.header("ETag")
+    if etag_opt != nil
+      weak = weaken_etag(etag_opt)
+      if weak.len > 0
+        _ = resp.set_header("ETag", weak)
+      end
+    end
     resp
   end
 end
@@ -1947,7 +2041,8 @@ class App
           return Result[Usize, String].ok(handled)
         end
         return Result[Usize, String].err(e)
-      when .http_err(_, msg)
+      when .http_err(code, msg)
+        _ = stream.write_str(format_web_response(text(msg, code), false))
         if handled > 0
           return Result[Usize, String].ok(handled)
         end
@@ -1958,7 +2053,7 @@ class App
         wants_close = header_has_token(req_conn, "close")
         wants_ka = header_has_token(req_conn, "keep-alive")
         keep_alive = !wants_close
-        if wr.http_version == "HTTP/1.0"
+        if wr.http_version != "HTTP/1.1"
           keep_alive = wants_ka and !wants_close
         end
         if handled + 1 >= max_requests
@@ -2089,7 +2184,7 @@ def serve_listener_threaded(
     cfg: ServerConfig = default_server_config(),
     handle: ServerHandle? = nil
   ) -> Result[Bool, String]
-  srv.serve_listener_pool(listener, cfg, handle, "127.0.0.1", fn(conn: net.TcpStream) -> Void do
+  srv.serve_listener_pool(listener, cfg, handle, "", fn(conn: net.TcpStream) -> Void do
     _ = serve_conn_with_config(app, conn, cfg, handle)
   end)
 end

@@ -115,7 +115,13 @@ def format_set_cookie(c: Cookie) -> String
   if c.http_only
     out = out + "; HttpOnly"
   end
-  if c.secure
+  is_none_ss = false
+  match c.same_site
+  when .none_s
+    is_none_ss = true
+  else
+  end
+  if c.secure or is_none_ss
     out = out + "; Secure"
   end
   out = out + "; SameSite=#{same_site_label(c.same_site)}"
@@ -155,49 +161,41 @@ end
 
 priv def parse_qvalue(raw: String) -> F64?
   s = str.trim(raw)
-  if s.len == 0
+  if s.len == 0 or s.len > 5
     return nil
   end
-  dot_seen = false
-  int_part: I64 = 0
-  frac_part: F64 = 0.0
+  first = s[0]
+  if first != '0' and first != '1'
+    return nil
+  end
+  if s.len == 1
+    if first == '1'
+      return 1.0
+    end
+    return 0.0
+  end
+  if s[1] != '.' or s.len < 3
+    return nil
+  end
+  frac_num: I64 = 0
   frac_div: F64 = 1.0
-  digits: Usize = 0
-  i: Usize = 0
+  i: Usize = 2
   while i < s.len
     c = s[i]
-    if c == '.'
-      if dot_seen
-        return nil
-      end
-      dot_seen = true
-    elsif c >= '0' and c <= '9'
-      d = (c - '0').to_i64
-      digits += 1
-      if !dot_seen
-        if int_part > 10
-          return nil
-        end
-        int_part = int_part * 10 + d
-      else
-        if frac_div < 1000000.0
-          frac_div *= 10.0
-          frac_part = frac_part + d.to_f64 / frac_div
-        end
-      end
-    else
+    if c < '0' or c > '9'
       return nil
     end
+    if first == '1' and c != '0'
+      return nil
+    end
+    frac_num = frac_num * 10 + (c - '0').to_i64
+    frac_div *= 10.0
     i += 1
   end
-  if digits == 0
-    return nil
+  if first == '1'
+    return 1.0
   end
-  val = int_part.to_f64 + frac_part
-  if val < 0.0 or val > 1.0
-    return nil
-  end
-  val
+  frac_num.to_f64 / frac_div
 end
 
 priv def parse_item_qvalue(params: Array[String], start_idx: Usize) -> F64

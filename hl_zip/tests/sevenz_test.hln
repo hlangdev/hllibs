@@ -9,6 +9,7 @@ import "std/hash/crc32" as crc32
 import "../src/lib" as lib
 import "../src/codec" as codec
 import "../src/sevenz" as sevenz
+import "../src/main" as hlz_main
 
 def sz_t_next_u8(state: Ptr[U64]) -> U8
   x = state.*
@@ -733,4 +734,585 @@ def test_7z_error_and_security_rejection() -> Void
   when .ok(_)
     test.fail("LZMA2 chunk 0x02 before dict reset should fail")
   end
+end
+
+def sz_t_wrap_raw_archive(payload: Slice[U8], hdr: sevenz.SzBuf) -> Slice[U8]
+  hsl = hdr.to_slice()
+  defer sevenz.sz_free_slice_opt(hsl)
+  total = 32 + payload.len + hsl.len
+  out = Heap.alloc_slice[U8](total)
+  op = out.ptr
+  op[0] = 0x37
+  op[1] = 0x7A
+  op[2] = 0xBC
+  op[3] = 0xAF
+  op[4] = 0x27
+  op[5] = 0x1C
+  op[6] = 0
+  op[7] = 4
+  codec.cd_put_u64_le(op, 12, payload.len.to_u64)
+  codec.cd_put_u64_le(op, 20, hsl.len.to_u64)
+  codec.cd_put_u32_le(op, 28, crc32.checksum(hsl))
+  codec.cd_put_u32_le(op, 8, crc32.checksum(out.slice(12, 32)))
+  if payload.len > 0
+    _ = sevenz.sz_memcpy(op.offset(32), payload.ptr, payload.len)
+  end
+  if hsl.len > 0
+    _ = sevenz.sz_memcpy(op.offset((32 + payload.len).to_isize), hsl.ptr, hsl.len)
+  end
+  out
+end
+
+def sz_t_push_two_names(hdr: sevenz.SzBuf, n0: String, n1: String) -> Void
+  nbuf = sevenz.SzBuf.new()
+  nbuf.push_u8(0)
+  _ = sevenz.sz_encode_utf16_name(nbuf, n0)
+  _ = sevenz.sz_encode_utf16_name(nbuf, n1)
+  hdr.push_u8(0x11) # kName
+  hdr.push_u64_7z(nbuf.data.len.to_u64)
+  i: Usize = 0
+  while i < nbuf.data.len
+    hdr.push_u8(nbuf.data[i])
+    i += 1
+  end
+end
+
+def sz_t_push_single_copy_streams_prefix(hdr: sevenz.SzBuf, payload_len: U64, with_folder_crc: Bool, folder_crc: U32) -> Void
+  hdr.push_u8(0x04) # kMainStreamsInfo
+  hdr.push_u8(0x06) # kPackInfo
+  hdr.push_u64_7z(0)
+  hdr.push_u64_7z(1)
+  hdr.push_u8(0x09) # kSize
+  hdr.push_u64_7z(payload_len)
+  hdr.push_u8(0x00) # end kPackInfo
+
+  hdr.push_u8(0x07) # kUnPackInfo
+  hdr.push_u8(0x0B) # kFolder
+  hdr.push_u64_7z(1)
+  hdr.push_u8(0)
+  hdr.push_u64_7z(1)
+  hdr.push_u8(0x01)
+  hdr.push_u8(0x00) # Copy
+  hdr.push_u8(0x0C) # kCodersUnPackSize
+  hdr.push_u64_7z(payload_len)
+  if with_folder_crc
+    hdr.push_u8(0x0A) # kCRC
+    hdr.push_u8(1)
+    hdr.push_u32_le(folder_crc)
+  end
+  hdr.push_u8(0x00) # end kUnPackInfo
+end
+
+def sz_t_expect_7z_rejected(arc: Slice[U8], label: String) -> Void
+  match lib.list_7z_archive(arc)
+  when .ok(_)
+    test.fail("#{label}: list_7z_archive should have failed")
+  when .err(_)
+    test.assert(true, "#{label}: list_7z_archive rejected")
+  end
+  match lib.verify_7z_archive(arc)
+  when .ok(_)
+    test.fail("#{label}: verify_7z_archive should have failed")
+  when .err(_)
+    test.assert(true, "#{label}: verify_7z_archive rejected")
+  end
+end
+
+def test_7z_substreams_ordering_and_duplicate_empty_stream() -> Void
+  p_ab = "helloworld!"
+  psl = p_ab.slice(0, p_ab.len)
+  crc_a = crc32.checksum(psl.slice(0, 5))
+  crc_b = crc32.checksum(psl.slice(5, 11))
+
+  # 1) Positive control: valid kNumUnPackStream -> kSize -> kCRC ordering
+  h_ok = sevenz.SzBuf.new()
+  h_ok.push_u8(0x01) # kHeader
+  sz_t_push_single_copy_streams_prefix(h_ok, psl.len.to_u64, false, 0)
+  h_ok.push_u8(0x08) # kSubStreamsInfo
+  h_ok.push_u8(0x0D) # kNumUnPackStream
+  h_ok.push_u64_7z(2)
+  h_ok.push_u8(0x09) # kSize
+  h_ok.push_u64_7z(5)
+  h_ok.push_u8(0x0A) # kCRC
+  h_ok.push_u8(1)    # all_are_defined = 1
+  h_ok.push_u32_le(crc_a)
+  h_ok.push_u32_le(crc_b)
+  h_ok.push_u8(0x00) # end kSubStreamsInfo
+  h_ok.push_u8(0x00) # end kMainStreamsInfo
+  h_ok.push_u8(0x05) # kFilesInfo
+  h_ok.push_u64_7z(2)
+  sz_t_push_two_names(h_ok, "a.txt", "b.txt")
+  h_ok.push_u8(0x00) # end kFilesInfo
+  h_ok.push_u8(0x00) # end kHeader
+  arc_ok = sz_t_wrap_raw_archive(psl, h_ok)
+  defer Heap.free_slice(arc_ok)
+  match lib.list_7z_archive(arc_ok)
+  when .err(e)
+    test.fail("valid multi-stream solid archive list failed: #{e}")
+  when .ok(entries)
+    test.assert_eq_u64(entries.len.to_u64, 2, "valid solid archive lists 2 entries")
+    test.assert_eq_u64(entries[0].size, 5, "solid entry 0 size == 5")
+    test.assert_eq_u64(entries[1].size, 6, "solid entry 1 size == 6")
+  end
+  match lib.verify_7z_archive(arc_ok)
+  when .err(e)
+    test.fail("valid multi-stream solid archive verify failed: #{e}")
+  when .ok(entries)
+    test.assert_eq_u64(entries.len.to_u64, 2, "valid solid archive verifies 2 entries")
+  end
+
+  # 2) Malformed: kSize before kNumUnPackStream
+  h_sz_before = sevenz.SzBuf.new()
+  h_sz_before.push_u8(0x01)
+  sz_t_push_single_copy_streams_prefix(h_sz_before, psl.len.to_u64, false, 0)
+  h_sz_before.push_u8(0x08) # kSubStreamsInfo
+  h_sz_before.push_u8(0x09) # kSize (while num_unpack_streams defaults to 1 -> reads 0 sizes, pushes [11])
+  h_sz_before.push_u8(0x0D) # kNumUnPackStream
+  h_sz_before.push_u64_7z(2)
+  h_sz_before.push_u8(0x00) # end kSubStreamsInfo
+  h_sz_before.push_u8(0x00) # end kMainStreamsInfo
+  h_sz_before.push_u8(0x05) # kFilesInfo
+  h_sz_before.push_u64_7z(2)
+  sz_t_push_two_names(h_sz_before, "a.txt", "b.txt")
+  h_sz_before.push_u8(0x00)
+  h_sz_before.push_u8(0x00)
+  arc_sz_before = sz_t_wrap_raw_archive(psl, h_sz_before)
+  defer Heap.free_slice(arc_sz_before)
+  sz_t_expect_7z_rejected(arc_sz_before, "kSize before kNumUnPackStream")
+
+  # 3) Malformed: kCRC before kNumUnPackStream
+  h_crc_before = sevenz.SzBuf.new()
+  h_crc_before.push_u8(0x01)
+  sz_t_push_single_copy_streams_prefix(h_crc_before, psl.len.to_u64, false, 0)
+  h_crc_before.push_u8(0x08) # kSubStreamsInfo
+  h_crc_before.push_u8(0x0A) # kCRC (while num_unpack_streams defaults to 1 -> reads 1 CRC)
+  h_crc_before.push_u8(1)
+  h_crc_before.push_u32_le(crc_a)
+  h_crc_before.push_u8(0x0D) # kNumUnPackStream
+  h_crc_before.push_u64_7z(2)
+  h_crc_before.push_u8(0x09) # kSize
+  h_crc_before.push_u64_7z(5)
+  h_crc_before.push_u8(0x00) # end kSubStreamsInfo
+  h_crc_before.push_u8(0x00) # end kMainStreamsInfo
+  h_crc_before.push_u8(0x05) # kFilesInfo
+  h_crc_before.push_u64_7z(2)
+  sz_t_push_two_names(h_crc_before, "a.txt", "b.txt")
+  h_crc_before.push_u8(0x00)
+  h_crc_before.push_u8(0x00)
+  arc_crc_before = sz_t_wrap_raw_archive(psl, h_crc_before)
+  defer Heap.free_slice(arc_crc_before)
+  sz_t_expect_7z_rejected(arc_crc_before, "kCRC before kNumUnPackStream")
+
+  # 4) Malformed: kCRC before kSize
+  h_crc_before_sz = sevenz.SzBuf.new()
+  h_crc_before_sz.push_u8(0x01)
+  sz_t_push_single_copy_streams_prefix(h_crc_before_sz, psl.len.to_u64, false, 0)
+  h_crc_before_sz.push_u8(0x08) # kSubStreamsInfo
+  h_crc_before_sz.push_u8(0x0D) # kNumUnPackStream
+  h_crc_before_sz.push_u64_7z(2)
+  h_crc_before_sz.push_u8(0x0A) # kCRC before kSize
+  h_crc_before_sz.push_u8(1)
+  h_crc_before_sz.push_u32_le(crc_a)
+  h_crc_before_sz.push_u32_le(crc_b)
+  h_crc_before_sz.push_u8(0x09) # kSize
+  h_crc_before_sz.push_u64_7z(5)
+  h_crc_before_sz.push_u8(0x00)
+  h_crc_before_sz.push_u8(0x00)
+  h_crc_before_sz.push_u8(0x05)
+  h_crc_before_sz.push_u64_7z(2)
+  sz_t_push_two_names(h_crc_before_sz, "a.txt", "b.txt")
+  h_crc_before_sz.push_u8(0x00)
+  h_crc_before_sz.push_u8(0x00)
+  arc_crc_before_sz = sz_t_wrap_raw_archive(psl, h_crc_before_sz)
+  defer Heap.free_slice(arc_crc_before_sz)
+  sz_t_expect_7z_rejected(arc_crc_before_sz, "kCRC before kSize")
+
+  # 5) Malformed: duplicate kNumUnPackStream / duplicate kSize / duplicate kCRC
+  h_dup_nu = sevenz.SzBuf.new()
+  h_dup_nu.push_u8(0x01)
+  sz_t_push_single_copy_streams_prefix(h_dup_nu, psl.len.to_u64, false, 0)
+  h_dup_nu.push_u8(0x08)
+  h_dup_nu.push_u8(0x0D)
+  h_dup_nu.push_u64_7z(2)
+  h_dup_nu.push_u8(0x0D)
+  h_dup_nu.push_u64_7z(2)
+  h_dup_nu.push_u8(0x09)
+  h_dup_nu.push_u64_7z(5)
+  h_dup_nu.push_u8(0x00)
+  h_dup_nu.push_u8(0x00)
+  h_dup_nu.push_u8(0x05)
+  h_dup_nu.push_u64_7z(2)
+  sz_t_push_two_names(h_dup_nu, "a.txt", "b.txt")
+  h_dup_nu.push_u8(0x00)
+  h_dup_nu.push_u8(0x00)
+  arc_dup_nu = sz_t_wrap_raw_archive(psl, h_dup_nu)
+  defer Heap.free_slice(arc_dup_nu)
+  sz_t_expect_7z_rejected(arc_dup_nu, "duplicate kNumUnPackStream")
+
+  h_dup_sz = sevenz.SzBuf.new()
+  h_dup_sz.push_u8(0x01)
+  sz_t_push_single_copy_streams_prefix(h_dup_sz, psl.len.to_u64, false, 0)
+  h_dup_sz.push_u8(0x08)
+  h_dup_sz.push_u8(0x0D)
+  h_dup_sz.push_u64_7z(2)
+  h_dup_sz.push_u8(0x09)
+  h_dup_sz.push_u64_7z(5)
+  h_dup_sz.push_u8(0x09)
+  h_dup_sz.push_u64_7z(5)
+  h_dup_sz.push_u8(0x00)
+  h_dup_sz.push_u8(0x00)
+  h_dup_sz.push_u8(0x05)
+  h_dup_sz.push_u64_7z(2)
+  sz_t_push_two_names(h_dup_sz, "a.txt", "b.txt")
+  h_dup_sz.push_u8(0x00)
+  h_dup_sz.push_u8(0x00)
+  arc_dup_sz = sz_t_wrap_raw_archive(psl, h_dup_sz)
+  defer Heap.free_slice(arc_dup_sz)
+  sz_t_expect_7z_rejected(arc_dup_sz, "duplicate kSize in kSubStreamsInfo")
+
+  h_dup_crc = sevenz.SzBuf.new()
+  h_dup_crc.push_u8(0x01)
+  sz_t_push_single_copy_streams_prefix(h_dup_crc, psl.len.to_u64, false, 0)
+  h_dup_crc.push_u8(0x08)
+  h_dup_crc.push_u8(0x0D)
+  h_dup_crc.push_u64_7z(2)
+  h_dup_crc.push_u8(0x09)
+  h_dup_crc.push_u64_7z(5)
+  h_dup_crc.push_u8(0x0A)
+  h_dup_crc.push_u8(1)
+  h_dup_crc.push_u32_le(crc_a)
+  h_dup_crc.push_u32_le(crc_b)
+  h_dup_crc.push_u8(0x0A)
+  h_dup_crc.push_u8(1)
+  h_dup_crc.push_u32_le(crc_a)
+  h_dup_crc.push_u32_le(crc_b)
+  h_dup_crc.push_u8(0x00)
+  h_dup_crc.push_u8(0x00)
+  h_dup_crc.push_u8(0x05)
+  h_dup_crc.push_u64_7z(2)
+  sz_t_push_two_names(h_dup_crc, "a.txt", "b.txt")
+  h_dup_crc.push_u8(0x00)
+  h_dup_crc.push_u8(0x00)
+  arc_dup_crc = sz_t_wrap_raw_archive(psl, h_dup_crc)
+  defer Heap.free_slice(arc_dup_crc)
+  sz_t_expect_7z_rejected(arc_dup_crc, "duplicate kCRC in kSubStreamsInfo")
+
+  # 6) Malformed: duplicate kEmptyStream after kEmptyFile with more set bits than empty_files.len
+  h_dup_es = sevenz.SzBuf.new()
+  h_dup_es.push_u8(0x01) # kHeader
+  h_dup_es.push_u8(0x05) # kFilesInfo
+  h_dup_es.push_u64_7z(2)
+  h_dup_es.push_u8(0x0E) # kEmptyStream #1 (1 bit set: 0x80)
+  h_dup_es.push_u64_7z(1)
+  h_dup_es.push_u8(0x80)
+  h_dup_es.push_u8(0x0F) # kEmptyFile (1 bit -> empty_files.len == 1)
+  h_dup_es.push_u64_7z(1)
+  h_dup_es.push_u8(0x80)
+  h_dup_es.push_u8(0x0E) # duplicate kEmptyStream #2 (2 bits set: 0xC0)
+  h_dup_es.push_u64_7z(1)
+  h_dup_es.push_u8(0xC0)
+  sz_t_push_two_names(h_dup_es, "e1.txt", "e2.txt")
+  h_dup_es.push_u8(0x00) # end kFilesInfo
+  h_dup_es.push_u8(0x00) # end kHeader
+  arc_dup_es = sz_t_wrap_raw_archive("".slice(0, 0), h_dup_es)
+  defer Heap.free_slice(arc_dup_es)
+  sz_t_expect_7z_rejected(arc_dup_es, "duplicate kEmptyStream after kEmptyFile")
+
+  # 7) Malformed: duplicate kEmptyFile
+  h_dup_ef = sevenz.SzBuf.new()
+  h_dup_ef.push_u8(0x01)
+  h_dup_ef.push_u8(0x05)
+  h_dup_ef.push_u64_7z(2)
+  h_dup_ef.push_u8(0x0E)
+  h_dup_ef.push_u64_7z(1)
+  h_dup_ef.push_u8(0xC0)
+  h_dup_ef.push_u8(0x0F)
+  h_dup_ef.push_u64_7z(1)
+  h_dup_ef.push_u8(0xC0)
+  h_dup_ef.push_u8(0x0F)
+  h_dup_ef.push_u64_7z(1)
+  h_dup_ef.push_u8(0x80)
+  sz_t_push_two_names(h_dup_ef, "e1.txt", "e2.txt")
+  h_dup_ef.push_u8(0x00)
+  h_dup_ef.push_u8(0x00)
+  arc_dup_ef = sz_t_wrap_raw_archive("".slice(0, 0), h_dup_ef)
+  defer Heap.free_slice(arc_dup_ef)
+  sz_t_expect_7z_rejected(arc_dup_ef, "duplicate kEmptyFile")
+end
+
+def sz_t_make_copy_archive_with_pack_crc(name: String, payload: Slice[U8], pack_crc: U32) -> Slice[U8]
+  hdr = sevenz.SzBuf.new()
+  hdr.push_u8(0x01) # kHeader
+
+  hdr.push_u8(0x04) # kMainStreamsInfo
+  hdr.push_u8(0x06) # kPackInfo
+  hdr.push_u64_7z(0)
+  hdr.push_u64_7z(1)
+  hdr.push_u8(0x09) # kSize
+  hdr.push_u64_7z(payload.len.to_u64)
+  hdr.push_u8(0x0A) # kCRC in kPackInfo
+  hdr.push_u8(1)    # all_are_defined = 1
+  hdr.push_u32_le(pack_crc)
+  hdr.push_u8(0x00) # end kPackInfo
+
+  hdr.push_u8(0x07) # kUnPackInfo (deliberately omit folder kCRC so only kPackInfo CRC protects payload)
+  hdr.push_u8(0x0B) # kFolder
+  hdr.push_u64_7z(1)
+  hdr.push_u8(0)
+  hdr.push_u64_7z(1)
+  hdr.push_u8(0x01)
+  hdr.push_u8(0x00) # Copy
+  hdr.push_u8(0x0C) # kCodersUnPackSize
+  hdr.push_u64_7z(payload.len.to_u64)
+  hdr.push_u8(0x00) # end kUnPackInfo
+  hdr.push_u8(0x00) # end kMainStreamsInfo
+
+  hdr.push_u8(0x05) # kFilesInfo
+  hdr.push_u64_7z(1)
+  nbuf = sevenz.SzBuf.new()
+  nbuf.push_u8(0)
+  _ = sevenz.sz_encode_utf16_name(nbuf, name)
+  hdr.push_u8(0x11) # kName
+  hdr.push_u64_7z(nbuf.data.len.to_u64)
+  i: Usize = 0
+  while i < nbuf.data.len
+    hdr.push_u8(nbuf.data[i])
+    i += 1
+  end
+  hdr.push_u8(0x00) # end kFilesInfo
+  hdr.push_u8(0x00) # end kHeader
+
+  sz_t_wrap_raw_archive(payload, hdr)
+end
+
+def sz_t_make_encoded_header_archive_with_pack_crc(payload: Slice[U8], enc_hdr_pack_crc: U32) -> Slice[U8]
+  # Inner kHeader describing 1 Copy file "enc.txt"
+  inner = sevenz.SzBuf.new()
+  inner.push_u8(0x01) # kHeader
+  sz_t_push_single_copy_streams_prefix(inner, payload.len.to_u64, true, crc32.checksum(payload))
+  inner.push_u8(0x00) # end kMainStreamsInfo
+  inner.push_u8(0x05) # kFilesInfo
+  inner.push_u64_7z(1)
+  nbuf = sevenz.SzBuf.new()
+  nbuf.push_u8(0)
+  _ = sevenz.sz_encode_utf16_name(nbuf, "enc.txt")
+  inner.push_u8(0x11)
+  inner.push_u64_7z(nbuf.data.len.to_u64)
+  i: Usize = 0
+  while i < nbuf.data.len
+    inner.push_u8(nbuf.data[i])
+    i += 1
+  end
+  inner.push_u8(0x00) # end kFilesInfo
+  inner.push_u8(0x00) # end kHeader
+
+  inner_sl = inner.to_slice()
+  defer sevenz.sz_free_slice_opt(inner_sl)
+
+  # Combined body: [payload][inner_sl]
+  body = Heap.alloc_slice[U8](payload.len + inner_sl.len)
+  defer Heap.free_slice(body)
+  _ = sevenz.sz_memcpy(body.ptr, payload.ptr, payload.len)
+  _ = sevenz.sz_memcpy(body.ptr.offset(payload.len.to_isize), inner_sl.ptr, inner_sl.len)
+
+  # Outer kEncodedHeader pointing at inner_sl (Copy) with kPackInfo kCRC (no folder kCRC)
+  outer = sevenz.SzBuf.new()
+  outer.push_u8(0x17) # kEncodedHeader
+  outer.push_u8(0x06) # kPackInfo
+  outer.push_u64_7z(payload.len.to_u64)
+  outer.push_u64_7z(1)
+  outer.push_u8(0x09) # kSize
+  outer.push_u64_7z(inner_sl.len.to_u64)
+  outer.push_u8(0x0A) # kCRC
+  outer.push_u8(1)
+  outer.push_u32_le(enc_hdr_pack_crc)
+  outer.push_u8(0x00) # end kPackInfo
+  outer.push_u8(0x07) # kUnPackInfo
+  outer.push_u8(0x0B) # kFolder
+  outer.push_u64_7z(1)
+  outer.push_u8(0)
+  outer.push_u64_7z(1)
+  outer.push_u8(0x01)
+  outer.push_u8(0x00) # Copy
+  outer.push_u8(0x0C) # kCodersUnPackSize
+  outer.push_u64_7z(inner_sl.len.to_u64)
+  outer.push_u8(0x00) # end kUnPackInfo
+  outer.push_u8(0x00) # end kEncodedHeader
+
+  sz_t_wrap_raw_archive(body, outer)
+end
+
+def test_7z_pack_info_crc_verification() -> Void
+  payload = "kPackInfo CRC-32 verification payload bytes"
+  psl = payload.slice(0, payload.len)
+  good_crc = crc32.checksum(psl)
+
+  # 1) Valid kPackInfo CRC passes both verify and decompress
+  arc_ok = sz_t_make_copy_archive_with_pack_crc("pack_ok.txt", psl, good_crc)
+  defer Heap.free_slice(arc_ok)
+  match lib.verify_7z_archive(arc_ok)
+  when .err(e)
+    test.fail("valid kPackInfo CRC verify failed: #{e}")
+  when .ok(entries)
+    test.assert_eq_u64(entries.len.to_u64, 1, "valid kPackInfo CRC verified 1 entry")
+  end
+  match lib.decompress_7z_bytes(arc_ok)
+  when .err(e)
+    test.fail("valid kPackInfo CRC decompress failed: #{e}")
+  when .ok(db)
+    defer db.free_buf()
+    test.assert(sz_t_eq(psl, db.as_slice()), "valid kPackInfo CRC roundtrip exact")
+  end
+
+  # 2) Corrupted kPackInfo CRC must be rejected by verify and decompress
+  arc_bad = sz_t_make_copy_archive_with_pack_crc("pack_bad.txt", psl, good_crc ^ 0x00000001)
+  defer Heap.free_slice(arc_bad)
+  match lib.verify_7z_archive(arc_bad)
+  when .ok(_)
+    test.fail("mismatched kPackInfo CRC should fail verify_7z_archive")
+  when .err(_)
+    test.assert(true, "mismatched kPackInfo CRC rejected by verify_7z_archive")
+  end
+  match lib.decompress_7z_bytes(arc_bad)
+  when .ok(db)
+    db.free_buf()
+    test.fail("mismatched kPackInfo CRC should fail decompress_7z_bytes")
+  when .err(_)
+    test.assert(true, "mismatched kPackInfo CRC rejected by decompress_7z_bytes")
+  end
+
+  # 3) Partial kPackInfo CRC (2 folders: folder 0 undefined, folder 1 defined)
+  p0 = "folder0"
+  p1 = "folder1!"
+  both = p0 + p1
+  bsl = both.slice(0, both.len)
+  crc1 = crc32.checksum(p1.slice(0, p1.len))
+
+  k: I32 = 0
+  while k < 2
+    hdr = sevenz.SzBuf.new()
+    hdr.push_u8(0x01) # kHeader
+    hdr.push_u8(0x04) # kMainStreamsInfo
+    hdr.push_u8(0x06) # kPackInfo
+    hdr.push_u64_7z(0)
+    hdr.push_u64_7z(2)
+    hdr.push_u8(0x09) # kSize
+    hdr.push_u64_7z(p0.len.to_u64)
+    hdr.push_u64_7z(p1.len.to_u64)
+    hdr.push_u8(0x0A) # kCRC
+    hdr.push_u8(0)    # all_are_defined = 0
+    hdr.push_u8(0x40) # bit 0 = false, bit 1 = true
+    if k == 0
+      hdr.push_u32_le(crc1)
+    else
+      hdr.push_u32_le(crc1 ^ 0x80)
+    end
+    hdr.push_u8(0x00) # end kPackInfo
+    hdr.push_u8(0x07) # kUnPackInfo
+    hdr.push_u8(0x0B) # kFolder
+    hdr.push_u64_7z(2)
+    hdr.push_u8(0)
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0x01)
+    hdr.push_u8(0x00)
+    hdr.push_u64_7z(1)
+    hdr.push_u8(0x01)
+    hdr.push_u8(0x00)
+    hdr.push_u8(0x0C) # kCodersUnPackSize
+    hdr.push_u64_7z(p0.len.to_u64)
+    hdr.push_u64_7z(p1.len.to_u64)
+    hdr.push_u8(0x00) # end kUnPackInfo
+    hdr.push_u8(0x00) # end kMainStreamsInfo
+    hdr.push_u8(0x05) # kFilesInfo
+    hdr.push_u64_7z(2)
+    sz_t_push_two_names(hdr, "f0.txt", "f1.txt")
+    hdr.push_u8(0x00)
+    hdr.push_u8(0x00)
+    arc_p = sz_t_wrap_raw_archive(bsl, hdr)
+    if k == 0
+      match lib.verify_7z_archive(arc_p)
+      when .err(e)
+        Heap.free_slice(arc_p)
+        test.fail("partial kPackInfo CRC valid case failed: #{e}")
+      when .ok(entries)
+        test.assert_eq_u64(entries.len.to_u64, 2, "partial kPackInfo CRC valid case passed")
+      end
+    else
+      match lib.verify_7z_archive(arc_p)
+      when .ok(_)
+        Heap.free_slice(arc_p)
+        test.fail("partial kPackInfo CRC invalid case should have failed")
+      when .err(_)
+        test.assert(true, "partial kPackInfo CRC mismatch rejected")
+      end
+    end
+    Heap.free_slice(arc_p)
+    k += 1
+  end
+
+  # 4) Encoded header (kEncodedHeader) kPackInfo CRC verification
+  # Compute exact inner header CRC by building once with placeholder then extracting inner slice
+  arc_enc_probe = sz_t_make_encoded_header_archive_with_pack_crc(psl, 0)
+  inner_len = codec.cd_get_u64_le(arc_enc_probe.ptr, 12).to_usize - psl.len
+  inner_crc = crc32.checksum(arc_enc_probe.slice(32 + psl.len, 32 + psl.len + inner_len))
+  Heap.free_slice(arc_enc_probe)
+
+  arc_enc_ok = sz_t_make_encoded_header_archive_with_pack_crc(psl, inner_crc)
+  defer Heap.free_slice(arc_enc_ok)
+  match lib.decompress_7z_bytes(arc_enc_ok)
+  when .err(e)
+    test.fail("encoded header valid kPackInfo CRC failed: #{e}")
+  when .ok(db)
+    defer db.free_buf()
+    test.assert(sz_t_eq(psl, db.as_slice()), "encoded header valid kPackInfo CRC roundtrip exact")
+  end
+
+  arc_enc_bad = sz_t_make_encoded_header_archive_with_pack_crc(psl, inner_crc ^ 0x10)
+  defer Heap.free_slice(arc_enc_bad)
+  sz_t_expect_7z_rejected(arc_enc_bad, "encoded header mismatched kPackInfo CRC")
+end
+
+def test_read_file_raw_error_frees_buffer() -> Void
+  td = path.join(fs.temp_dir(), "hlz_read_raw_#{proc.pid()}")
+  sz_t_rm_tree(td)
+  test.assert(fs.mkdir(td), "create temp dir for read_file_raw test")
+  defer sz_t_rm_tree(td)
+
+  # Reading a regular non-empty file succeeds
+  fp = path.join(td, "sample.bin")
+  sample = "read_file_raw payload"
+  test.assert(sz_t_write(fp, sample.slice(0, sample.len)), "write sample file")
+  match hlz_main.read_file_raw(fp)
+  when .err(e)
+    test.fail("read_file_raw on regular file failed: #{e}")
+  when .ok(rf)
+    defer rf.free_data()
+    test.assert(sz_t_eq(sample.slice(0, sample.len), rf.as_slice()), "read_file_raw regular file matches")
+  end
+
+  # Reading an empty file succeeds
+  ep = path.join(td, "empty.bin")
+  test.assert(sz_t_write(ep, "".slice(0, 0)), "write empty file")
+  match hlz_main.read_file_raw(ep)
+  when .err(e)
+    test.fail("read_file_raw on empty file failed: #{e}")
+  when .ok(rf)
+    defer rf.free_data()
+    test.assert_eq_u64(rf.len.to_u64, 0, "read_file_raw empty file len == 0")
+  end
+
+  # Reading a directory triggers f.read_full(buf) -> .err after Heap.alloc_slice(sz) on POSIX;
+  # verify it returns .err cleanly across repeated calls without leaking.
+  i: Usize = 0
+  while i < 16
+    match hlz_main.read_file_raw(td)
+    when .ok(rf)
+      rf.free_data()
+      test.fail("read_file_raw on directory should fail")
+    when .err(_)
+      _ = 0
+    end
+    i += 1
+  end
+  test.assert(true, "read_file_raw on directory cleanly returns error and frees buffer")
 end

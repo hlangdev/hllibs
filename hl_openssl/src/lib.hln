@@ -330,17 +330,30 @@ priv def pop_ossl_error(context: String) -> String
   if g_ossl_api.fn_err_get_error == nil or g_ossl_api.fn_err_error_string_n == nil
     return context
   end
-  f_get = bitcast[@[nogc] Fn() -> U64](g_ossl_api.fn_err_get_error)
-  f_str = bitcast[@[nogc] Fn(U64, Ptr[U8], Usize) -> Void](g_ossl_api.fn_err_error_string_n)
-  code = f_get()
-  if code == 0
-    return context
-  end
-  # Drain any remaining queued errors so subsequent calls start clean.
-  while f_get() != 0
-  end
   buf = StaticArray[U8, 256].zero()
-  f_str(code, buf.as_slice.ptr, 256)
+  if Target.os == "windows"
+    f_get = bitcast[@[nogc] Fn() -> U32](g_ossl_api.fn_err_get_error)
+    f_str = bitcast[@[nogc] Fn(U32, Ptr[U8], Usize) -> Void](g_ossl_api.fn_err_error_string_n)
+    code = f_get()
+    if code == 0
+      return context
+    end
+    # Drain any remaining queued errors so subsequent calls start clean.
+    while f_get() != 0
+    end
+    f_str(code, buf.as_slice.ptr, 256)
+  else
+    f_get = bitcast[@[nogc] Fn() -> Usize](g_ossl_api.fn_err_get_error)
+    f_str = bitcast[@[nogc] Fn(Usize, Ptr[U8], Usize) -> Void](g_ossl_api.fn_err_error_string_n)
+    code = f_get()
+    if code == 0
+      return context
+    end
+    # Drain any remaining queued errors so subsequent calls start clean.
+    while f_get() != 0
+    end
+    f_str(code, buf.as_slice.ptr, 256)
+  end
   detail = String.from_cstr(buf.as_slice.ptr)
   "#{context}: #{detail}"
 end

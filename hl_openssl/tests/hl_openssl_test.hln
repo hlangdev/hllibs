@@ -95,6 +95,38 @@ def test_openssl_probe_and_primitives() -> Void
   t.assert(!any_nonzero(buf.as_slice), "secure_zero clears buffer")
 end
 
+def test_openssl_error_queue_pop_and_drain() -> Void
+  # Invalid DER inputs force OpenSSL to push errors onto the thread error queue,
+  # exercising pop_ossl_error() (ERR_get_error + drain loop + ERR_error_string_n).
+  bad_der: Array[U8] = [0x30, 0x82, 0x00, 0x02, 0xFF, 0xFF]
+  msg = "error-queue-check"
+  sig: Array[U8] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
+
+  match ossl.p384_verify(bad_der.as_slice, msg.slice(0, msg.len), sig.as_slice)
+  when .ok(_)
+    t.fail("p384_verify should reject malformed SPKI DER")
+  when .err(err_msg)
+    t.assert(str.contains(err_msg, "d2i_PUBKEY failed:"), "p384_verify error includes context: #{err_msg}")
+    t.assert(str.contains(err_msg, "error:"), "p384_verify error includes formatted OpenSSL detail: #{err_msg}")
+  end
+
+  match ossl.p384_sign(bad_der.as_slice, msg.slice(0, msg.len))
+  when .ok(_)
+    t.fail("p384_sign should reject malformed PKCS#8 DER")
+  when .err(err_msg)
+    t.assert(str.contains(err_msg, "d2i_PKCS8_PRIV_KEY_INFO failed:"), "p384_sign error includes context: #{err_msg}")
+    t.assert(str.contains(err_msg, "error:"), "p384_sign error includes formatted OpenSSL detail: #{err_msg}")
+  end
+
+  # Verify the error queue was drained cleanly and subsequent calls succeed.
+  abc = "abc"
+  expect_ok_bytes(
+    "SHA-256 after error drain",
+    ossl.sha256(abc.slice(0, abc.len)),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  )
+end
+
 def test_openssl_digests() -> Void
   msg = "abc"
   ms = msg.slice(0, msg.len)

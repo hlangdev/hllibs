@@ -883,7 +883,8 @@ def test_ping_roundtrip_buffers_interleaved_and_close_handshake_cleanup() -> Voi
           match sconn.recv_raw_frame()
           when .ok(cf)
             if cf.opcode == WsOpcode.close
-              _ = sconn.send_close(1005, "bad")
+              raw_bad_close: Array[U8] = [0x03.to_u8, 0xED.to_u8, 'b', 'a', 'd']
+              _ = sconn.send_frame(WsOpcode.close, raw_bad_close.as_slice, true)
             end
           when .err(_)
           end
@@ -1154,7 +1155,8 @@ def test_handshake_hardening_url_validation_ping_cap_and_stream_close() -> Void
         match ws.accept_conn(p1)
         when .ok(sc1)
           defer sc1.close()
-          _ = sc1.send_close(1005, "invalid")
+          raw_bad_close: Array[U8] = [0x03.to_u8, 0xED.to_u8, 'b', 'a', 'd']
+          _ = sc1.send_frame(WsOpcode.close, raw_bad_close.as_slice, true)
         when .err(_)
           p1.close()
         end
@@ -1201,5 +1203,464 @@ def test_handshake_hardening_url_validation_ping_cap_and_stream_close() -> Void
     _ = srv2.join()
   when .err(e)
     t.fail("stream close listen err: #{e}")
+  end
+end
+
+def test_issue38_http11_duplicate_host_and_crlf_terminator() -> Void
+  k = "dGhlIHNhbXBsZSBub25jZQ=="
+  acc = ws.compute_accept_key(k)
+
+  # 1. Enforce HTTP/1.1 strictly (reject HTTP/2, HTTP/2.0, HTTP/1.0)
+  req_h2 = "GET /ws HTTP/2\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_h2)), "reject HTTP/2 in WebSocket upgrade request")
+  req_h20 = "GET /ws HTTP/2.0\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_h20)), "reject HTTP/2.0 in WebSocket upgrade request")
+  req_h10 = "GET /ws HTTP/1.0\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_h10)), "reject HTTP/1.0 in WebSocket upgrade request")
+
+  # 2. Reject duplicate Host headers (RFC 9110 section 7.2)
+  req_dup_host = "GET /ws HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_dup_host)), "reject duplicate Host headers")
+  req_dup_host_ci = "GET /ws HTTP/1.1\r\nHost: a.example.com\r\nhost: b.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_dup_host_ci)), "reject case-insensitive duplicate Host headers")
+  req_dup_host_empty = "GET /ws HTTP/1.1\r\nHost:\r\nHost: a.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_dup_host_empty)), "reject empty followed by non-empty duplicate Host header")
+
+  # 3. Require strict CRLF line terminators and terminating empty line (\r\n\r\n)
+  req_no_trailing_crlf = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_no_trailing_crlf)), "reject request without trailing CRLF")
+  req_no_empty_line = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_request(req_no_empty_line)), "reject request missing terminating CRLF empty line")
+
+  resp_no_trailing_crlf = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}"
+  t.assert(result.is_err(ws.parse_upgrade_response(resp_no_trailing_crlf, k)), "reject response without trailing CRLF")
+  resp_no_empty_line = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n"
+  t.assert(result.is_err(ws.parse_upgrade_response(resp_no_empty_line, k)), "reject response missing terminating CRLF empty line")
+
+  # Valid request & response still pass
+  req_ok = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  t.assert(result.is_ok(ws.parse_upgrade_request(req_ok)), "accept valid HTTP/1.1 upgrade request with CRLFCRLF")
+  resp_ok = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+  t.assert(result.is_ok(ws.parse_upgrade_response(resp_ok, k)), "accept valid HTTP/1.1 upgrade response with CRLFCRLF")
+end
+
+def test_issue39_send_close_validation_post_close_block_and_pending_cap() -> Void
+  # 1. send_close validates close code and UTF-8 reason without flipping close_sent
+  dummy = WsConn.new(net.TcpStream.new(-1), true, Array[U8].new().as_slice)
+  t.assert(result.is_err(dummy.send_close(999, "bad")), "send_close rejects code 999")
+  t.assert(result.is_err(dummy.send_close(1004, "bad")), "send_close rejects reserved code 1004")
+  t.assert(result.is_err(dummy.send_close(1005, "bad")), "send_close rejects wire-forbidden code 1005")
+  t.assert(result.is_err(dummy.send_close(1006, "bad")), "send_close rejects wire-forbidden code 1006")
+  t.assert(result.is_err(dummy.send_close(1015, "bad")), "send_close rejects wire-forbidden code 1015")
+  t.assert(result.is_err(dummy.send_close(2999, "bad")), "send_close rejects reserved code 2999")
+  t.assert(result.is_err(dummy.send_close(5000, "bad")), "send_close rejects out-of-range code 5000")
+  bad_utf8_bytes: Array[U8] = [0xFF.to_u8, 0xFE.to_u8]
+  t.assert(result.is_err(dummy.send_close(1000, bad_utf8_bytes.as_slice.to_string)), "send_close rejects invalid UTF-8 reason")
+  surrogate_bytes: Array[U8] = [0xED.to_u8, 0xA0.to_u8, 0x80.to_u8]
+  t.assert(result.is_err(dummy.send_close(1000, surrogate_bytes.as_slice.to_string)), "send_close rejects UTF-16 surrogate reason")
+  t.assert(result.is_err(dummy.send_close(1000, str.repeat("x", 124))), "send_close rejects reason > 123 bytes")
+  t.assert(!dummy.close_sent, "failed send_close does not mark close_sent")
+  t.assert_eq(dummy.get_max_pending_frames().to_i64, 1024, "default max_pending_frames is 1024")
+  dummy.set_max_pending_frames(16)
+  t.assert_eq(dummy.get_max_pending_frames().to_i64, 16, "set_max_pending_frames updates cap")
+
+  # 2. Block all sends after close_sent (RFC 6455 section 5.5.1)
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      match ln.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(2000)
+        match ws.accept_conn(peer)
+        when .ok(sc)
+          defer sc.close()
+          match sc.recv_message()
+          when .ok(f)
+            if f.opcode == WsOpcode.close
+              _ = sc.send_close(1000, "ack")
+            end
+          when .err(_)
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port}/post-close", 2000)
+    when .ok(c)
+      defer c.close()
+      t.assert(result.is_ok(c.send_close(1000, "done")), "valid send_close succeeds")
+      t.assert(c.close_sent, "send_close sets close_sent == true")
+      t.assert(result.is_err(c.send_text("after-close")), "send_text blocked after close_sent")
+      t.assert(result.is_err(c.send_binary("bin".slice(0, 3))), "send_binary blocked after close_sent")
+      t.assert(result.is_err(c.send_fragment_start(WsOpcode.text, "a".slice(0, 1))), "send_fragment_start blocked after close_sent")
+      t.assert(result.is_err(c.send_ping("p".slice(0, 1))), "send_ping blocked after close_sent")
+      t.assert(result.is_err(c.send_pong("p".slice(0, 1))), "send_pong blocked after close_sent")
+      t.assert(result.is_err(c.send_close(1000, "twice")), "second send_close blocked after close_sent")
+      t.assert(result.is_err(c.send_frame(WsOpcode.text, "raw".slice(0, 3), true)), "send_frame blocked after close_sent")
+      # Can still receive server's close reply cleanly
+      match c.recv_message()
+      when .ok(cf)
+        t.assert(cf.opcode == WsOpcode.close, "peer close reply still receivable after close_sent")
+      when .err(e)
+        t.fail("recv close reply err: #{e}")
+      end
+    when .err(e)
+      t.fail("post-close connect err: #{e}")
+    end
+    _ = srv.join()
+  when .err(e)
+    t.fail("post-close listen err: #{e}")
+  end
+
+  # 3. ping_roundtrip bounds pending_frames count even for 0-byte frames
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln2)
+    defer ln2.close()
+    port2 = ln2.local_port()
+    srv2 = thread.spawn(fn() -> Void do
+      # Connection 1: send 5 zero-byte text frames before Pong (exceeds client cap of 3)
+      match ln2.accept()
+      when .ok(p1)
+        _ = p1.set_timeout_ms(2000)
+        match ws.accept_conn(p1)
+        when .ok(sc1)
+          defer sc1.close()
+          match sc1.recv_raw_frame()
+          when .ok(pf)
+            zi: I64 = 0
+            while zi < 5
+              _ = sc1.send_text("")
+              zi += 1
+            end
+            _ = sc1.send_pong(pf.payload.as_slice)
+          when .err(_)
+          end
+        when .err(_)
+          p1.close()
+        end
+      when .err(_)
+      end
+      # Connection 2: send 3 zero-byte frames before Pong (fits exact cap of 3)
+      match ln2.accept()
+      when .ok(p2)
+        _ = p2.set_timeout_ms(2000)
+        match ws.accept_conn(p2)
+        when .ok(sc2)
+          defer sc2.close()
+          match sc2.recv_raw_frame()
+          when .ok(pf)
+            _ = sc2.send_text("")
+            _ = sc2.send_text("")
+            _ = sc2.send_text("")
+            _ = sc2.send_pong(pf.payload.as_slice)
+          when .err(_)
+          end
+        when .err(_)
+          p2.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/zero-over", 2000)
+    when .ok(c1)
+      defer c1.close()
+      c1.set_max_pending_frames(3)
+      t.assert(result.is_err(c1.ping_roundtrip(101)), "ping_roundtrip rejects 0-byte frames exceeding max_pending_frames")
+    when .err(e)
+      t.fail("zero-over connect err: #{e}")
+    end
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/zero-ok", 2000)
+    when .ok(c2)
+      defer c2.close()
+      c2.set_max_pending_frames(3)
+      t.assert(result.is_ok(c2.ping_roundtrip(202)), "ping_roundtrip accepts 0-byte frames within max_pending_frames")
+      di: I64 = 0
+      while di < 3
+        match c2.recv_message()
+        when .ok(f)
+          t.assert(f.opcode == WsOpcode.text and f.payload.len == 0, "buffered 0-byte frame delivered")
+        when .err(e)
+          t.fail("drain buffered 0-byte frame err: #{e}")
+        end
+        di += 1
+      end
+    when .err(e)
+      t.fail("zero-ok connect err: #{e}")
+    end
+    _ = srv2.join()
+  when .err(e)
+    t.fail("zero-cap listen err: #{e}")
+  end
+end
+
+def test_issue40_deflate_params_recv_stream_and_mid_fragment_close() -> Void
+  # 1. Strict RFC 7692 section 7.1 permessage-deflate offer & negotiation validation
+  t.assert(ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits=15; server_max_window_bits=15"), "valid offer with max_window_bits=15")
+  t.assert(ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits=\"12\"; server_max_window_bits=\"8\""), "valid offer with quoted max_window_bits")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; unknown_param"), "reject unknown deflate offer param")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; unknown_param=1"), "reject unknown deflate offer param with value")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; client_no_context_takeover; client_no_context_takeover"), "reject duplicate client_no_context_takeover")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_no_context_takeover; server_no_context_takeover"), "reject duplicate server_no_context_takeover")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_max_window_bits=15; server_max_window_bits=12"), "reject duplicate server_max_window_bits")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits; client_max_window_bits=15"), "reject duplicate client_max_window_bits")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_no_context_takeover=1"), "reject value on server_no_context_takeover")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; client_no_context_takeover=true"), "reject value on client_no_context_takeover")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_max_window_bits"), "reject bare server_max_window_bits without value")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_max_window_bits=7"), "reject server_max_window_bits < 8")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_max_window_bits=16"), "reject server_max_window_bits > 15")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; server_max_window_bits=08"), "reject leading zero in server_max_window_bits")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits=7"), "reject client_max_window_bits < 8")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits=16"), "reject client_max_window_bits > 15")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits="), "reject empty client_max_window_bits value")
+  t.assert(!ws.offer_has_permessage_deflate("permessage-deflate;"), "reject trailing semicolon in offer")
+  t.assert(ws.offer_has_permessage_deflate("permessage-deflate; bad=1, permessage-deflate; client_no_context_takeover"), "accept valid fallback deflate offer")
+
+  t.assert_eq_str(ws.negotiate_deflate_extension("permessage-deflate; unknown=1"), "", "negotiate declines unknown param")
+  t.assert_eq_str(ws.negotiate_deflate_extension("permessage-deflate; server_max_window_bits=16"), "", "negotiate declines invalid window bits")
+  t.assert_eq_str(ws.negotiate_deflate_extension("permessage-deflate; server_max_window_bits=10"), "", "negotiate declines unsupported server_max_window_bits < 15")
+  t.assert_eq_str(ws.negotiate_deflate_extension("permessage-deflate; server_max_window_bits=15"), ws.ws_deflate_ext + "; server_max_window_bits=15", "negotiate echoes server_max_window_bits=15")
+  t.assert_eq_str(ws.negotiate_deflate_extension("permessage-deflate; server_max_window_bits=10, permessage-deflate"), ws.ws_deflate_ext, "negotiate falls back to valid second offer")
+
+  # 2. Strict RFC 7692 section 7.1 permessage-deflate response validation
+  k = "dGhlIHNhbXBsZSBub25jZQ=="
+  acc = ws.compute_accept_key(k)
+  resp_win15 = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; server_max_window_bits=15")
+  t.assert(result.is_ok(ws.parse_upgrade_response_details(resp_win15, k, "", true, true)), "accept response with server_max_window_bits=15")
+  resp_win8q = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; server_max_window_bits=\"8\"")
+  t.assert(result.is_ok(ws.parse_upgrade_response_details(resp_win8q, k, "", true, true)), "accept response with quoted server_max_window_bits=8")
+
+  resp_unk = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; unknown=1")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_unk, k, "", true, true)), "reject unknown param in deflate response")
+  resp_dup_p = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; server_no_context_takeover")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_dup_p, k, "", true, true)), "reject duplicate param in deflate response")
+  resp_val_ctx = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover=1")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_val_ctx, k, "", true, true)), "reject value on server_no_context_takeover in response")
+  resp_bad_swin = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; server_max_window_bits=16")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_bad_swin, k, "", true, true)), "reject server_max_window_bits=16 in response")
+  resp_bare_swin = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; server_max_window_bits")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_bare_swin, k, "", true, true)), "reject bare server_max_window_bits in response")
+  resp_bare_cwin = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; client_max_window_bits")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_bare_cwin, k, "", true, true)), "reject bare client_max_window_bits in response")
+  resp_unsol_cwin = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover; client_max_window_bits=15")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_unsol_cwin, k, "", true, true)), "reject unsolicited client_max_window_bits in response")
+  resp_dup_ext = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover, permessage-deflate; server_no_context_takeover")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_dup_ext, k, "", true, true)), "reject duplicate permessage-deflate element in response")
+  resp_trail_semi = ws.format_upgrade_response(acc, "", "permessage-deflate; server_no_context_takeover;")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_trail_semi, k, "", true, true)), "reject trailing semicolon in deflate response")
+
+  # 3. recv_stream_frame RSV1 decompression + UTF-8 validation over deflate loopback
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      # Conn 1: compressed valid text, compressed binary, then compressed invalid UTF-8 text
+      match ln.accept()
+      when .ok(p1)
+        _ = p1.set_timeout_ms(2000)
+        match ws.accept_conn_deflate(p1)
+        when .ok(sc1)
+          defer sc1.close()
+          _ = sc1.send_text("stream-deflate-hello-stream-deflate-hello")
+          bdata: Array[U8] = [0x01.to_u8, 0x02.to_u8, 0x03.to_u8, 0xFF.to_u8]
+          _ = sc1.send_binary(bdata.as_slice)
+          bad_raw: Array[U8] = [0xFF.to_u8, 0xFE.to_u8, 0x80.to_u8]
+          bad_comp = ws.deflate_compress_message(bad_raw.as_slice)
+          _ = sc1.send_frame_rsv(WsOpcode.text, bad_comp.as_slice, true, ws.ws_rsv1)
+        when .err(_)
+          p1.close()
+        end
+      when .err(_)
+      end
+      # Conn 2: compressed fragmented start frame (RSV1 + fin=false) rejected by recv_stream_frame
+      match ln.accept()
+      when .ok(p2)
+        _ = p2.set_timeout_ms(2000)
+        match ws.accept_conn_deflate(p2)
+        when .ok(sc2)
+          defer sc2.close()
+          part = ws.deflate_compress_message("hello".slice(0, 5))
+          _ = sc2.send_frame_rsv(WsOpcode.text, part.as_slice, false, ws.ws_rsv1)
+        when .err(_)
+          p2.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_deflate("ws://127.0.0.1:#{port}/sdef1", 2000)
+    when .ok(c1)
+      defer c1.close()
+      match c1.recv_stream_frame()
+      when .ok(ft)
+        t.assert(ft.is_compressed(), "recv_stream_frame preserves RSV1 flag")
+        t.assert_eq_str(ft.as_text(), "stream-deflate-hello-stream-deflate-hello", "recv_stream_frame inflates compressed text")
+      when .err(e)
+        t.fail("recv_stream_frame compressed text err: #{e}")
+      end
+      match c1.recv_stream_frame()
+      when .ok(fb)
+        t.assert(fb.opcode == WsOpcode.bin and fb.payload.len == 4 and fb.payload[3] == 0xFF, "recv_stream_frame inflates compressed binary")
+      when .err(e)
+        t.fail("recv_stream_frame compressed bin err: #{e}")
+      end
+      t.assert(result.is_err(c1.recv_stream_frame()), "recv_stream_frame rejects compressed text with invalid UTF-8")
+    when .err(e)
+      t.fail("sdef1 connect err: #{e}")
+    end
+
+    match ws.connect_deflate("ws://127.0.0.1:#{port}/sdef2", 2000)
+    when .ok(c2)
+      defer c2.close()
+      t.assert(result.is_err(c2.recv_stream_frame()), "recv_stream_frame rejects compressed non-final fragment")
+    when .err(e)
+      t.fail("sdef2 connect err: #{e}")
+    end
+    _ = srv.join()
+  when .err(e)
+    t.fail("sdef listen err: #{e}")
+  end
+
+  # 4. recv_stream_frame plain UTF-8 validation & split-UTF8 fragment allowance + mid-fragment close validation in recv_frame_limited
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln2)
+    defer ln2.close()
+    port2 = ln2.local_port()
+    srv2 = thread.spawn(fn() -> Void do
+      # Conn 1: split multi-byte UTF-8 ('€' = E2 82 AC) across fragments, then invalid unfragmented UTF-8 text
+      match ln2.accept()
+      when .ok(p1)
+        _ = p1.set_timeout_ms(2000)
+        match ws.accept_conn(p1)
+        when .ok(sc1)
+          defer sc1.close()
+          f1_bytes: Array[U8] = [0xE2.to_u8]
+          f2_bytes: Array[U8] = [0x82.to_u8, 0xAC.to_u8]
+          _ = sc1.send_fragment_start(WsOpcode.text, f1_bytes.as_slice)
+          _ = sc1.send_fragment_end(f2_bytes.as_slice)
+          bad_txt: Array[U8] = [0xFF.to_u8]
+          _ = sc1.send_frame(WsOpcode.text, bad_txt.as_slice, true)
+        when .err(_)
+          p1.close()
+        end
+      when .err(_)
+      end
+      # Conn 2: mid-fragment close with invalid code 1005 -> recv_frame must reject
+      match ln2.accept()
+      when .ok(p2)
+        _ = p2.set_timeout_ms(2000)
+        match ws.accept_conn(p2)
+        when .ok(sc2)
+          defer sc2.close()
+          _ = sc2.send_fragment_start(WsOpcode.text, "part1".slice(0, 5))
+          bad_cls: Array[U8] = [0x03.to_u8, 0xED.to_u8, 'n', 'o']
+          _ = sc2.send_frame(WsOpcode.close, bad_cls.as_slice, true)
+        when .err(_)
+          p2.close()
+        end
+      when .err(_)
+      end
+      # Conn 3: mid-fragment close with invalid UTF-8 reason -> recv_frame must reject
+      match ln2.accept()
+      when .ok(p3)
+        _ = p3.set_timeout_ms(2000)
+        match ws.accept_conn(p3)
+        when .ok(sc3)
+          defer sc3.close()
+          _ = sc3.send_fragment_start(WsOpcode.text, "part1".slice(0, 5))
+          bad_reason_cls: Array[U8] = [0x03.to_u8, 0xE8.to_u8, 0xFF.to_u8]
+          _ = sc3.send_frame(WsOpcode.close, bad_reason_cls.as_slice, true)
+        when .err(_)
+          p3.close()
+        end
+      when .err(_)
+      end
+      # Conn 4: mid-fragment valid close 1000 -> recv_frame returns Ok and marks close_received
+      match ln2.accept()
+      when .ok(p4)
+        _ = p4.set_timeout_ms(2000)
+        match ws.accept_conn(p4)
+        when .ok(sc4)
+          defer sc4.close()
+          _ = sc4.send_fragment_start(WsOpcode.text, "part1".slice(0, 5))
+          _ = sc4.send_close(1000, "mid-close")
+        when .err(_)
+          p4.close()
+        end
+      when .err(_)
+      end
+      # Conn 5: standalone invalid close code 1005 -> recv_frame must reject
+      match ln2.accept()
+      when .ok(p5)
+        _ = p5.set_timeout_ms(2000)
+        match ws.accept_conn(p5)
+        when .ok(sc5)
+          defer sc5.close()
+          bad_cls: Array[U8] = [0x03.to_u8, 0xED.to_u8]
+          _ = sc5.send_frame(WsOpcode.close, bad_cls.as_slice, true)
+        when .err(_)
+          p5.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/utf1", 2000)
+    when .ok(c1)
+      defer c1.close()
+      t.assert(result.is_ok(c1.recv_stream_frame()), "recv_stream_frame allows non-final split UTF-8 fragment")
+      t.assert(result.is_ok(c1.recv_stream_frame()), "recv_stream_frame allows continuation split UTF-8 fragment")
+      t.assert(result.is_err(c1.recv_stream_frame()), "recv_stream_frame rejects unfragmented invalid UTF-8 text")
+    when .err(e)
+      t.fail("utf1 connect err: #{e}")
+    end
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/mid1", 2000)
+    when .ok(c2)
+      defer c2.close()
+      t.assert(result.is_err(c2.recv_frame()), "recv_frame rejects mid-fragment invalid close code 1005")
+    when .err(e)
+      t.fail("mid1 connect err: #{e}")
+    end
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/mid2", 2000)
+    when .ok(c3)
+      defer c3.close()
+      t.assert(result.is_err(c3.recv_frame()), "recv_frame rejects mid-fragment close with invalid UTF-8 reason")
+    when .err(e)
+      t.fail("mid2 connect err: #{e}")
+    end
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/mid3", 2000)
+    when .ok(c4)
+      defer c4.close()
+      match c4.recv_frame()
+      when .ok(f)
+        t.assert(f.opcode == WsOpcode.close, "recv_frame returns valid mid-fragment close")
+        t.assert(c4.close_received, "recv_frame sets close_received on valid mid-fragment close")
+      when .err(e)
+        t.fail("mid3 recv_frame err: #{e}")
+      end
+    when .err(e)
+      t.fail("mid3 connect err: #{e}")
+    end
+
+    match ws.connect_url("ws://127.0.0.1:#{port2}/cls1", 2000)
+    when .ok(c5)
+      defer c5.close()
+      t.assert(result.is_err(c5.recv_frame()), "recv_frame rejects standalone invalid close code 1005")
+    when .err(e)
+      t.fail("cls1 connect err: #{e}")
+    end
+    _ = srv2.join()
+  when .err(e)
+    t.fail("mid-close listen err: #{e}")
   end
 end

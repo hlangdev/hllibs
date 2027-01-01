@@ -2061,6 +2061,8 @@ def sz_parse_pack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, Stri
   end
   si.pack_pos = ppos_opt
   num_ps = sz_rd_num_usize(r, sz_max_pack_streams, "num_pack_streams")?
+  saw_size = false
+  saw_crc = false
   while true
     id_opt = sz_rd_u8(r)
     if id_opt == nil
@@ -2070,6 +2072,13 @@ def sz_parse_pack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, Stri
     if id == sz_id_end
       break
     elsif id == sz_id_size
+      if saw_size
+        return Result[Bool, String].err("duplicate kSize in 7z kPackInfo")
+      end
+      if saw_crc
+        return Result[Bool, String].err("kSize after kCRC in 7z kPackInfo")
+      end
+      saw_size = true
       si.pack_sizes = Array[U64].new()
       i: Usize = 0
       while i < num_ps
@@ -2081,6 +2090,10 @@ def sz_parse_pack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, Stri
         i += 1
       end
     elsif id == sz_id_crc
+      if saw_crc
+        return Result[Bool, String].err("duplicate kCRC in 7z kPackInfo")
+      end
+      saw_crc = true
       dig = sz_read_digests(r, num_ps)?
       si.pack_has_crc = dig.defined
       si.pack_crcs = dig.values
@@ -2172,6 +2185,7 @@ def sz_parse_unpack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, St
     fj += 1
   end
 
+  saw_crc = false
   while true
     nid_opt = sz_rd_u8(r)
     if nid_opt == nil
@@ -2181,6 +2195,10 @@ def sz_parse_unpack_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool, St
     if nid == sz_id_end
       break
     elsif nid == sz_id_crc
+      if saw_crc
+        return Result[Bool, String].err("duplicate kCRC in 7z kUnPackInfo")
+      end
+      saw_crc = true
       dig = sz_read_digests(r, num_folders)?
       fk: Usize = 0
       while fk < num_folders
@@ -2204,6 +2222,9 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
     i += 1
   end
 
+  saw_num_unpack = false
+  saw_size = false
+  saw_crc = false
   while true
     id_opt = sz_rd_u8(r)
     if id_opt == nil
@@ -2213,6 +2234,13 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
     if id == sz_id_end
       break
     elsif id == sz_id_num_unpack_stream
+      if saw_num_unpack
+        return Result[Bool, String].err("duplicate kNumUnPackStream in 7z kSubStreamsInfo")
+      end
+      if saw_size or saw_crc
+        return Result[Bool, String].err("kNumUnPackStream out of order in 7z kSubStreamsInfo")
+      end
+      saw_num_unpack = true
       fi: Usize = 0
       while fi < nf
         nu = sz_rd_num_usize(r, sz_max_entries, "num_unpack_stream")?
@@ -2224,6 +2252,13 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
         fi += 1
       end
     elsif id == sz_id_size
+      if saw_size
+        return Result[Bool, String].err("duplicate kSize in 7z kSubStreamsInfo")
+      end
+      if saw_crc
+        return Result[Bool, String].err("kSize after kCRC in 7z kSubStreamsInfo")
+      end
+      saw_size = true
       fi: Usize = 0
       while fi < nf
         nu = num_unpack_streams[fi]
@@ -2248,6 +2283,10 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
         fi += 1
       end
     elsif id == sz_id_crc
+      if saw_crc
+        return Result[Bool, String].err("duplicate kCRC in 7z kSubStreamsInfo")
+      end
+      saw_crc = true
       num_digests: Usize = 0
       fi: Usize = 0
       while fi < nf
@@ -2287,7 +2326,7 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
     end
   end
 
-  # Fill defaults for folders where kSize or kCRC was omitted.
+  # Fill defaults for folders where kSize or kCRC was omitted, and validate counts.
   fk: Usize = 0
   while fk < nf
     f = si.folders[fk]
@@ -2297,6 +2336,9 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
       end
       f.stream_sizes.push(f.unpack_size)
     end
+    if f.stream_sizes.len != f.num_unpack_streams
+      return Result[Bool, String].err("7z substream size count mismatch")
+    end
     if f.stream_has_crc.len == 0
       si_idx: Usize = 0
       while si_idx < f.num_unpack_streams
@@ -2304,6 +2346,9 @@ def sz_parse_substreams_info(r: Ptr[SzReader], si: SzStreamsInfo) -> Result[Bool
         f.stream_crcs.push(f.crc)
         si_idx += 1
       end
+    end
+    if f.stream_has_crc.len != f.num_unpack_streams or f.stream_crcs.len != f.num_unpack_streams
+      return Result[Bool, String].err("7z substream CRC count mismatch")
     end
     fk += 1
   end
@@ -2324,14 +2369,23 @@ def sz_parse_streams_info(r: Ptr[SzReader]) -> Result[SzStreamsInfo, String]
     if id == sz_id_end
       break
     elsif id == sz_id_pack_info
+      if saw_pack or saw_unpack or saw_sub
+        return Result[SzStreamsInfo, String].err("duplicate or out-of-order kPackInfo in 7z header")
+      end
       _ = sz_parse_pack_info(r, si)?
       saw_pack = true
     elsif id == sz_id_unpack_info
+      if saw_unpack or saw_sub
+        return Result[SzStreamsInfo, String].err("duplicate or out-of-order kUnPackInfo in 7z header")
+      end
       _ = sz_parse_unpack_info(r, si)?
       saw_unpack = true
     elsif id == sz_id_substreams_info
       if !saw_unpack
         return Result[SzStreamsInfo, String].err("kSubStreamsInfo before kUnPackInfo in 7z header")
+      end
+      if saw_sub
+        return Result[SzStreamsInfo, String].err("duplicate kSubStreamsInfo in 7z header")
       end
       _ = sz_parse_substreams_info(r, si)?
       saw_sub = true
@@ -2372,6 +2426,7 @@ def sz_parse_files_info(r: Ptr[SzReader]) -> Result[Array[SzFileRec], String]
   empty_files = Array[Bool].new()
   has_empty_streams = false
   has_empty_files = false
+  has_anti = false
 
   while true
     id_opt = sz_rd_u8(r)
@@ -2390,11 +2445,17 @@ def sz_parse_files_info(r: Ptr[SzReader]) -> Result[Array[SzFileRec], String]
     r.*.pos += psize
 
     if id == sz_id_empty_stream
+      if has_empty_streams
+        return Result[Array[SzFileRec], String].err("duplicate kEmptyStream in 7z kFilesInfo")
+      end
       empty_streams = sz_rd_bitvector(&sub, num_files)?
       has_empty_streams = true
     elsif id == sz_id_empty_file
       if !has_empty_streams
         return Result[Array[SzFileRec], String].err("kEmptyFile before kEmptyStream in 7z header")
+      end
+      if has_empty_files
+        return Result[Array[SzFileRec], String].err("duplicate kEmptyFile in 7z kFilesInfo")
       end
       num_es: Usize = 0
       ei: Usize = 0
@@ -2410,6 +2471,10 @@ def sz_parse_files_info(r: Ptr[SzReader]) -> Result[Array[SzFileRec], String]
       if !has_empty_streams
         return Result[Array[SzFileRec], String].err("kAnti before kEmptyStream in 7z header")
       end
+      if has_anti
+        return Result[Array[SzFileRec], String].err("duplicate kAnti in 7z kFilesInfo")
+      end
+      has_anti = true
       num_es: Usize = 0
       ei: Usize = 0
       while ei < num_files
@@ -2481,6 +2546,9 @@ def sz_parse_files_info(r: Ptr[SzReader]) -> Result[Array[SzFileRec], String]
       if empty_streams[k]
         files[k].is_empty_stream = true
         if has_empty_files
+          if es_idx >= empty_files.len
+            return Result[Array[SzFileRec], String].err("7z kEmptyFile length mismatch")
+          end
           files[k].is_dir = !empty_files[es_idx]
         else
           files[k].is_dir = true
@@ -2489,12 +2557,15 @@ def sz_parse_files_info(r: Ptr[SzReader]) -> Result[Array[SzFileRec], String]
       end
       k += 1
     end
+    if has_empty_files and es_idx != empty_files.len
+      return Result[Array[SzFileRec], String].err("7z kEmptyFile length mismatch")
+    end
   end
 
   Result[Array[SzFileRec], String].ok(files)
 end
 
-def sz_decode_folder(archive: Slice[U8], pack_off: Usize, pack_sz: Usize, f: SzFolder, max_unpack: Usize) -> Result[Slice[U8], String]
+def sz_decode_folder(archive: Slice[U8], pack_off: Usize, pack_sz: Usize, f: SzFolder, max_unpack: Usize, has_pack_crc: Bool = false, pack_crc: U32 = 0) -> Result[Slice[U8], String]
   if pack_off > archive.len or pack_sz > archive.len - pack_off
     return Result[Slice[U8], String].err("7z folder packed data out of bounds")
   end
@@ -2502,7 +2573,16 @@ def sz_decode_folder(archive: Slice[U8], pack_off: Usize, pack_sz: Usize, f: SzF
     return Result[Slice[U8], String].err("7z folder unpacked size exceeds limit (#{f.unpack_size} > #{max_unpack})")
   end
   usz = f.unpack_size.to_usize
-  comp_sl = archive.slice(pack_off, pack_off + pack_sz)
+  comp_sl = "".slice(0, 0)
+  if pack_sz > 0
+    comp_sl = archive.slice(pack_off, pack_off + pack_sz)
+  end
+  if has_pack_crc
+    got_pack_crc = crc32.checksum(comp_sl)
+    if got_pack_crc != pack_crc
+      return Result[Slice[U8], String].err("7z pack stream CRC-32 mismatch")
+    end
+  end
 
   if usz == 0
     if f.method == sz_method_copy and pack_sz != 0
@@ -2588,7 +2668,12 @@ def sz_parse_header_bytes(archive: Slice[U8], hdr_sl: Slice[U8], max_header: Usi
     if pack_sz_u64 > (archive.len - pack_off).to_u64
       return Result[SzHeader, String].err("7z encoded header size out of bounds")
     end
-    dec_hdr = sz_decode_folder(archive, pack_off, pack_sz_u64.to_usize, si.folders[0], max_header)?
+    has_pcrc = si.pack_has_crc.len > 0 and si.pack_crcs.len > 0 and si.pack_has_crc[0]
+    pcrc: U32 = 0
+    if has_pcrc
+      pcrc = si.pack_crcs[0]
+    end
+    dec_hdr = sz_decode_folder(archive, pack_off, pack_sz_u64.to_usize, si.folders[0], max_header, has_pcrc, pcrc)?
     defer sz_free_slice_opt(dec_hdr)
     return sz_parse_header_bytes(archive, dec_hdr, max_header, depth + 1)
   elsif top_id != sz_id_header
@@ -2838,7 +2923,12 @@ def sz_extract_all_internal(src: Slice[U8], max_unpack_bytes: Usize, check_paths
   while fj < hdr.streams.folders.len
     f = hdr.streams.folders[fj]
     pack_sz = hdr.streams.pack_sizes[fj].to_usize
-    fres = sz_decode_folder(src, pack_off, pack_sz, f, max_unpack_bytes)
+    has_pcrc = fj < hdr.streams.pack_has_crc.len and fj < hdr.streams.pack_crcs.len and hdr.streams.pack_has_crc[fj]
+    pcrc: U32 = 0
+    if has_pcrc
+      pcrc = hdr.streams.pack_crcs[fj]
+    end
+    fres = sz_decode_folder(src, pack_off, pack_sz, f, max_unpack_bytes, has_pcrc, pcrc)
     match fres
     when .err(e)
       sz_free_items(items)

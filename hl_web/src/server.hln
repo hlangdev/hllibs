@@ -14,6 +14,152 @@ import "std/http" as http
 import "std/thread" as thread
 import "std/sync" as sync
 
+@[cfg(not(windows))]
+extern "C" def c_web_getsockname(fd: I32, addr: Ptr[U8], addrlen: Ptr[U32]) -> I32 = "getsockname"
+
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_web_win_getsockname(s: Usize, addr: Ptr[U8], addrlen: Ptr[I32]) -> I32 = "getsockname"
+
+@[cfg(macos)]
+priv def web_af_inet6() -> U16
+  30
+end
+
+@[cfg(freebsd)]
+priv def web_af_inet6() -> U16
+  28
+end
+
+@[cfg(windows)]
+priv def web_af_inet6() -> U16
+  23
+end
+
+@[cfg(all(not(windows), not(macos), not(freebsd)))]
+priv def web_af_inet6() -> U16
+  10
+end
+
+@[cfg(any(macos, freebsd))]
+priv def web_sockaddr_family(buf: Slice[U8]) -> U16
+  buf[1].to_u16
+end
+
+@[cfg(all(not(macos), not(freebsd)))]
+priv def web_sockaddr_family(buf: Slice[U8]) -> U16
+  buf[0].to_u16 | (buf[1].to_u16 << 8)
+end
+
+@[cfg(not(windows))]
+priv def web_getsockname_bytes(handle: I64, buf: Ptr[U8], cap: U32) -> U32
+  slen: U32 = cap
+  if c_web_getsockname(handle.to_i32, buf, &slen) != 0
+    return 0
+  end
+  slen
+end
+
+@[cfg(windows)]
+priv def web_getsockname_bytes(handle: I64, buf: Ptr[U8], cap: U32) -> U32
+  slen: I32 = cap.to_i32
+  if c_web_win_getsockname(handle.to_usize, buf, &slen) != 0 or slen < 0
+    return 0
+  end
+  slen.to_u32
+end
+
+priv def hex_nib_lower(n: U8) -> U8
+  if n < 10
+    return '0' + n
+  end
+  'a' + (n - 10)
+end
+
+priv def format_u16_hex_compact(v: U16) -> String
+  if v == 0
+    return "0"
+  end
+  out = Array[U8].new()
+  started = false
+  shift: I32 = 12
+  while shift >= 0
+    nib = ((v >> shift.to_u16) & 0x0F).to_u8
+    if nib != 0 or started
+      out.push(hex_nib_lower(nib))
+      started = true
+    end
+    shift -= 4
+  end
+  out.as_slice.to_string
+end
+
+priv def derive_listener_wake_host(listener: net.TcpListener) -> String
+  h = listener.raw_handle()
+  if h < 0
+    return "127.0.0.1"
+  end
+  res = "127.0.0.1"
+  with_arena(256) do |a|
+    buf = a.alloc_slice[U8](128)
+    zi: Usize = 0
+    while zi < 128
+      buf[zi] = 0
+      zi += 1
+    end
+    slen = web_getsockname_bytes(h, buf.ptr, 128)
+    if slen >= 8
+      fam = web_sockaddr_family(buf)
+      if fam == web_af_inet6()
+        if slen >= 24
+          all_zero = true
+          is_loopback = true
+          i: Usize = 0
+          while i < 16
+            b = buf[8 + i]
+            if b != 0
+              all_zero = false
+            end
+            if i < 15
+              if b != 0
+                is_loopback = false
+              end
+            elsif b != 1
+              is_loopback = false
+            end
+            i += 1
+          end
+          if all_zero or is_loopback
+            res = "::1"
+          else
+            groups = Array[String].new()
+            gi: Usize = 0
+            while gi < 8
+              gval = (buf[8 + gi * 2].to_u16 << 8) | buf[8 + gi * 2 + 1].to_u16
+              groups.push(format_u16_hex_compact(gval))
+              gi += 1
+            end
+            res = str.join(groups, ":")
+          end
+        else
+          res = "::1"
+        end
+      elsif fam == 2
+        b0 = buf[4]
+        b1 = buf[5]
+        b2 = buf[6]
+        b3 = buf[7]
+        if b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0
+          res = "127.0.0.1"
+        else
+          res = "#{b0}.#{b1}.#{b2}.#{b3}"
+        end
+      end
+    end
+  end
+  res
+end
+
 # ---------------------------------------------------------------------------
 # Server Configuration & Lifecycle Handle
 # ---------------------------------------------------------------------------
@@ -293,12 +439,12 @@ class BufferedConnReader
     end
 
     req_parts = str.split(lines[0], ' ')
+    if req_parts.len != 3
+      return WireReadResult.http_err(400, "malformed HTTP request line")
+    end
     method = req_parts[0]
     target = req_parts[1]
-    http_ver = "HTTP/1.1"
-    if req_parts.len == 3
-      http_ver = str.to_upper(req_parts[2])
-    end
+    http_ver = str.to_upper(req_parts[2])
 
     req_path = target
     req_query = ""
@@ -600,7 +746,7 @@ def serve_conn_dispatch(
       wants_close = header_has_token(req_conn, "close")
       wants_ka = header_has_token(req_conn, "keep-alive")
       keep_alive = !wants_close
-      if wreq.http_version == "HTTP/1.0"
+      if wreq.http_version != "HTTP/1.1"
         keep_alive = wants_ka and !wants_close
       end
       if handled + 1 >= max_reqs
@@ -733,9 +879,11 @@ def serve_listener_pool(
 
   port = listener.local_port()
   wh = wake_host
-  if wh.len == 0 or wh == "0.0.0.0"
+  if wh.len == 0
+    wh = derive_listener_wake_host(listener)
+  elsif wh == "0.0.0.0"
     wh = "127.0.0.1"
-  elsif wh == "::"
+  elsif wh == "::" or wh == "[::]"
     wh = "::1"
   end
   if port > 0

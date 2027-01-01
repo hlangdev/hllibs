@@ -1763,3 +1763,319 @@ def test_serve_conn_hardening_chunk_amp_multipart_path_norm_and_cookies() -> Voi
   t.assert_eq_str(web.format_set_cookie(web.default_cookie("bad(name", "v")), "", "format_set_cookie rejects '(' in name")
   t.assert(str.starts_with(web.format_set_cookie(web.default_cookie("sess_1.a~!", "v")), "sess_1.a~!=v;"), "format_set_cookie accepts RFC 6265 token name")
 end
+
+def test_issue41_status_reason_http09_serve_conn_errors_and_gzip_etag() -> Void
+  # 1. status_reason returns accurate reasons for standard codes and never falls back to "OK"
+  t.assert_eq_str(web.status_reason(408), "Request Timeout", "408 reason")
+  t.assert_eq_str(web.status_reason(418), "I'm a Teapot", "418 reason")
+  t.assert_eq_str(web.status_reason(451), "Unavailable For Legal Reasons", "451 reason")
+  t.assert_eq_str(web.status_reason(501), "Not Implemented", "501 reason")
+  t.assert_eq_str(web.status_reason(504), "Gateway Timeout", "504 reason")
+  t.assert_eq_str(web.status_reason(100), "Continue", "100 reason")
+  t.assert_eq_str(web.status_reason(410), "Gone", "410 reason")
+  t.assert_eq_str(web.status_reason(505), "HTTP Version Not Supported", "505 reason")
+  t.assert(web.status_reason(499) != "OK", "unlisted 499 does not return OK")
+  t.assert(web.status_reason(599) != "OK", "unlisted 599 does not return OK")
+  t.assert_eq_str(web.status_reason(599), "Unknown", "unlisted 599 returns Unknown")
+  r418 = web.WebResponse.new(418, "teapot")
+  t.assert_eq_str(r418.reason, "I'm a Teapot", "WebResponse uses accurate status_reason")
+
+  # 2. BufferedConnReader rejects 2-token HTTP/0.9-style request lines with 400 (not upgraded to HTTP/1.1)
+  # 3. App.serve_conn writes HTTP 400 / 413 error responses before returning on .http_err
+  app = web.App.new()
+  app.get("/ping", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("pong")
+  end)
+  app.post("/upload", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("ok:" + ctx.body())
+  end)
+
+  cfg = web.ServerConfig {
+    max_workers: 1,
+    read_timeout_ms: 2000,
+    write_timeout_ms: 2000,
+    keep_alive_max: 4,
+    max_header_bytes: 256,
+    max_body_bytes: 16,
+  }
+
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    err_400_cnt = AtomicCounter.new()
+    err_413_cnt = AtomicCounter.new()
+    ok_after_1_cnt = AtomicCounter.new()
+    srv = thread.spawn(fn() -> Void do
+      # Conn 1: serve_conn_with_config on 2-token HTTP/0.9 request line
+      match ln.accept()
+      when .ok(c1)
+        _ = web.serve_conn_with_config(app, c1, cfg, nil)
+        c1.close()
+      when .err(_)
+      end
+      # Conn 2: App.serve_conn on 2-token HTTP/0.9 request line -> writes 400 and returns Err
+      match ln.accept()
+      when .ok(c2)
+        if result.is_err(app.serve_conn(c2, 4, 2000, 256, 16))
+          _ = err_400_cnt.inc()
+        end
+        c2.close()
+      when .err(_)
+      end
+      # Conn 3: App.serve_conn on oversized body -> writes 413 and returns Err
+      match ln.accept()
+      when .ok(c3)
+        if result.is_err(app.serve_conn(c3, 4, 2000, 256, 16))
+          _ = err_413_cnt.inc()
+        end
+        c3.close()
+      when .err(_)
+      end
+      # Conn 4: App.serve_conn valid 1st request followed by malformed 2nd request -> writes 200 then 400 and returns Ok(1)
+      match ln.accept()
+      when .ok(c4)
+        res4 = app.serve_conn(c4, 4, 2000, 256, 16)
+        match res4
+        when .ok(n)
+          if n == 1
+            _ = ok_after_1_cnt.inc()
+          end
+        when .err(_)
+        end
+        c4.close()
+      when .err(_)
+      end
+    end)
+
+    # Conn 1: 2-token HTTP/0.9 rejected with 400 in serve_conn_with_config
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s1)
+      defer s1.close()
+      _ = s1.write_str("GET /ping\r\nHost: 127.0.0.1\r\n\r\n")
+      raw1 = read_all_from_stream(s1)
+      t.assert(str.contains(raw1, "HTTP/1.1 400 Bad Request"), "serve_conn_with_config rejects 2-token HTTP/0.9 request line with 400")
+      t.assert(!str.contains(raw1, "pong"), "HTTP/0.9 request line not dispatched to handler")
+    when .err(e)
+      t.fail("s1 connect: #{e}")
+    end
+
+    # Conn 2: App.serve_conn sends 400 on malformed request line
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s2)
+      defer s2.close()
+      _ = s2.write_str("GET /ping\r\n\r\n")
+      raw2 = read_all_from_stream(s2)
+      t.assert(str.contains(raw2, "HTTP/1.1 400 Bad Request"), "App.serve_conn sends HTTP 400 on malformed request")
+      t.assert(str.contains(raw2, "Connection: close\r\n"), "App.serve_conn 400 closes connection")
+    when .err(e)
+      t.fail("s2 connect: #{e}")
+    end
+
+    # Conn 3: App.serve_conn sends 413 on oversized body
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s3)
+      defer s3.close()
+      _ = s3.write_str("POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 24\r\n\r\n012345678901234567890123")
+      raw3 = read_all_from_stream(s3)
+      t.assert(str.contains(raw3, "HTTP/1.1 413 Payload Too Large"), "App.serve_conn sends HTTP 413 on oversized body")
+    when .err(e)
+      t.fail("s3 connect: #{e}")
+    end
+
+    # Conn 4: App.serve_conn serves 1st request then sends 400 on malformed 2nd pipelined request
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s4)
+      defer s4.close()
+      _ = s4.write_str("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /ping\r\n\r\n")
+      raw4 = read_all_from_stream(s4)
+      t.assert(str.contains(raw4, "HTTP/1.1 200 OK") and str.contains(raw4, "pong"), "1st keep-alive request served")
+      t.assert(str.contains(raw4, "HTTP/1.1 400 Bad Request"), "App.serve_conn sends HTTP 400 on malformed 2nd keep-alive request")
+    when .err(e)
+      t.fail("s4 connect: #{e}")
+    end
+
+    _ = srv.join()
+    t.assert_eq(err_400_cnt.get(), 1, "App.serve_conn returned Err on first-request 400")
+    t.assert_eq(err_413_cnt.get(), 1, "App.serve_conn returned Err on first-request 413")
+    t.assert_eq(ok_after_1_cnt.get(), 1, "App.serve_conn returned Ok(1) when 2nd request errored")
+  when .err(e)
+    t.fail("tcp_listen issue41: #{e}")
+  end
+
+  # 4. gzip_middleware weakens strong ETag to W/... (RFC 9110 ETag weakening)
+  big_body = str.repeat("gzip-etag-weakening-payload-check-", 30)
+  app_gz = web.App.new()
+  app_gz.use(web.gzip_middleware(web.GzipConfig { min_bytes: 64 }))
+  app_gz.get("/strong", fn(ctx: web.Context) -> web.WebResponse do
+    r = web.text(big_body)
+    r.set_header("ETag", "\"abc123\"")
+  end)
+  app_gz.get("/weak", fn(ctx: web.Context) -> web.WebResponse do
+    r = web.text(big_body)
+    r.set_header("ETag", "W/\"already-weak\"")
+  end)
+  app_gz.get("/small", fn(ctx: web.Context) -> web.WebResponse do
+    r = web.text("tiny")
+    r.set_header("ETag", "\"stay-strong\"")
+  end)
+  app_gz.get("/noetag", fn(ctx: web.Context) -> web.WebResponse do
+    web.text(big_body)
+  end)
+
+  req_s = web.make_request("GET", "/strong")
+  req_s.set_header("Accept-Encoding", "gzip")
+  resp_s = app_gz.handle_request(req_s)
+  t.assert_eq_str(resp_s.header("Content-Encoding") ?? "", "gzip", "strong ETag response compressed")
+  t.assert_eq_str(resp_s.header("ETag") ?? "", "W/\"abc123\"", "strong ETag weakened to W/ on gzip")
+
+  req_w = web.make_request("GET", "/weak")
+  req_w.set_header("Accept-Encoding", "gzip")
+  resp_w = app_gz.handle_request(req_w)
+  t.assert_eq_str(resp_w.header("Content-Encoding") ?? "", "gzip", "weak ETag response compressed")
+  t.assert_eq_str(resp_w.header("ETag") ?? "", "W/\"already-weak\"", "already-weak ETag not double-prefixed")
+
+  req_no_ae = web.make_request("GET", "/strong")
+  resp_no_ae = app_gz.handle_request(req_no_ae)
+  t.assert(resp_no_ae.header("Content-Encoding") == nil, "no Accept-Encoding skips gzip")
+  t.assert_eq_str(resp_no_ae.header("ETag") ?? "", "\"abc123\"", "uncompressed strong ETag preserved")
+
+  req_sm = web.make_request("GET", "/small")
+  req_sm.set_header("Accept-Encoding", "gzip")
+  resp_sm = app_gz.handle_request(req_sm)
+  t.assert(resp_sm.header("Content-Encoding") == nil, "small response skips gzip")
+  t.assert_eq_str(resp_sm.header("ETag") ?? "", "\"stay-strong\"", "uncompressed small strong ETag preserved")
+
+  req_ne = web.make_request("GET", "/noetag")
+  req_ne.set_header("Accept-Encoding", "gzip")
+  resp_ne = app_gz.handle_request(req_ne)
+  t.assert_eq_str(resp_ne.header("Content-Encoding") ?? "", "gzip", "no-ETag response compressed")
+  t.assert(resp_ne.header("ETag") == nil, "gzip does not fabricate ETag when absent")
+end
+
+def test_issue42_ipv6_wake_host_samesite_secure_and_qvalue_syntax() -> Void
+  # 1. IPv6-only listener derives "::1" wake_host and shuts down cleanly in serve_listener_threaded
+  app = web.App.new()
+  app.get("/v6", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("hello-v6")
+  end)
+  cfg = web.ServerConfig {
+    max_workers: 2,
+    read_timeout_ms: 2000,
+    write_timeout_ms: 2000,
+    keep_alive_max: 2,
+    max_header_bytes: 4096,
+    max_body_bytes: 4096,
+  }
+  match net.tcp_listen("::1", 0)
+  when .ok(ln6)
+    defer ln6.close()
+    port6 = ln6.local_port()
+    handle6 = web.ServerHandle.new()
+    srv6 = thread.spawn(fn() -> Void do
+      _ = web.serve_listener_threaded(app, ln6, cfg, handle6)
+    end)
+
+    match net.tcp_connect("::1", port6)
+    when .ok(c6)
+      defer c6.close()
+      _ = c6.write_str("GET /v6 HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n")
+      raw6 = read_all_from_stream(c6)
+      t.assert(str.contains(raw6, "HTTP/1.1 200 OK") and str.contains(raw6, "hello-v6"), "IPv6 listener served request")
+    when .err(e)
+      t.fail("IPv6 connect failed: #{e}")
+    end
+
+    t.assert_eq_str(handle6.wake_host, "::1", "serve_listener_threaded derived IPv6 ::1 wake_host")
+    t0 = time.monotonic_ms()
+    handle6.shutdown()
+    _ = srv6.join()
+    t.assert(time.monotonic_ms() - t0 < 2000, "IPv6 listener shut down promptly via ::1 wakeup")
+  when .err(_)
+    # IPv6 disabled in host kernel; skip only if ::1 bind unavailable.
+    t.assert(true, "IPv6 bind unavailable")
+  end
+
+  # 2. SameSite=None always includes Secure (both format_set_cookie and WebResponse.set_cookie)
+  c_none_nosec = web.Cookie {
+    name: "xsite",
+    value: "tok",
+    path: "/",
+    domain: "",
+    max_age: 0,
+    has_max_age: false,
+    http_only: true,
+    secure: false,
+    same_site: web.SameSite.none_s,
+  }
+  sc_fmt = web.format_set_cookie(c_none_nosec)
+  t.assert(str.contains(sc_fmt, "; Secure; SameSite=None"), "format_set_cookie adds Secure for SameSite=None")
+
+  c_none_sec = web.Cookie {
+    name: "xsite2",
+    value: "tok",
+    path: "/",
+    domain: "",
+    max_age: 0,
+    has_max_age: false,
+    http_only: true,
+    secure: true,
+    same_site: web.SameSite.none_s,
+  }
+  sc_fmt2 = web.format_set_cookie(c_none_sec)
+  t.assert(str.contains(sc_fmt2, "; Secure; SameSite=None"), "format_set_cookie keeps Secure for SameSite=None")
+  t.assert(!str.contains(sc_fmt2, "; Secure; Secure"), "format_set_cookie does not duplicate Secure")
+
+  c_lax_nosec = web.default_cookie("laxck", "1")
+  t.assert(!str.contains(web.format_set_cookie(c_lax_nosec), "; Secure"), "SameSite=Lax without secure stays non-Secure")
+
+  r_ck = web.text("ok")
+  _ = r_ck.set_cookie("a", "1", "/", true, false, "None", -1)
+  _ = r_ck.set_cookie("b", "2", "/", true, false, "none", -1)
+  _ = r_ck.set_cookie("c", "3", "/", true, true, "None", -1)
+  _ = r_ck.set_cookie("d", "4", "/", true, false, "Lax", -1)
+  cks = r_ck.headers_all("Set-Cookie")
+  t.assert_eq(cks.len.to_i64, 4, "4 cookies added")
+  t.assert(str.contains(cks[0], "; Secure; SameSite=None"), "set_cookie adds Secure for SameSite=None")
+  t.assert(str.contains(cks[1], "; Secure; SameSite=none"), "set_cookie adds Secure case-insensitively for SameSite=none")
+  t.assert(!str.contains(cks[2], "; Secure; Secure"), "set_cookie does not duplicate Secure")
+  t.assert(!str.contains(cks[3], "; Secure"), "set_cookie SameSite=Lax does not force Secure")
+
+  # 3. Strict RFC 9110 qvalue syntax in accepts_gzip and accepts
+  t.assert(web.accepts_gzip("gzip;q=1"), "q=1 valid")
+  t.assert(web.accepts_gzip("gzip;q=1.0"), "q=1.0 valid")
+  t.assert(web.accepts_gzip("gzip;q=1.00"), "q=1.00 valid")
+  t.assert(web.accepts_gzip("gzip;q=1.000"), "q=1.000 valid")
+  t.assert(web.accepts_gzip("gzip;q=0.5"), "q=0.5 valid")
+  t.assert(web.accepts_gzip("gzip;q=0.001"), "q=0.001 valid")
+  t.assert(!web.accepts_gzip("gzip;q=0"), "q=0 rejects")
+  t.assert(!web.accepts_gzip("gzip;q=0.000"), "q=0.000 rejects")
+
+  # Non-RFC qvalue forms must be rejected
+  t.assert(!web.accepts_gzip("gzip;q=.5"), "leading-dot .5 rejected")
+  t.assert(!web.accepts_gzip("gzip;q=1."), "trailing-dot 1. rejected")
+  t.assert(!web.accepts_gzip("gzip;q=0."), "trailing-dot 0. rejected")
+  t.assert(!web.accepts_gzip("gzip;q=0.1234"), "4 fractional digits rejected")
+  t.assert(!web.accepts_gzip("gzip;q=0.0000001"), "7 fractional digits rejected")
+  t.assert(!web.accepts_gzip("gzip;q=1.0000"), "1.0000 rejected")
+  t.assert(!web.accepts_gzip("gzip;q=1.0000001"), "1.0000001 rejected (no truncation to 1.0)")
+  t.assert(!web.accepts_gzip("gzip;q=1.001"), "1.001 rejected")
+  t.assert(!web.accepts_gzip("gzip;q=01"), "leading-zero 01 rejected")
+  t.assert(!web.accepts_gzip("gzip;q=00.5"), "double-zero 00.5 rejected")
+
+  rq_dot = web.make_request("GET", "/")
+  rq_dot.set_header("Accept", "application/json;q=.5")
+  t.assert(!web.accepts(rq_dot, "application/json"), "Accept rejects q=.5")
+
+  rq_tdot = web.make_request("GET", "/")
+  rq_tdot.set_header("Accept", "application/json;q=1.")
+  t.assert(!web.accepts(rq_tdot, "application/json"), "Accept rejects q=1.")
+
+  rq_over = web.make_request("GET", "/")
+  rq_over.set_header("Accept", "application/json;q=1.0000001")
+  t.assert(!web.accepts(rq_over, "application/json"), "Accept rejects q=1.0000001")
+
+  rq_ok3 = web.make_request("GET", "/")
+  rq_ok3.set_header("Accept", "application/json;q=0.001")
+  t.assert(web.accepts(rq_ok3, "application/json"), "Accept accepts q=0.001")
+end

@@ -102,3 +102,165 @@ def test_multipart_and_rfc5322_email() -> Void
     t.assert(true, "boundary collision rejected")
   end
 end
+
+def test_issue44_multipart_binary_crlf_prefix_and_close_delim() -> Void
+  # 1. Binary payload containing CRLF, bare CR, LF, NUL, and high bytes must survive intact
+  bin: Array[U8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x0D, 0xFF, 0x0D, 0x0A, 0x42]
+  p_bin = [
+    mime.MultipartPart {
+      headers: [mime.MimeHeader { name: "Content-Type", value: "application/octet-stream" }],
+      body: bin
+    }
+  ]
+  match mime.build_multipart("mixed", "bin_bnd_44", p_bin)
+  when .ok(mp)
+    match mime.parse_multipart("bin_bnd_44", mp.body)
+    when .ok(parsed)
+      t.assert_eq_i64(parsed.len.to_i64, 1, "1 binary part parsed")
+      t.assert_eq_i64(parsed[0].body.len.to_i64, bin.len.to_i64, "binary payload length preserved exactly")
+      bi: Usize = 0
+      while bi < bin.len
+        t.assert_eq_i64(parsed[0].body[bi].to_i64, bin[bi].to_i64, "binary byte matches")
+        bi += 1
+      end
+    when .err(e)
+      t.fail("parse_multipart binary failed: #{e}")
+    end
+  when .err(e)
+    t.fail("build_multipart binary failed: #{e}")
+  end
+
+  # 2. Prefix boundaries and mid-line delimiter text in preamble and body must not match
+  raw_prefix = "Preamble --abc_longer\r\nnot a boundary --abc\r\n--abc--extra\r\n"
+  raw_prefix = raw_prefix + "--abc\r\nContent-Type: text/plain\r\n\r\n"
+  raw_prefix = raw_prefix + "--abc_longer\r\nmidline --abc here\r\n--abc--notclose\r\nline\r\nend\r\n"
+  raw_prefix = raw_prefix + "--abc--   \r\nepilogue ignored\r\n"
+  match mime.parse_multipart("abc", raw_prefix)
+  when .ok(parts)
+    t.assert_eq_i64(parts.len.to_i64, 1, "exact boundary matched 1 part")
+    got = String.from_bytes(parts[0].body.as_slice.ptr, parts[0].body.len)
+    t.assert_eq_str(got, "--abc_longer\r\nmidline --abc here\r\n--abc--notclose\r\nline\r\nend", "prefix boundaries and CRLF preserved in body")
+  when .err(e)
+    t.fail("prefix boundary parse failed: #{e}")
+  end
+
+  # 3. Closing delimiter at exact EOF (no trailing CRLF) succeeds, and empty multipart succeeds
+  eof_close = "--abc\r\nContent-Type: text/plain\r\n\r\nok\r\n--abc--"
+  match mime.parse_multipart("abc", eof_close)
+  when .ok(parts)
+    t.assert_eq_i64(parts.len.to_i64, 1, "EOF close_delim parsed 1 part")
+    t.assert_eq_str(String.from_bytes(parts[0].body.as_slice.ptr, parts[0].body.len), "ok", "EOF close_delim body")
+  when .err(e)
+    t.fail("EOF close_delim failed: #{e}")
+  end
+
+  match mime.parse_multipart("abc", "--abc--\r\n")
+  when .ok(empty_parts)
+    t.assert_eq_i64(empty_parts.len.to_i64, 0, "empty multipart has 0 parts")
+  when .err(e)
+    t.fail("empty multipart failed: #{e}")
+  end
+
+  # 4. Missing closing --boundary-- and short/truncated boundary at EOF must be rejected
+  missing_close1 = "--abc\r\nContent-Type: text/plain\r\n\r\nhi\r\n--abc"
+  t.assert(result.is_err(mime.parse_multipart("abc", missing_close1)), "truncated --abc at EOF rejected")
+
+  missing_close2 = "--abc\r\nContent-Type: text/plain\r\n\r\nhi\r\n--abc\r\n"
+  t.assert(result.is_err(mime.parse_multipart("abc", missing_close2)), "missing closing --abc-- rejected")
+
+  only_open = "--abc"
+  t.assert(result.is_err(mime.parse_multipart("abc", only_open)), "bare opening --abc at EOF rejected")
+
+  # 5. Headerless part preserves raw CRLF body bytes
+  no_hdr = "--abc\r\n\r\na\r\nb\r\n--abc--\r\n"
+  match mime.parse_multipart("abc", no_hdr)
+  when .ok(parts)
+    t.assert_eq_i64(parts.len.to_i64, 1, "headerless part parsed")
+    t.assert_eq_i64(parts[0].headers.len.to_i64, 0, "headerless part has 0 headers")
+    t.assert_eq_str(String.from_bytes(parts[0].body.as_slice.ptr, parts[0].body.len), "a\r\nb", "headerless part preserves CRLF")
+  when .err(e)
+    t.fail("headerless part failed: #{e}")
+  end
+end
+
+def test_issue45_validation_boundary_subtype_attachment_and_headers() -> Void
+  empty_parts = Array[mime.MultipartPart].new()
+
+  # 1. RFC 2046 boundary bchars validation
+  t.assert(result.is_err(mime.build_multipart("mixed", "bad\\bnd", empty_parts)), "backslash rejected in boundary")
+  t.assert(result.is_err(mime.build_multipart("mixed", "bad;bnd", empty_parts)), "semicolon rejected in boundary")
+  t.assert(result.is_err(mime.build_multipart("mixed", "bad\"bnd", empty_parts)), "quote rejected in boundary")
+  t.assert(result.is_err(mime.build_multipart("mixed", "bad@bnd", empty_parts)), "at-sign rejected in boundary")
+  t.assert(result.is_err(mime.build_multipart("mixed", "bad*bnd", empty_parts)), "asterisk rejected in boundary")
+  t.assert(result.is_err(mime.build_multipart("mixed", "trailing ", empty_parts)), "trailing space rejected in boundary")
+  t.assert(result.is_err(mime.build_multipart("mixed", str.repeat("a", 71), empty_parts)), "71-char boundary rejected")
+  t.assert(result.is_err(mime.parse_multipart("bad\\bnd", "--bad\\bnd--\r\n")), "parse_multipart rejects invalid boundary")
+  t.assert(result.is_ok(mime.build_multipart("mixed", "a b_+/:=?.-,'()", empty_parts)), "valid RFC 2046 bchars accepted")
+
+  # 2. Multipart subtype must be a MIME token
+  t.assert(result.is_err(mime.build_multipart("mixed; boundary=evil", "ok_bnd", empty_parts)), "semicolon in subtype rejected")
+  t.assert(result.is_err(mime.build_multipart("mixed\"x", "ok_bnd", empty_parts)), "quote in subtype rejected")
+  t.assert(result.is_err(mime.build_multipart("mixed/sub", "ok_bnd", empty_parts)), "slash in subtype rejected")
+  t.assert(result.is_err(mime.build_multipart("mixed sub", "ok_bnd", empty_parts)), "space in subtype rejected")
+  t.assert(result.is_err(mime.build_multipart("mixed\\x", "ok_bnd", empty_parts)), "backslash in subtype rejected")
+  t.assert(result.is_ok(mime.build_multipart("form-data", "ok_bnd", empty_parts)), "valid token subtype accepted")
+
+  # 3. build_rfc5322 attachment filename and content_type validation
+  mk_email = fn(fname: String, ctype: String) -> mime.EmailMessage do
+    att = mime.EmailAttachment {
+      filename: fname,
+      content_type: ctype,
+      data: [65, 66, 67]
+    }
+    mime.EmailMessage {
+      from_addr: "sender@example.invalid",
+      to_addrs: ["recv@example.invalid"],
+      cc_addrs: Array[String].new(),
+      subject: "Check",
+      body_text: "hello",
+      body_html: "",
+      extra_headers: Array[mime.MimeHeader].new(),
+      attachments: [att]
+    }
+  end
+
+  bell_arr: Array[U8] = [7]
+  del_arr: Array[U8] = [127]
+  bell_s = String.from_bytes(bell_arr.as_slice.ptr, 1)
+  del_s = String.from_bytes(del_arr.as_slice.ptr, 1)
+
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("a\\b.txt", "text/plain"))), "backslash in filename rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("a\"b.txt", "text/plain"))), "quote in filename rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("a" + bell_s + "b.txt", "text/plain"))), "CTL byte in filename rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("a\tb.txt", "text/plain"))), "TAB CTL in filename rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("a" + del_s + "b.txt", "text/plain"))), "DEL CTL in filename rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("", "text/plain"))), "empty filename rejected")
+
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", ""))), "empty attachment content_type rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", "text"))), "content_type without slash rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", "text/plain/extra"))), "content_type with two slashes rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", "text/plain\r\nBcc: evil@example.invalid"))), "CRLF in attachment content_type rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", "text/plain; badparam"))), "malformed parameter in content_type rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", "text/plain; a=\"unclosed"))), "unclosed quote in content_type rejected")
+  t.assert(result.is_err(mime.build_rfc5322(mk_email("ok.txt", "text/pl@in"))), "tspecial in content_type subtype rejected")
+  t.assert(result.is_ok(mime.build_rfc5322(mk_email("ok.txt", "text/plain; charset=utf-8"))), "valid parameterized content_type accepted")
+  t.assert(result.is_ok(mime.build_rfc5322(mk_email("ok.txt", "application/octet-stream"))), "valid plain content_type accepted")
+
+  # 4. format_headers MIME token name validation and CTL value rejection
+  t.assert(result.is_err(mime.format_headers([mime.MimeHeader { name: "Bad Name", value: "v" }])), "space in header name rejected")
+  t.assert(result.is_err(mime.format_headers([mime.MimeHeader { name: "Bad:Name", value: "v" }])), "colon in header name rejected")
+  t.assert(result.is_err(mime.format_headers([mime.MimeHeader { name: "Bad;Name", value: "v" }])), "semicolon in header name rejected")
+  t.assert(result.is_err(mime.format_headers([mime.MimeHeader { name: "Bad\"Name", value: "v" }])), "quote in header name rejected")
+  t.assert(result.is_err(mime.format_headers([mime.MimeHeader { name: "Bad/Name", value: "v" }])), "slash in header name rejected")
+  t.assert(result.is_err(mime.format_headers([mime.MimeHeader { name: "X-Ok", value: "bad" + bell_s + "val" }])), "CTL byte in header value rejected")
+  t.assert(result.is_ok(mime.format_headers([mime.MimeHeader { name: "X-Valid-1", value: "ok\tval" }])), "valid MIME token name and tab value accepted")
+
+  # 5. parse_headers rejects bare CR, leading-whitespace first line, invalid token names, and CTLs
+  t.assert(result.is_err(mime.parse_headers("Subject: hi\rX-Injected: 1\r\n")), "bare CR in headers rejected")
+  t.assert(result.is_err(mime.parse_headers("Subject: hi\r")), "trailing bare CR in headers rejected")
+  t.assert(result.is_err(mime.parse_headers(" Subject: leading-space\r\n")), "leading space on first header line rejected")
+  t.assert(result.is_err(mime.parse_headers("\tSubject: leading-tab\r\n")), "leading tab on first header line rejected")
+  t.assert(result.is_err(mime.parse_headers("Subject : space-before-colon\r\n")), "space before colon rejected")
+  t.assert(result.is_err(mime.parse_headers("Bad;Name: val\r\n")), "non-token header name rejected in parse_headers")
+  t.assert(result.is_err(mime.parse_headers("Subject: a" + bell_s + "b\r\n")), "CTL byte rejected in parse_headers")
+end
