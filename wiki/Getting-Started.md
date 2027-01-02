@@ -4,7 +4,7 @@ This guide covers installing packages from `hllibs`, importing them in H program
 
 ## Prerequisites
 
-- The [H toolchain](https://github.com/hlangdev/h-lang) (`hlc`, `hlpkg`, and `hlcheck`, `v0.5.3+` recommended for the full 32-package collection).
+- The [H toolchain](https://github.com/hlangdev/H) (`hlc`, `hlpkg`, and `hlcheck`, `v0.5.3+` recommended for the full 32-package collection).
 - Most packages are pure H with no link-time C dependencies. Certain platform backends dynamically load system shared libraries at runtime via `std/ffi` (for example `libX11.so.6`, `libfreetype.so.6`, `libvulkan.so.1` / MoltenVK, `libsqlite3`, including FreeBSD `/usr/local/lib/` lookup paths; macOS `AppKit.framework` / `CoreGraphics.framework` / `IOKit.framework`; or Windows `user32.dll` / `gdi32.dll` / `vulkan-1.dll` / `sqlite3.dll`).
 - Packages with optional Vulkan compute backends (`hlgpu`, `hltensor/gpu`, `hlgraphics/vk_compute_interop`, `hlshaders/gpu_sim`, `hlflock`, `hl_image/gpu_ops`, `hl_physics/gpu_batch`) require a Vulkan 1.1+ compute driver at runtime for live GPU dispatches; offline tests and CPU paths still run when no Vulkan driver is present.
 - Top-level and per-package Makefiles are compatible with both GNU Make and BSD Make.
@@ -138,4 +138,4 @@ After running an install target (such as `make -C hl_zip install`), installed ma
 
 ## Using `hllibs` with HV
 
-The [HV ("H Vigil")](https://github.com/hlangdev/hv-lang) compiler (`hvc`) imports `.hln` packages directly via `-I <path/to/hllibs>/<pkg>/src`. See [HV Compatibility](HV-Compatibility.md) for which packages pass `--policy=strict`, which have been run live inside a Linux Target sandbox, and which require `--allow-trusted-ffi` or plain H host code.
+The [HV ("H Vigil")](https://github.com/hlangdev/HV) compiler (`hvc`) imports `.hln` packages directly via `-I <path/to/hllibs>/<pkg>/src`. See [HV Compatibility](HV-Compatibility.md) for which packages pass `--policy=strict`, which have been run live inside a Linux Target sandbox, and which require `--allow-trusted-ffi` or plain H host code.

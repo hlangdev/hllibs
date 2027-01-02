@@ -27,7 +27,7 @@ Part of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs). Licensed under 
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
+Requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
 
 Add `hlev` to an H project (`h.toml`):
 

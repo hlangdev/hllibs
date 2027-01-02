@@ -1,6 +1,6 @@
 # hllibs Wiki
 
-`hllibs` is the official library collection for the [H programming language](https://github.com/hlangdev/h-lang), licensed under the Apache License, Version 2.0 (`hlgpu` is licensed under the BSD 3-Clause License).
+`hllibs` is the official library collection for the [H programming language](https://github.com/hlangdev/H), licensed under the Apache License, Version 2.0 (`hlgpu` is licensed under the BSD 3-Clause License).
 
 The repository contains 45 packages covering windowing, GPU compute, 2D/3D graphics, immediate-mode GUI, terminal UIs, multi-language repository visualization, game engines, networking, web servers, DNS, PostgreSQL, zero-GC I/O and parsers, classical and post-quantum cryptography, JWT/TOTP/PKCE auth, compression, data/document formats (YAML, XML, Markdown, MIME, SVG, PDF), arbitrary-precision math, diffs, cron, globs, property testing, observability metrics, concurrency, CLI parsing, date/timezones, and tensor inference/LoRA training. Each package lives in its own subdirectory with an `h.toml`, `Makefile`, `README.md`, and test suite, most ship a section-3 manual page under `man/man3/`, and the root `hllibs.sig` index (`make sig`) catalogs public API signatures across all 45 packages (199 modules, 9,411 symbols).
 
@@ -84,5 +84,5 @@ The repository contains 45 packages covering windowing, GPU compute, 2D/3D graph
 - API Signature Index: [`hllibs.sig`](https://github.com/hlangdev/hllibs/blob/main/hllibs.sig) (`make sig`)
 - Changelog: [CHANGELOG.md](https://github.com/hlangdev/hllibs/blob/main/CHANGELOG.md)
 - Contributing: [CONTRIBUTING.md](https://github.com/hlangdev/hllibs/blob/main/CONTRIBUTING.md)
-- H compiler and toolchain: [github.com/hlangdev/h-lang](https://github.com/hlangdev/h-lang)
+- H compiler and toolchain: [github.com/hlangdev/H](https://github.com/hlangdev/H)
 - Per-package manuals: `<pkg>/README.md` and `<pkg>/man/man3/<pkg>.3`

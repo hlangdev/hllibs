@@ -17,4 +17,4 @@
 - [Repository](https://github.com/hlangdev/hllibs)
 - [CHANGELOG](https://github.com/hlangdev/hllibs/blob/main/CHANGELOG.md)
 - [CONTRIBUTING](https://github.com/hlangdev/hllibs/blob/main/CONTRIBUTING.md)
-- [H Programming Language](https://github.com/hlangdev/h-lang)
+- [H Programming Language](https://github.com/hlangdev/H)

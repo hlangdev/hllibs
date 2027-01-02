@@ -1,6 +1,6 @@
 # HV Compatibility
 
-[HV ("H Vigil")](https://github.com/hlangdev/hv-lang) is a separate hosted-userspace dialect that shares H's syntax, `hlc` compiler, and `@[nogc]` drop-downs. The HV compiler (`hvc`) imports `.hln` packages from `hllibs` directly with no separate fork.
+[HV ("H Vigil")](https://github.com/hlangdev/HV) is a separate hosted-userspace dialect that shares H's syntax, `hlc` compiler, and `@[nogc]` drop-downs. The HV compiler (`hvc`) imports `.hln` packages from `hllibs` directly with no separate fork.
 
 ```sh
 hvc check -I <path/to/hllibs>/<pkg>/src app.hlv
@@ -97,6 +97,6 @@ Keep these libraries in plain H host code rather than inside an HV Target sandbo
 
 ## Related Links
 
-- [HV repository](https://github.com/hlangdev/hv-lang)
+- [HV repository](https://github.com/hlangdev/HV)
 - [HV overview](https://h-lang.dev/hv/)
 - [Getting Started](Getting-Started.md)

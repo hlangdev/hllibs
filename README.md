@@ -2,11 +2,11 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language and its security-hardened userspace dialect, [HV ("H Vigil")](https://github.com/hlangdev/hv-lang). Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, repository analysis, and tensor inference.
+Official library collection for the [H](https://github.com/hlangdev/H) programming language and its security-hardened userspace dialect, [HV ("H Vigil")](https://github.com/hlangdev/HV). Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, repository analysis, and tensor inference.
 
 ## Quick Start
 
-Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`).
+Requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` and `hlpkg`).
 
 Pin an individual package with `hlpkg`:
 
@@ -32,7 +32,7 @@ See [Getting Started](wiki/Getting-Started.md) for manifest configuration and su
 
 ## Using with HV (`.hlv`)
 
-[HV ("H Vigil")](https://github.com/hlangdev/hv-lang) (`hvc`) imports these packages directly with `-I <path/to/hllibs>/<pkg>/src`. No separate fork is needed.
+[HV ("H Vigil")](https://github.com/hlangdev/HV) (`hvc`) imports these packages directly with `-I <path/to/hllibs>/<pkg>/src`. No separate fork is needed.
 
 Pure H packages for math, parsing, and crypto (`hl_linalg`, `hl_crypto`, `hl_yaml`, `hl_xml`, `hl_markdown`, and similar) compile and run inside an HV Target sandbox under strict policy. (Note: `hl_crypto` has not been thoroughly tested or audited; do not rely on it to protect real secrets yet.) Packages that touch files or sockets directly (like `hl_sqlite`, `hl_web`, `hl_ws`, or `hl_redis`) pass FFI checks, though the Target sandbox blocks direct OS calls. Use their in-memory helpers or route I/O through the HV Broker instead.
 

@@ -6,7 +6,7 @@ Benchmark library and CLI tool in **H** for [`hl_zip`](../hl_zip) (`hlz`) and [`
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs). Depends on sibling packages `hl_zip` and `hltensor`.
+Requires the [H toolchain](https://github.com/hlangdev/H) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs). Depends on sibling packages `hl_zip` and `hltensor`.
 
 Add `hl_zbench` as a library dependency in `h.toml` or pin with `hlpkg`:
 

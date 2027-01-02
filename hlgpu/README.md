@@ -84,7 +84,7 @@ end
 
 ## Related Projects
 
-- [h-lang](https://github.com/hlangdev/h-lang): The H compiler and standard library.
+- [H](https://github.com/hlangdev/H): The H compiler and standard library.
 - [hllibs](https://github.com/hlangdev/hllibs): Collection of libraries for H.
 
 ## License
