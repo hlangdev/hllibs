@@ -39,4 +39,4 @@ At runtime on Linux, the Wayland backend speaks the Wayland socket protocol dire
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`) — see [LICENSE](LICENSE).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`) — see [LICENSE](LICENSE).

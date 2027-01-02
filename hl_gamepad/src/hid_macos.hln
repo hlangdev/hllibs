@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Portable @[nogc] USB HID gamepad report decoders (generic 8-byte HID,
 # DualSense 64-byte USB report 0x01, DualShock 4 64-byte USB report 0x01)

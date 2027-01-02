@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Interactive repository dashboard showcasing hl_tui's dashboard widgets:
 # draw_stat_card, draw_stacked_bar, draw_hbar_chart, draw_markdown,

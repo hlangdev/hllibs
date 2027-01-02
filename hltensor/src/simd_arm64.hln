@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # ARM64 (AArch64) baseline ARMv8-A NEON assembly kernels for
 # Q8_K x Q8_K, Q8_0 x Q8_0, Q4_0 x Q8_0, Q8_K_REP x Q8_K, and Q4_K_REP x Q8_K.
 

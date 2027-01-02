@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Deterministic unit tests for hlwin (backend routing, cursor mapping,
 # input queue, Wayland wire encoding, and keycode translation).

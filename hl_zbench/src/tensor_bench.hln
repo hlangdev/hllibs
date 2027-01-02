@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Tensor compression, quantization, GEMV/GEMM, and .safetensors benchmarks
 # for hl-zbench built on the hltensor and hl-zip H libraries.

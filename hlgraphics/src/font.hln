@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Low-level @[nogc] TrueType/OpenType font rasterizer and UTF-8 glyph alpha cache
 # using dynamic dlopen("libfreetype.so.6") with Inter + JetBrains Mono discovery,

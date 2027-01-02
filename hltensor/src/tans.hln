@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # 4-way interleaved tANS (2048-entry, 11-bit) entropy coder for BF16 exponent streams
 # with shared table serialization and fused tANS+BF16 parallel chunk decode.
 

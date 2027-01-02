@@ -73,4 +73,4 @@ Some packages also provide CLI binaries, C ABI targets, and manual pages (`man/m
 
 ## License
 
-Apache License, Version 2.0 (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE). `hlgpu` is licensed under the [BSD 3-Clause License](hlgpu/LICENSE).
+Apache License, Version 2.0 (`Copyright (c) 2026 The H Project Contributors`). See [LICENSE](LICENSE). `hlgpu` is licensed under the [BSD 3-Clause License](hlgpu/LICENSE).

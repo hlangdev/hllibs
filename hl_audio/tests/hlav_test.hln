@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Deterministic unit and integration tests for native HLAV (.hlav) support in
 # hl_audio: Mode 0 (LMS), Mode 1 (MDCT), Mode 2 (Lossless), CRC32 corruption

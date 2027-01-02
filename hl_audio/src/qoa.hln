@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H QOA (Quite OK Audio) encoder and decoder implementing the QOA
 # specification (LMS adaptive predictor, 16-entry quantization/dequantization

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Runtime V (0.5+) ABI bridge extending `std/interop/v`:
 # - VLib: loads V shared libraries or current-process V objects (`open_self`),

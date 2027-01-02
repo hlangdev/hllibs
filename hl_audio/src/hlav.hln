@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H HLAV (.hlav) v1 audio container and codec implementation supporting
 # Mode 0 (HLAV-LMS), Mode 1 (HLAV-MDCT), and Mode 2 (HLAV-LOSSLESS), IEEE 802.3

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # RFC 2045/2046 MIME headers, quoted-printable, multipart codec, and RFC 5322 email builder.
 

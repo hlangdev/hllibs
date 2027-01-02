@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Optional Vulkan compute image filters for hl_image built on hlgpu SPIR-V 1.3.
 # Operates directly on packed RGBA8 (U32) pixel buffers with bit-exact parity

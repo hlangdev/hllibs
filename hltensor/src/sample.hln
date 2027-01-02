@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # Sampling (greedy, temperature, top-k, top-p, min-p, repetition penalty),
 # KV-cache inference session, chat prompt templates, and streaming text generation.
 

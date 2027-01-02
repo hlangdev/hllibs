@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # JSON exporter and 24-bit ANSI truecolor terminal chart renderer.
 
 import str

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Comprehensive unit tests for hl_gamepad: buttons, deadzones, evdev bytes,
 # XInput bytes, AbsInfo normalization, rumble packets, and GamepadManager.

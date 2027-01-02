@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # 4-way interleaved tANS (tabled Asymmetric Numeral Systems) entropy coder.
 # Pure @[nogc], L1-friendly 2048-entry table (log2 = 11), bijective for all byte inputs.

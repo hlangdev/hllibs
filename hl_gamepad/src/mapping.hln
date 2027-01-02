@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
-# Clean-room H implementation of the SDL2/SDL3 gamecontrollerdb.txt key-value
+# Independent H implementation of the SDL2/SDL3 gamecontrollerdb.txt key-value
 # mapping syntax, 16-byte GUID encoder, standard USB controller presets, and
 # @[nogc] raw state mapper. Authored directly in H without copying external
 # mapping databases or C source files.

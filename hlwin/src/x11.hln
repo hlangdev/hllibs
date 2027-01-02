@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Low-level @[nogc] X11 / XWayland client loaded dynamically via libX11.so.6.
 # Supports 32-bit TrueColor ARGB8888 XPutImage presentation, live resize,

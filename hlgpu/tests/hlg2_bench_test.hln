@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Structural SPIR-V verification, parity tests across all HLG1 super-block modes,
 # and Cold-VRAM (>256 MiB across 4 distinct 14336x4096 matrices) benchmark comparing

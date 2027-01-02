@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # PDF 1.4 multi-page writer with base Type1 fonts, vector primitives, RGB images,
 # string escaping, and exact byte-offset xref generation.

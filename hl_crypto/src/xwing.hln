@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H X-Wing Hybrid Post-Quantum KEM (ML-KEM-768 + X25519)
 # per IETF draft-connolly-cfrg-xwing-kem.

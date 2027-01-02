@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # prism CLI: analyzes any open-source repository using H + optional HV
 # dual-plane sandbox and emits interactive GUI, TUI, HTML, SVG, JSON, and ANSI charts.
 

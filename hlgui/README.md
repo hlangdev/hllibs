@@ -52,4 +52,4 @@ make demo
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`) — see [LICENSE](LICENSE). Version history lives in [CHANGELOG.md](CHANGELOG.md).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`) — see [LICENSE](LICENSE). Version history lives in [CHANGELOG.md](CHANGELOG.md).

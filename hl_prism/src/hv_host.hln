@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H cross-platform HVHM pipe-IPC host client for spawning an optional
 # sandboxed HV worker binary without requiring an external hv_os.o archive.

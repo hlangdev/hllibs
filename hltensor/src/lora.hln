@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # LoRA adapter representation, .safetensors serialization (compatible with both
 # flat `layers.<i>.<proj>.lora_a/b` and PEFT `...layers.<i>.<mod>.<proj>.lora_A/B.weight`

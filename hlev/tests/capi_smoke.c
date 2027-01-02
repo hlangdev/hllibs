@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2026 buntatoes
+ * Copyright (c) 2026 The H Project Contributors
  *
  * C11 consumer smoke test against include/hlev.h and libhlev / hlev.dll.
  */

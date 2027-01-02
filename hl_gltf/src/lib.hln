@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H glTF 2.0 and GLB binary asset loader, animation/skinning evaluator,
 # and exporter built on std/json, std/base64, hl_linalg, and hl_image.

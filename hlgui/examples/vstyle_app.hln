@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Concise desktop app showcase using hlgui's high-level app runner.
 # Run interactively or render offline with `--headless /tmp/vstyle_app.ppm`.

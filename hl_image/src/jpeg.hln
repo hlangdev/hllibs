@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H Baseline JPEG (SOF0) decoder and encoder.
 # Decoder supports SOF0 (8-bit precision), DQT (8-bit & 16-bit), DHT, DRI/RST,

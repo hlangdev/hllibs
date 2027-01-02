@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # High-throughput Vulkan SPIR-V lossless BF16 HLG1 GEMV kernel (HLG2).
 # Matches the HLG1 wire format in hltensor/src/quant.hln using palette LUT

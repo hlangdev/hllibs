@@ -65,4 +65,4 @@ make cli     # build standalone CLI (build/hltensor)
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`). See [LICENSE](LICENSE).

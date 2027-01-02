@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H 7z v0.4 archive container with Copy (0x00), LZMA2 (0x21) encode/decode,
 # and LZMA1 (0x030101) decode (used by default 7z archives for kEncodedHeader).

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # RFC 6455 / RFC 7692 WebSocket library: @[nogc] frame pack/unpack and XOR masking,
 # SHA-1 + Base64 key derivation, HTTP/1.1 Upgrade handshake, subprotocol and

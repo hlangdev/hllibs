@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Interactive pure-H GUI, Vulkan 3D, Shaders & Physics showcase (`hlgui-demo`).
 # Powered by hlwin (Wayland + XWayland/X11), hlgraphics (2D SDF/FreeType + Vulkan 3D),

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H FLAC stream decoder (and verbatim encoder helper) implementing RFC 9639:
 # fLaC magic, STREAMINFO metadata, fixed/variable blocksize frames, UTF-8 coded

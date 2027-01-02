@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # hl_image public package API: Image creation, pixel access, resize/crop,
 # filters, alpha operations, and PPM/QOI/PNG/BMP/TGA/JPEG codecs.

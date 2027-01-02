@@ -39,4 +39,4 @@ Software canvas rendering works standalone with the embedded 8x8 bitmap font. Op
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`) — see [LICENSE](LICENSE).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`) — see [LICENSE](LICENSE).

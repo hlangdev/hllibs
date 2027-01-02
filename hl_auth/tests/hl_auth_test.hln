@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Unit tests for hl_auth (JWT/JWS, JWKS, RFC 4226/6238 HOTP/TOTP, RFC 7636 PKCE).
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Core TUI widgets: box borders, wrapped paragraphs, selectable lists,
 # tables, progress bars, spinners, and single-line text input.

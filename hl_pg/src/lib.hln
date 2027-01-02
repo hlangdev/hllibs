@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # PostgreSQL v3 wire protocol codec, SCRAM-SHA-256 (RFC 5802/7677), SSLRequest,
 # Simple & Extended query framing, typed row decoding, and client over std/net + std/tls.

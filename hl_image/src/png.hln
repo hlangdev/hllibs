@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Pure-H PNG encoder and decoder using std/compress/flate, std/hash/crc32,
 # and std/hash/adler32 (color types 0, 2, 3, 4, 6; bit depths 8 and 16;

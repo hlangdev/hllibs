@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # Self-contained interactive HTML + SVG dashboard generator.
 # Zero external dependencies; embeds report JSON safely into a single .html file.
 

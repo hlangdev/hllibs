@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Unified @[nogc] Window abstraction over native Wayland, X11 / XWayland, Win32, and Cocoa (macOS).
 

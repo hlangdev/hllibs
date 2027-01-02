@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # Block and super-block quantization (Q8_0, Q4_0, Q8_K, Q4_K),
 # error metrics (RMSE, cosine similarity, max abs error),
 # and 4-row register-tiled integer-dot / F32 GEMV kernels.

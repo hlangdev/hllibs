@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Low-level @[nogc] native macOS AppKit / Cocoa windowing backend loaded
 # dynamically via std/ffi (libobjc.A.dylib, AppKit.framework,

@@ -81,4 +81,4 @@ For the standalone H benchmark library, corpus generators, scaling sweeps, and s
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`). See [LICENSE](LICENSE).

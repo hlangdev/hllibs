@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Atomic streaming .safetensors writer supporting F32, BF16, and F16 tensors
 # plus __metadata__ string key-value pairs.

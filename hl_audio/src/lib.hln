@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # hl_audio: Pure-H audio DSP, RIFF/WAVE, QOA, FLAC, and HLAV codecs,
 # biquad/delay/reverb effects, 3D spatial audio, thread-safe ring buffer,

@@ -58,4 +58,4 @@ hl-zbench path/to/model.safetensors                  # inspect, pack/unpack HLT1
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`). See [LICENSE](LICENSE).

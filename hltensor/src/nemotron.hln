@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 # Hybrid Mamba-2 + MoE + NoPE GQA decoder support (Nemotron-H / Nemotron-3 / Cascade-3).
 
 import "std/fs" as fs

@@ -42,4 +42,4 @@ Manual page: `man 3 hlshaders` (`man/man3/hlshaders.3`).
 
 ## License
 
-Apache-2.0 (`Copyright (c) 2026 buntatoes`) — see [LICENSE](LICENSE).
+Apache-2.0 (`Copyright (c) 2026 The H Project Contributors`) — see [LICENSE](LICENSE).
